@@ -5,12 +5,12 @@
 
 class EmoteReplyMixin:
     """QQ 表情发送与情绪更新"""
-    def _maybe_send_emote(self, username: str, user_id: str, text: str,
+    def _maybe_send_emote(self, meowid: str, user_id: str, text: str,
                           final_text: str, short_memory: list):
         """私聊表情触发（由 toolbox_core 统一调度，napcat 内部模块不直接碰发送）"""
         try:
             from func.toolbox.napcat.message.emote_sender import TBEmoteSender
-            TBEmoteSender().maybe_send(username, user_id, text, final_text, short_memory, target_type="friend")
+            TBEmoteSender().maybe_send(meowid, user_id, text, final_text, short_memory, target_type="friend")
         except Exception:
             self.log.exception("表情触发异常")
 
@@ -18,16 +18,17 @@ class EmoteReplyMixin:
         """群聊表情触发（复用 message 表情系统，仅发送目标为群）
 
         - @ 触发：概率 = 配置概率 + 好感度（与私聊一致）；
-        - 非 @ 触发：概率固定 = 配置概率（不叠加好感度）。
+        - 非 @ 触发：概率固定 = 配置概率（不叠加好感度）；
+        - 只传 meowid：群名片是 ext_name，不能当身份键（冒泡/主动回复没有明确对象时为空）。
         """
         try:
             from func.toolbox.napcat.message.emote_sender import TBEmoteSender
             group_id = str(parsed.get("group_id", ""))
-            username = str(parsed.get("username", "") or "")
+            meowid = str(parsed.get("meowid") or "")
             at_self = bool(parsed.get("at_self"))
             TBEmoteSender().maybe_send(
-                username, group_id, text, final_text, short_memory,
-                target_type="group", with_affinity=at_self,
+                meowid, group_id, text, final_text, short_memory,
+                target_type="group", with_affinity=at_self and bool(meowid),
             )
         except Exception:
             self.log.exception("群聊表情触发异常")

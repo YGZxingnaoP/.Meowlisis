@@ -73,13 +73,18 @@ class SingerLLMBridge:
         """把唱歌期间汇总的观众消息交给 LLM 统一回复，播报并记录记忆"""
         if not lines or not lines.strip():
             return ""
+        # 身份标准：必须已有内部编号，缺身份不生成（禁止用「主人」兜底）
+        uid = self._valid_uid(uid)
+        if not uid:
+            self.log.error("[SingerLLM] 缺少身份编号，跳过唱歌汇总回复")
+            return ""
         try:
             from func.meowsinger.port import get_singer_llm
             llm = get_singer_llm()
             if llm is None or not llm.client:
                 self.log.error("[SingerLLM] meowsinger LLM 不可用")
                 return ""
-            system_prompt = SystemPromptBridge().get_system_prompt("主人", lines)
+            system_prompt = SystemPromptBridge().get_system_prompt(uid, lines)
             from func.meowsinger.config import MeowSingerConfig
             template = MeowSingerConfig().prompt_summary
             if not template:

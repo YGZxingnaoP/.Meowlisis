@@ -79,12 +79,12 @@ class TBEmoteChoose:
             },
         }]
 
-    def choose(self, username: str, text: str, reply_text: str, chat_record: List[dict]) -> str:
-        """深度思考选择表情，返回表情名（不含 .gif），失败返回空串"""
+    def choose(self, meowid: str, text: str, reply_text: str, chat_record: List[dict]) -> str:
+        """深度思考选择表情，返回表情名（不含 .gif），失败返回空串
+
+        meowid 是内部身份键（群名片 / QQ 名不是身份键）；为空时只用人设，不带用户档案。
+        """
         emotes = self._list_emotes()
-        # 展示名：唯一规则（display_name），禁止本处再写 nickname_of(x) or x
-        from func.pipeline.id_signup import display_name
-        username = display_name(username)
         self.log.info(f"[表情] 可用表情数量: {len(emotes)}")
         if not emotes:
             self.log.warning("[表情] EmoteLab 下没有找到表情文件")
@@ -92,7 +92,7 @@ class TBEmoteChoose:
         scenes = self._load_scenes()
         scene_lines = self._build_scene_lines(scenes, emotes)
 
-        persona = self._persona(username, text)
+        persona = self._persona(meowid, text)
         chat_lines = "\n".join(f"{'用户' if m.get('role') == 'user' else 'AI'}：{m.get('content', '')}"
                                for m in (chat_record or [])[-20:])
         messages = [
@@ -133,11 +133,17 @@ class TBEmoteChoose:
             self.log.exception("解析表情选择工具调用失败")
         return ""
 
-    def _persona(self, username: str, current_message: str) -> str:
-        """获取完整系统提示词（角色人设 + 价值观 + 记忆），保证选表情决策受角色约束"""
+    def _persona(self, meowid: str, current_message: str) -> str:
+        """获取角色人设提示词（保证选表情决策受角色约束）
+
+        有 meowid 时走对话型提示词（含该用户档案）；没有身份时只取人设，
+        绝不把显示名当身份键传下去（会触发 require_uid 拒绝，且拿错别人的档案）。
+        """
         try:
             from func.toolbox.get_prompt import TBoxGetPrompt
-            return TBoxGetPrompt().get_system_prompt(username, current_message) or ""
+            if meowid:
+                return TBoxGetPrompt().get_system_prompt(meowid, current_message) or ""
+            return TBoxGetPrompt().get_tool_prompt(None, current_message) or ""
         except Exception:
             return ""
 

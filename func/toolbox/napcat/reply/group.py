@@ -418,7 +418,8 @@ class GroupReplyMixin:
         )
         if final and final.strip().lower() != "pass":
             parsed = {"group_id": gid, "group_name": group_name, "user_id": primary_ext_account,
-                      "username": primary_ext_name, "at_self": not followup}
+                      "username": primary_ext_name, "meowid": reply_meowid,
+                      "at_self": not followup}
             self._after_group_reply(parsed, final, not followup)
             try:
                 from func.pipeline.toolbox_deep_recall import ToolboxDeepRecallBridge

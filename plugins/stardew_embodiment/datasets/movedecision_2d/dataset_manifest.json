@@ -1,0 +1,16 @@
+{
+  "dataset": "stardew_movedecision_2d",
+  "exported_episodes": 5,
+  "map_size": [
+    14,
+    10
+  ],
+  "channels": 8,
+  "scenarios_included": [
+    "static_path",
+    "dynamic_obstacle",
+    "entity_tracking",
+    "authorized_break",
+    "map_recovery"
+  ]
+}
