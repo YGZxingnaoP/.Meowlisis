@@ -1,3 +1,5 @@
+// DEPRECATED：早期 WebSocket 8769 参考实现，未编译、未安装。
+// 当前真实执行层是 game_mod/StardewEmbodiment（REST 8766），请勿把本文件当运行代码。
 using System;
 using System.Collections.Concurrent;
 using System.Net;
@@ -10,13 +12,14 @@ using Microsoft.Xna.Framework;
 using StardewModdingAPI;
 using StardewModdingAPI.Events;
 using StardewValley;
+using StardewValley.Menus;
 
 namespace StardewEmbodimentBridge
 {
     /// <summary>
     /// SMAPI 无视觉双向事件推送服务端参考实现：
-    /// 1. 仅在 DayStarted / Warped / ObjectListChanged / 跨整数格且超过节流间隔时主动推送 JSON（彻底避免轮询与事件风暴）。
-    /// 2. 收到 Python 下发的底层命令后入队 ConcurrentQueue，由 UpdateTicked 在游戏主线程安全执行，避免跨线程崩溃。
+    /// 1. 推送 DayStarted / DayEnding / TimeChanged / Warped / ObjectListChanged / MenuChanged (DialogueBox & ShopMenu) 及跨格防抖。
+    /// 2. 收到 Python 指令入队 ConcurrentQueue，由 UpdateTicked 在主线程安全执行，并回推结构化 ActionResult。
     /// </summary>
     public sealed class ModEntry : Mod
     {
@@ -29,7 +32,9 @@ namespace StardewEmbodimentBridge
         {
             helper.Events.GameLoop.DayStarted += OnDayStarted;
             helper.Events.GameLoop.DayEnding += OnDayEnding;
+            helper.Events.GameLoop.TimeChanged += OnTimeChanged;
             helper.Events.GameLoop.UpdateTicked += OnUpdateTicked;
+            helper.Events.Display.MenuChanged += OnMenuChanged;
             helper.Events.Player.Warped += OnPlayerWarped;
             helper.Events.World.ObjectListChanged += OnObjectListChanged;
             _ = Task.Run(() => StartLocalWsServerAsync("http://127.0.0.1:8769/ws/"));
@@ -60,18 +65,102 @@ namespace StardewEmbodimentBridge
             }
         }
 
+        private void OnTimeChanged(object? sender, TimeChangedEventArgs e)
+        {
+            int hh = e.NewTime / 100;
+            int mm = e.NewTime % 100;
+            int weekday = Game1.dayOfMonth % 7 == 0 ? 7 : Game1.dayOfMonth % 7;
+            PushEvent(new
+            {
+                @event = "TimeChanged",
+                clock = $"{hh:D2}:{mm:D2}",
+                weekday,
+                energy = (int)Game1.player.Stamina,
+                max_energy = Game1.player.MaxStamina,
+                health = Game1.player.health,
+                max_health = Game1.player.maxHealth
+            });
+        }
+
+        private void OnMenuChanged(object? sender, MenuChangedEventArgs e)
+        {
+            if (e.NewMenu is DialogueBox dlg)
+            {
+                var choices = dlg.responses != null
+                    ? System.Linq.Enumerable.Select(dlg.responses, r => r.responseText).ToArray()
+                    : Array.Empty<string>();
+                PushEvent(new
+                {
+                    @event = "DialogueOpened",
+                    speaker = dlg.characterDialogue?.speaker?.Name ?? "NPC",
+                    text = dlg.getCurrentString() ?? "",
+                    choices,
+                    has_more_pages = dlg.characterDialogue != null && dlg.characterDialogue.dialogues.Count > 1
+                });
+            }
+            else if (e.NewMenu is ShopMenu shop)
+            {
+                var shopItems = System.Linq.Enumerable.Take(shop.forSale, 20)
+                    .Select(it => new { name = it.DisplayName, price = shop.itemPriceAndStock.TryGetValue(it, out var info) ? info.Price : 0 })
+                    .ToArray();
+                PushEvent(new
+                {
+                    @event = "MenuOpened",
+                    menu_type = "ShopMenu",
+                    money = Game1.player.Money,
+                    shop_items = shopItems
+                });
+            }
+            else if (e.NewMenu is ItemGrabMenu grab)
+            {
+                PushEvent(new
+                {
+                    @event = "MenuOpened",
+                    menu_type = grab.shippingBin ? "ShippingMenu" : "ItemGrabMenu",
+                    money = Game1.player.Money
+                });
+            }
+        }
+
         private void HandleCommandOnMainThread(string rawJson)
         {
-            // 在此处解析 {"cmd": "...", "payload": {...}} 并调用安全的 SMAPI/Game1 输入或工具执行逻辑
+            // 在主线程解析 {"cmd": "...", "payload": {...}} 执行操作，并回推 ActionResult 闭环校验
             Monitor.Log($"[MainThread] Executing command: {rawJson}", LogLevel.Trace);
+            try
+            {
+                using var doc = JsonDocument.Parse(rawJson);
+                var cmd = doc.RootElement.GetProperty("cmd").GetString() ?? "unknown";
+                if (cmd == "advance_dialogue" && Game1.activeClickableMenu is DialogueBox dlg)
+                {
+                    dlg.receiveLeftClick(0, 0);
+                }
+                else if (cmd == "close_menu" && Game1.activeClickableMenu != null)
+                {
+                    Game1.activeClickableMenu.exitThisMenu();
+                }
+                PushEvent(new
+                {
+                    @event = "ActionResult",
+                    cmd,
+                    ok = true,
+                    energy = (int)Game1.player.Stamina,
+                    health = Game1.player.health
+                });
+            }
+            catch (Exception ex)
+            {
+                PushEvent(new { @event = "ActionResult", cmd = "parse_error", ok = false, error_reason = ex.Message });
+            }
         }
 
         private void OnDayStarted(object? sender, DayStartedEventArgs e)
         {
+            int weekday = Game1.dayOfMonth % 7 == 0 ? 7 : Game1.dayOfMonth % 7;
             PushEvent(new
             {
                 @event = "DayStarted",
                 day_stamp = $"Y{Game1.year}-{Game1.currentSeason}-{Game1.dayOfMonth:D2}",
+                weekday,
                 weather = Game1.isRaining ? "雨天" : "晴天",
                 map = Game1.currentLocation?.Name ?? "Farm"
             });

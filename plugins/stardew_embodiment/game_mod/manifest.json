@@ -1,0 +1,9 @@
+{
+  "Name": "星露谷数字人执行层",
+  "Author": "Meowlisis",
+  "Version": "1.0.0",
+  "Description": "为 stardew_embodiment 插件提供真实游戏状态、52 个基础动作、只读地图/实体导出与单步移动接口。",
+  "UniqueID": "Meowlisis.StardewEmbodiment",
+  "EntryDll": "StardewEmbodiment.dll",
+  "MinimumApiVersion": "4.0.0"
+}

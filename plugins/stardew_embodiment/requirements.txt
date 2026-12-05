@@ -1,19 +1,20 @@
-# Core & Async SMAPI Bridge
+# 运行期（插件主链路）
 numpy>=1.26.0
-websockets>=12.0
-pydantic>=2.7.0
 
-# Model 2: MoveDecision (2D Sim + BC + PPO + Local Inference)
+# MoveDecision：真实地图 2D 环境 + BC / DAgger + ONNX 导出
 torch>=2.3.0
 gymnasium>=0.29.1
-stable-baselines3>=2.3.2
 onnx>=1.16.0
 onnxruntime>=1.18.0
+# Torch 新 ONNX 导出器需要；训练脚本默认 dynamo=False，可只在云端装
+# onnxscript>=0.2.0
 
-# Model 1: WorldTranslator (~1B SFT LoRA / QLoRA)
+# WorldTranslator：QLoRA SFT
 transformers>=4.44.0
 datasets>=2.20.0
 peft>=0.12.0
-trl>=0.9.6
+trl>=0.12.0
 accelerate>=0.33.0
 bitsandbytes>=0.43.0
+sentencepiece>=0.2.0
+safetensors>=0.4.0

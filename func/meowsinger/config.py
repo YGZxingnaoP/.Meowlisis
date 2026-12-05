@@ -70,6 +70,11 @@ class MeowSingerConfig:
             self.cover_volume = float(cover.get('volume', 0.85) or 0.85)
         except (TypeError, ValueError):
             self.cover_volume = 0.85
+        # 翻唱人声增益（相对伴奏，1=原样，默认 1.4 略微抬高主唱）
+        try:
+            self.cover_vocal_gain = float(cover.get('vocal_gain', 1.4) or 1.4)
+        except (TypeError, ValueError):
+            self.cover_vocal_gain = 1.4
 
         # 停止触发
         stop = cfg.get('stop', {})

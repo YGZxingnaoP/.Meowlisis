@@ -1,5 +1,9 @@
 # 星露谷数字人插件：代码体检、Meowlisis 对接指南与深度架构优化手册
 
+> **历史文档（已被取代）**：当前真实执行层是 `game_mod/` 的 REST 8766，
+> 不是本文件描述的 WebSocket 8769。最新方案见
+> [PLAN_星露谷数字人_真实对接_2026-12-05.md](../../工作流程解析/docs/PLAN_星露谷数字人_真实对接_2026-12-05.md)。
+
 > 适用对象：`YGZxingnaoP/.Meowlisis` 新星露谷插件（`agent/` + `train/` + `smapi_ref/`）  
 > 核心架构：**主 LLM（语义决策 & 自主日记） + WorldTranslator（~1B SFT） + MoveDecision（A* + 2D BC/PPO） + SMAPI 无视觉事件推送**
 

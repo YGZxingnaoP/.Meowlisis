@@ -169,4 +169,6 @@ plugins/stardew_agent/game_mod/obj/
 plugins/stardew_agent/game_mod/bin/
 plugins/stardew_agent/.build-home/
 plugins/stardew_agent/.nuget/
+plugins/stardew_embodiment/artifacts/
+plugins/stardew_embodiment/__pycache__/
 

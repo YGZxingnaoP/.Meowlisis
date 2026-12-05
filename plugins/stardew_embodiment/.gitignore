@@ -1,0 +1,11 @@
+# 真实游戏导出数据较大，保留在本机，不入库
+datasets/real_world/
+datasets/movedecision_real/
+# 训练产物
+checkpoints/
+# 本地底模权重（Qwen3-4B-Instruct-2507 约 8GB，只留在本机，不入库）
+checkpoints/Qwen3-4B-Instruct-2507/
+artifacts/
+# Mod 编译产物
+game_mod/bin/
+game_mod/obj/

@@ -294,7 +294,9 @@ class MeowCoverCore:
         """把三轨对齐长度混音，返回 (audio, sr) 或 None"""
         try:
             vocal, sr = sf.read(vocal_path, dtype="float32")
-            tracks = [self._to_stereo(vocal, sr)]
+            # 人声单独增益：伴奏/和声原样，只把主唱抬高一点点
+            gain = float(getattr(self.config, "cover_vocal_gain", 1.0) or 1.0)
+            tracks = [self._to_stereo(vocal * gain, sr)]
             for p in (accomp_path, harmony_path):
                 if p and os.path.exists(p):
                     data, rate = sf.read(p, dtype="float32")

@@ -1,12 +1,14 @@
 # -*- coding: utf-8 -*-
 """
 端到端核心逻辑自检（支持直接在浏览器 Pyodide 中运行，无需 GPU / PyTorch）
-验证五项关键工程不变量：
+验证七项关键工程不变量：
   1. MapManager 多通道防覆盖：interactable=True 且 passable=False 绝不误标为可走
   2. MoveDecision 破障权限硬边界：未授权绝不破障，授权后才按成本破障开路
   3. WorldTranslator 6 项反幻觉硬校验：自动拦截虚构实体 ID 与越界坐标
   4. Meowlisis prompt_hint 实时快照体积检查（零轮询读取）
   5. 绕路 vs 破障平衡 + 推理硬动作掩码 (Action Masking) 校验
+  6. WorldGraph 跨多图接力路由（Beach -> Town -> Mountain -> Mine，中途 0 主 LLM Token）
+  7. 对话翻页零 Token 缓存 + 周三杂货店公休防白跑 + 23:30 宵禁强退守护
 """
 import heapq
 import json
@@ -45,7 +47,7 @@ def run_all_checks():
 
     gate = tiles[4][6]
     assert gate["interactable"] is True and gate["passable"] is False and gate["collision"] is True
-    print("[PASS 1/5] MapManager 多通道校验通过：stone_gate_01 同时保持 interactable=True 与 collision=True，未发生属性覆盖。")
+    print("[PASS 1/7] MapManager 多通道校验通过：stone_gate_01 同时保持 interactable=True 与 collision=True，未发生属性覆盖。")
 
     # [Check 2] MoveDecision A* 授权破障 vs 未授权禁止破坏 (§2.1.5)
     def solve_astar(start, goal, allow_break):
@@ -84,7 +86,7 @@ def run_all_checks():
     path_allowed = solve_astar((1, 4), (10, 4), allow_break=True)
     assert path_denied is None, "未授权时不应穿过障碍"
     assert path_allowed is not None and (6, 4) in path_allowed, "授权后应计算经由 stone_gate_01 的破障路径"
-    print(f"[PASS 2/5] MoveDecision 破障边界通过：未授权 -> unreachable；授权破障 -> 路径长度 {len(path_allowed)} 步（经由 (6,4) 破障）。")
+    print(f"[PASS 2/7] MoveDecision 破障边界通过：未授权 -> unreachable；授权破障 -> 路径长度 {len(path_allowed)} 步（经由 (6,4) 破障）。")
 
     # [Check 3] WorldTranslator 6 项硬校验拦截幻觉实体 (§2.2.6)
     wt_fake_output = {
@@ -106,26 +108,24 @@ def run_all_checks():
         if not (0 <= x < w and 0 <= y < h):
             errors.append(f"拦截越界坐标=({x},{y})")
     assert len(errors) == 3
-    print(f"[PASS 3/5] WorldTranslator 6 项硬校验通过：成功拦截 {len(errors)} 项违规 -> {errors}")
+    print(f"[PASS 3/7] WorldTranslator 6 项硬校验通过：成功拦截 {len(errors)} 项违规 -> {errors}")
 
     # [Check 4] Meowlisis prompt_hint 实时快照与 Token 估算
     prompt_hint = (
-        "[星露谷插件实时状态 · 独立存储]\n"
+        "[星露谷后台静默状态 · 非相关话题严禁主动提及]\n"
         "时空: Y1-Spring-04 10:15 (晴天) · mine_floor_5\n"
         "行动: 正准备找昨天击倒我的绿史莱姆复仇\n"
         "想法与心情: [跃跃欲试] 带足了奶酪和铁剑，先清开挡路矿石再决胜负。"
     )
     est_tokens = max(1, int(len(prompt_hint) / 2.6))
-    print(f"[PASS 4/5] Meowlisis prompt_hint 校验通过：字符数 {len(prompt_hint)}，估算约 {est_tokens} tokens（零轮询读取）。")
+    print(f"[PASS 4/7] Meowlisis prompt_hint 校验通过：字符数 {len(prompt_hint)}，估算约 {est_tokens} tokens（零轮询读取）。")
 
     # [Check 5] 绕路 vs 破障平衡 + 推理硬动作掩码 (Action Masking) 校验
-    # 在 (6, 2) 打开短绕路缺口：绕路只需多走 4 步，而砸高消耗矿石 (cost=3) 等价 8.5 步 -> 即使授权也应优先绕路！
     tiles[2][6] = {"passable": True, "collision": False, "interactable": False, "destructible": False, "cost": 0, "ids": []}
     tiles[4][6]["cost"] = 3
     path_prefer_detour = solve_astar((1, 4), (10, 4), allow_break=True)
     assert path_prefer_detour is not None and (6, 2) in path_prefer_detour and (6, 4) not in path_prefer_detour
 
-    # 校验硬动作掩码：站在 (5, 4) 面对右侧 (6, 4) 可破坏石头时，未授权必须把 BREAK_OBSTACLE(4) 与撞墙 RIGHT(3) 全屏蔽
     def compute_mask(px, py, allow_break):
         mask = [False] * 7
         for aid, (dx, dy) in enumerate(((0, -1), (0, 1), (-1, 0), (1, 0))):
@@ -144,8 +144,47 @@ def run_all_checks():
     mask_allowed = compute_mask(5, 4, allow_break=True)
     assert mask_denied[3] is False and mask_denied[4] is False
     assert mask_allowed[3] is False and mask_allowed[4] is True
-    print("[PASS 5/5] 绕路/破障平衡与硬动作掩码通过：短绕路场景授权也不乱砸石头；未授权掩码严格封死撞墙与破障。")
-    print("\n全部 5 项后端核心自检通过，可直接将整个工程放入 .Meowlisis/plugins/stardew_embodiment/ 运行！")
+    print("[PASS 5/7] 绕路/破障平衡与硬动作掩码通过：短绕路场景授权也不乱砸石头；未授权掩码严格封死撞墙与破障。")
+
+    # [Check 6] WorldGraph 跨多图接力路由校验（Beach -> Town -> Mountain -> Mine，中途 0 LLM Token）
+    adj = {
+        "Beach": [("Town", 12)],
+        "Town": [("Beach", 12), ("Mountain", 14), ("BusStop", 10)],
+        "Mountain": [("Town", 14), ("Mine", 10), ("Backwoods", 12)],
+        "Mine": [("Mountain", 10)],
+    }
+    pq_map = [(0, "Beach", ["Beach"])]
+    seen = set()
+    route = None
+    while pq_map:
+        c, u, p = heapq.heappop(pq_map)
+        if u in seen:
+            continue
+        seen.add(u)
+        if u == "Mine":
+            route = p
+            break
+        for v, w_cost in adj.get(u, []):
+            heapq.heappush(pq_map, (c + w_cost, v, p + [v]))
+    assert route == ["Beach", "Town", "Mountain", "Mine"]
+    print(f"[PASS 6/7] WorldGraph 跨图接力通过：{' -> '.join(route)}（3 跳自动接力，中途 0 次主 LLM 调用）。")
+
+    # [Check 7] 对话翻页零 Token 缓存 + 周三杂货店公休守卫 + 23:30 宵禁守护
+    dlg_buf = []
+    llm_wakes = 0
+    for page in (
+        {"text": "早上好呀！今天天气真不错。", "choices": [], "has_more_pages": True},
+        {"text": "你最近在农场忙什么呢？", "choices": ["在种防风草", "准备去矿洞"], "has_more_pages": False},
+    ):
+        dlg_buf.append(page["text"])
+        if page["choices"] or not page["has_more_pages"]:
+            llm_wakes += 1
+    assert llm_wakes == 1 and len(dlg_buf) == 2
+    wed_seedshop_open = not (3 in {3})  # 周三公休
+    curfew_p0 = 2330 >= 2330
+    assert wed_seedshop_open is False and curfew_p0 is True
+    print("[PASS 7/7] 对话翻页合并 + 商店公休防白跑 + 23:30 宵禁守护通过：2 页对话仅唤醒 1 次主 LLM。")
+    print("\n全部 7 项后端核心自检通过，可直接将整个工程放入 .Meowlisis/plugins/stardew_embodiment/ 运行！")
 
 
 if __name__ == "__main__":

@@ -10,19 +10,40 @@ from pathlib import Path
 
 import torch
 from datasets import load_dataset
-from peft import LoraConfig
-from transformers import AutoModelForCausalLM, AutoTokenizer, BitsAndBytesConfig
+from peft import LoraConfig, get_peft_model
+from transformers import AutoModelForCausalLM, AutoTokenizer, BitsAndBytesConfig, TrainerCallback
 from trl import SFTConfig, SFTTrainer
+
+
+class ForceSaveCallback(TrainerCallback):
+    """不依赖 Trainer 内部 save_strategy 的兜底：每 N 个 optimizer step 强制落盘。"""
+
+    def __init__(self, steps: int) -> None:
+        self.steps = max(1, int(steps))
+
+    def on_step_end(self, args, state, control, **kwargs):
+        if state.global_step > 0 and state.global_step % self.steps == 0:
+            control.should_save = True
+        return control
 
 
 def train_sft(
     dataset_path: Path,
     output_dir: Path,
+    val_dataset_path: Path | None = None,
     base_model: str = "Qwen/Qwen3-1.7B",
     lora_r: int = 16,
+    epochs: int = 1,
+    learning_rate: float = 1e-4,
     use_qlora: bool = True,
+    batch_size: int = 4,
+    grad_accum: int = 4,
+    max_length: int = 3072,
+    use_gradient_checkpointing: bool = False,
+    max_steps: int = -1,
+    resume_from_checkpoint: str = "",
 ) -> None:
-    tokenizer = AutoTokenizer.from_pretrained(base_model, trust_remote_code=True)
+    tokenizer = AutoTokenizer.from_pretrained(base_model, trust_remote_code=False)
     if tokenizer.pad_token is None:
         tokenizer.pad_token = tokenizer.eos_token
 
@@ -41,50 +62,78 @@ def train_sft(
         base_model,
         quantization_config=quant_cfg,
         torch_dtype=torch.bfloat16,
-        device_map="auto",
-        trust_remote_code=True,
+        device_map="auto" if use_qlora else {"": 0},
+        trust_remote_code=False,
+        use_kernels=False,
+        attn_implementation="sdpa",
     )
 
     peft_config = LoraConfig(
         r=lora_r,
         lora_alpha=lora_r * 2,
-        lora_dropout=0.05,
+        lora_dropout=0.10,  # 提升 dropout 防止 2B 模型死记坐标与模板
         bias="none",
         task_type="CAUSAL_LM",
         target_modules=["q_proj", "k_proj", "v_proj", "o_proj", "gate_proj", "up_proj", "down_proj"],
     )
 
-    raw_ds = load_dataset("json", data_files=str(dataset_path), split="train")
-    split = raw_ds.train_test_split(test_size=0.05, seed=42)
+    # 显式挂 LoRA，避免 Trainer 在量化模型上漏挂 adapter 导致全参数训练/OOM。
+    model = get_peft_model(model, peft_config)
+    model.print_trainable_parameters()
+
+    if val_dataset_path is not None and val_dataset_path.exists():
+        # 严格按地点留出验证集（如 Forest），彻底杜绝随机切分造成同地图泄露！
+        train_ds = load_dataset("json", data_files=str(dataset_path), split="train")
+        eval_ds = load_dataset("json", data_files=str(val_dataset_path), split="train")
+    else:
+        raw_ds = load_dataset("json", data_files=str(dataset_path), split="train")
+        split = raw_ds.train_test_split(test_size=0.05, seed=42)
+        train_ds, eval_ds = split["train"], split["test"]
+    train_ds = train_ds.select_columns(["messages"])
+    eval_ds = eval_ds.select_columns(["messages"])
 
     sft_args = SFTConfig(
         output_dir=str(output_dir),
-        num_train_epochs=3,
-        per_device_train_batch_size=8,
-        gradient_accumulation_steps=4,
-        learning_rate=2e-4,
+        num_train_epochs=epochs,  # 严禁在模板化数据上盲跑 3 个 epoch！默认 1 epoch 即可
+        max_steps=max_steps,
+        per_device_train_batch_size=batch_size,
+        gradient_accumulation_steps=grad_accum,
+        learning_rate=learning_rate,  # 1e-4 防 loss 40 步砸穿死背模板
+        weight_decay=0.05,
         lr_scheduler_type="cosine",
-        warmup_ratio=0.05,
+        warmup_steps=10,
         bf16=True,
-        logging_steps=20,
+        gradient_checkpointing=use_gradient_checkpointing,
+        optim="paged_adamw_8bit" if use_qlora else "adamw_torch_fused",
+        dataset_text_field=None,
+        logging_steps=10,
         eval_strategy="steps",
-        eval_steps=200,
+        eval_steps=50,
         save_strategy="steps",
-        save_steps=200,
-        max_length=1536,
+        save_steps=50,
+        save_total_limit=3,
+        load_best_model_at_end=True,
+        metric_for_best_model="eval_loss",
+        greater_is_better=False,
+        max_length=max_length,
     )
 
     trainer = SFTTrainer(
         model=model,
         args=sft_args,
-        train_dataset=split["train"],
-        eval_dataset=split["test"],
+        train_dataset=train_ds,
+        eval_dataset=eval_ds,
         processing_class=tokenizer,
-        peft_config=peft_config,
+        callbacks=[ForceSaveCallback(50)],
     )
-    trainer.train()
-    trainer.save_model(str(output_dir / "lora_adapter"))
-    print(f"WorldTranslator SFT 训练完成，LoRA 权重保存在：{output_dir / 'lora_adapter'}")
+    print(
+        f"save_strategy={trainer.args.save_strategy} save_steps={trainer.args.save_steps} "
+        f"eval_steps={trainer.args.eval_steps} train_rows={len(train_ds)} eval_rows={len(eval_ds)}",
+        flush=True,
+    )
+    trainer.train(resume_from_checkpoint=resume_from_checkpoint or None)
+    trainer.save_model(str(output_dir / "lora_adapter_best"))
+    print(f"WorldTranslator SFT 完成，eval_loss 最优 LoRA 权重已保存：{output_dir / 'lora_adapter_best'}")
 
 
 def evaluate_worldtranslator_gates(
@@ -100,12 +149,13 @@ def evaluate_worldtranslator_gates(
     """
     import json
 
+    if predictions_path is None or not predictions_path.exists():
+        raise SystemExit(
+            "拒绝用 ground-truth 自评：必须提供 --predictions（模型真实输出 JSONL），"
+            "否则四项门禁没有意义。"
+        )
     rows = [json.loads(line) for line in dataset_path.read_text(encoding="utf-8").splitlines() if line.strip()]
-    preds = (
-        [line for line in predictions_path.read_text(encoding="utf-8").splitlines() if line.strip()]
-        if predictions_path and predictions_path.exists()
-        else [r["messages"][2]["content"] for r in rows]
-    )
+    preds = [line for line in predictions_path.read_text(encoding="utf-8").splitlines() if line.strip()]
 
     total = min(len(rows), len(preds))
     json_ok = 0
@@ -161,14 +211,43 @@ def evaluate_worldtranslator_gates(
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
-    parser.add_argument("--data", type=Path, default=Path("datasets/worldtranslator_sft.jsonl"))
-    parser.add_argument("--out", type=Path, default=Path("checkpoints/worldtranslator_1b_lora"))
+    parser.add_argument("--data", type=Path, default=Path("datasets/real_world/wt/train.jsonl"))
+    parser.add_argument("--val-data", type=Path, default=Path("datasets/real_world/wt/val_holdout_forest.jsonl"))
+    parser.add_argument("--out", type=Path, default=Path("checkpoints/worldtranslator_lora"))
     parser.add_argument("--base-model", type=str, default="Qwen/Qwen3-1.7B")
+    parser.add_argument("--epochs", type=int, default=1)
+    parser.add_argument("--lr", type=float, default=1e-4)
+    parser.add_argument("--batch-size", type=int, default=4)
+    parser.add_argument("--grad-accum", type=int, default=4)
+    parser.add_argument("--max-length", type=int, default=3072)
+    parser.add_argument("--gradient-checkpointing", action="store_true",
+                        help="省显存但更慢；24G 上默认关闭以榨速度")
+    parser.add_argument("--bf16-lora", action="store_true",
+                        help="不用 4bit QLoRA，直接 bf16 全精度 LoRA；4090 24G 更快")
+    parser.add_argument("--max-steps", type=int, default=-1,
+                        help="只跑指定步数，用于测速/短跑")
+    parser.add_argument("--resume", type=str, default="",
+                        help="从某个 checkpoint-* 目录继续训练")
     parser.add_argument("--eval-only", action="store_true", help="仅运行 4 项门禁评测，不启动训练")
     parser.add_argument("--predictions", type=Path, default=None, help="待评测模型输出 JSONL（每行一条 JSON）")
     args = parser.parse_args()
     if args.eval_only:
         passed = evaluate_worldtranslator_gates(args.data, args.predictions)
         raise SystemExit(0 if passed else 1)
-    train_sft(args.data, args.out, base_model=args.base_model)
-    evaluate_worldtranslator_gates(args.data)
+    train_sft(
+        args.data,
+        args.out,
+        val_dataset_path=args.val_data,
+        base_model=args.base_model,
+        epochs=args.epochs,
+        learning_rate=args.lr,
+        batch_size=args.batch_size,
+        grad_accum=args.grad_accum,
+        max_length=args.max_length,
+        use_gradient_checkpointing=args.gradient_checkpointing,
+        use_qlora=not args.bf16_lora,
+        max_steps=args.max_steps,
+        resume_from_checkpoint=args.resume,
+    )
+    print("训练完成。验收必须用模型真实输出：")
+    print(f"  --eval-only --data {args.val_data} --predictions <模型输出.jsonl>")

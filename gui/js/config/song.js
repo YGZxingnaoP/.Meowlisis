@@ -112,6 +112,8 @@ Object.assign(Config, {
                 '0.5=关闭保护，越低保护越强') +
             this._num('音量包络融合', 'meowsinger.cover.rms_mix_rate', 1, 0, 1, 0.05,
                 '1=不融合，有爆音可调 0.5~0.9') +
+            this._num('人声增益', 'meowsinger.cover.vocal_gain', 1.4, 0.5, 3, 0.05,
+                '翻唱人声相对伴奏的增益：1=原样，越大主唱越突出') +
             this._select('输出采样率', 'meowsinger.cover.resample_sr', [
                 {value:0, label:'0（模型默认）'}, {value:44100, label:'44100'}, {value:48000, label:'48000'}
             ], 0, '一般保持 0') +

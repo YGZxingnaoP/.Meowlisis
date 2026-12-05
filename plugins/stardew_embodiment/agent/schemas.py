@@ -56,6 +56,10 @@ class TileCell:
     break_cost: int = 0
     dynamic_entity_id: Optional[str] = None
     state: str = "ground"
+    # 真实游戏导出的逐格规则：踩上去会传送的 Warp、可开的室内门。
+    # 训练与推理必须用同一份数据，禁止在 Python 侧猜。
+    touch_warp: bool = False
+    closed_door: bool = False
 
 
 @dataclass
@@ -124,20 +128,20 @@ class PersonalityTraits:
 @dataclass
 class LiveContextSnapshot:
     """推送更新的内存态只读快照，供 Meowlisis 主链路 O(1) 读取（不轮询游戏）。"""
-    day_stamp: str = "Y1-Spring-04"
-    clock: str = "09:20"
-    weather: str = "晴天"
-    location: str = "farm"
-    energy: int = 240
-    max_energy: int = 270
-    health: int = 100
-    max_health: int = 100
-    money: int = 1280
-    current_goal: str = "准备去矿洞找上次打晕我的绿史莱姆复仇"
-    current_activity: str = "正在整理背包里的奶酪和铁剑"
-    current_thought: str = "昨天被史莱姆阴了一把真不服气，今天带够补给再去会会它。"
-    current_mood: str = "跃跃欲试"
-    recent_memory_brief: str = "Y1-Spring-03：矿洞第5层被绿史莱姆击倒，立志复仇"
+    day_stamp: str = "未连接"
+    clock: str = "--:--"
+    weather: str = "未知"
+    location: str = "未知"
+    energy: int = 0
+    max_energy: int = 0
+    health: int = 0
+    max_health: int = 0
+    money: int = 0
+    current_goal: str = "等待游戏连接"
+    current_activity: str = "尚未连接 8766"
+    current_thought: str = ""
+    current_mood: str = "平静"
+    recent_memory_brief: str = ""
     pending_share: Optional[str] = None
     pending_share_reason: str = ""
 

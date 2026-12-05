@@ -9,6 +9,7 @@ WorldTranslator Service (Model 1: ~1B SFT 小型语言模型)
 from __future__ import annotations
 
 import json
+import time
 import urllib.request
 from dataclasses import dataclass
 from typing import Any, Dict, List, Optional, Tuple
@@ -31,6 +32,10 @@ class WorldTranslatorService:
     ) -> None:
         self.endpoint_url = endpoint_url  # 例如本地 vLLM / llama.cpp: http://127.0.0.1:8001/v1/chat/completions
         self.model_name = model_name
+        self._cache_key = None
+        self._cache_out: Optional[WorldTranslatorOutput] = None
+        self._cache_ts = 0.0
+        self.cache_ttl = 3.0  # 同一地图/同一目标 3 秒内不重复跑 WT
 
     def build_input(
         self,
@@ -39,32 +44,42 @@ class WorldTranslatorService:
         goal: str,
         intent_reason: str = "",
     ) -> WorldTranslatorInput:
+        px, py = map_mgr.player_pos
+
+        def dist(x: int, y: int) -> int:
+            return abs(int(x) - px) + abs(int(y) - py)
+
+        nearest = sorted(map_mgr.objects.values(), key=lambda o: dist(*o.position))[:16]
+        nearest_entities = sorted(ent_mgr.entities.values(), key=lambda e: dist(*e.position))[:8]
         return WorldTranslatorInput(
             map=map_mgr.map_name,
             map_version=map_mgr.version,
-            player={"position": list(map_mgr.player_pos)},
+            player={"position": [px, py]},
             current_focus={"goal": goal, "intent_reason": intent_reason},
             objects=[
                 {
                     "id": o.id,
                     "type": o.type,
                     "name": o.name,
+                    "display": o.name,
                     "position": list(o.position),
                     "state": o.state,
                     "interactable": o.interactable,
                     "destructible": o.destructible,
+                    "break_cost": o.break_cost,
                 }
-                for o in map_mgr.objects.values()
+                for o in nearest
             ],
             dynamic_entities=[
                 {
                     "id": e.id,
                     "kind": e.kind,
                     "name": e.name,
+                    "display": e.name,
                     "position": list(e.position),
                     "state": e.state,
                 }
-                for e in ent_mgr.entities.values()
+                for e in nearest_entities
             ],
         )
 
@@ -75,10 +90,23 @@ class WorldTranslatorService:
         goal: str,
         intent_reason: str = "",
     ) -> Tuple[WorldTranslatorOutput, ValidationReport]:
+        cache_key = (map_mgr.map_name, map_mgr.version, str(goal))
+        if (
+            cache_key == self._cache_key
+            and self._cache_out is not None
+            and time.time() - self._cache_ts < self.cache_ttl
+        ):
+            return self._cache_out, ValidationReport(True, [])
+
         wt_input = self.build_input(map_mgr, ent_mgr, goal, intent_reason)
 
         if self.endpoint_url:
-            raw_out = self._call_local_1b_model(wt_input)
+            try:
+                raw_out = self._call_local_1b_model(wt_input)
+            except Exception as exc:  # noqa: BLE001
+                # 本地推理服务挂掉/超时不能让整条决策链崩；诚实退回程序级筛选。
+                safe_out = self._deterministic_fallback(wt_input)
+                return safe_out, ValidationReport(False, [f"WT 推理不可用: {exc}"])
         else:
             raw_out = self._deterministic_fallback(wt_input)
 
@@ -87,6 +115,9 @@ class WorldTranslatorService:
             # 校验失败时安全退回程序级筛选，绝不把幻觉 JSON 喂给主 LLM
             safe_out = self._deterministic_fallback(wt_input)
             return safe_out, report
+        self._cache_key = cache_key
+        self._cache_out = raw_out
+        self._cache_ts = time.time()
         return raw_out, report
 
     def _call_local_1b_model(self, wt_input: WorldTranslatorInput) -> WorldTranslatorOutput:

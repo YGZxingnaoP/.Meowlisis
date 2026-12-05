@@ -656,6 +656,8 @@ window.__LOCALES__['en'] = {
     "索引占比": "Index Blend",
     "清辅音保护": "Unvoiced Consonant Protection",
     "音量包络融合": "Volume Envelope Blend",
+    "人声增益": "Vocal Gain",
+    "翻唱人声相对伴奏的增益：1=原样，越大主唱越突出": "Gain of the cover vocal relative to the accompaniment: 1 = unchanged, higher = more prominent lead vocal",
     "学歌模式": "Learning Mode",
     "学歌触发语": "Learning Trigger Phrase",
     "停止": "Stop",
