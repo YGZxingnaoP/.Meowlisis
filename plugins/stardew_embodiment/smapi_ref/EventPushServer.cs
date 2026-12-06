@@ -1,5 +1,3 @@
-// DEPRECATED：早期 WebSocket 8769 参考实现，未编译、未安装。
-// 当前真实执行层是 game_mod/StardewEmbodiment（REST 8766），请勿把本文件当运行代码。
 using System;
 using System.Collections.Concurrent;
 using System.Net;

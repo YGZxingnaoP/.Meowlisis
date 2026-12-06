@@ -9,3 +9,7 @@ artifacts/
 # Mod 缂栬瘧浜х墿
 game_mod/bin/
 game_mod/obj/
+
+# 生成的训练数据集（可由 tools/ 脚本从 real_world 重建）
+datasets/wt_v2_sft/
+datasets/movedecision_v3/

@@ -1,6 +1,6 @@
 {
   "dataset": "stardew_movedecision_2d",
-  "exported_episodes": 5,
+  "exported_episodes": 7,
   "map_size": [
     14,
     10
@@ -11,6 +11,8 @@
     "dynamic_obstacle",
     "entity_tracking",
     "authorized_break",
-    "map_recovery"
+    "map_recovery",
+    "portal_approach_and_enter",
+    "portal_avoidance_transit"
   ]
 }

@@ -118,6 +118,20 @@ namespace StardewEmbodiment
             }
             obj["tile_sheets"] = sheets;
 
+            // 地图级原始属性（Warp / TouchAction / Action / NPC / Buildings …）：
+            // 这是"跨图连接点、门、动作、刷怪"在 XNB 里的真实存放位置，全量导出必须带上。
+            var mapProps = new JsonObject();
+            try
+            {
+                foreach (string key in map.Properties.Keys)
+                {
+                    try { mapProps[key] = map.Properties[key]?.ToString() ?? ""; }
+                    catch { }
+                }
+            }
+            catch { }
+            obj["properties"] = mapProps;
+
             var layers = new JsonArray();
             foreach (var layer in map.Layers)
             {

@@ -1,734 +1,652 @@
 # -*- coding: utf-8 -*-
-"""
-AgentController: 主 LLM 高层语义决策编排器（事件回调驱动，无高频轮询）
-四条链路：
-1. 环境信息链: SMAPI → MapManager/EntityManager → WorldTranslator(1B+6项校验) → JSON → 主 LLM
-2. 操作执行链: 主 LLM → MoveDecision(A*+2D模型) → SMAPI
-3. 其他操作链: 主 LLM → 进食/攻击/防御/换工具/睡觉 → SMAPI
-4. 事件反馈链: SMAPI 推送 TaskCompleted / CombatAlert / DayStarted → 唤醒下一轮决策
+"""Stardew v2 语义运行核：主 LLM 宏计划 -> WT v2 四态接地 -> 真实执行器。
+
+设计原则（与 implementation_plan 对齐）：
+- 主 LLM 只出"带明确行动指向"的 MacroPlanStep（允许 location_hint=unknown），不编坐标；
+- WT v2 负责把每一步接地成真实地图/候选巡检/简单原语；
+- 执行器只走 52 个真实 Mod 原语，遇到复杂界面立刻挂起升级主 LLM；
+- P0/P1/P2/P3 分级中断 + plan_epoch 乐观锁 + 双阶段快照，保证"说的和做的一致"；
+- prompt_hint 走 O(1) 内存快照，零轮询、零阻塞。
 """
 from __future__ import annotations
 
-import asyncio
-import inspect
 import json
-import re
+import threading
 import time
-from typing import Any, Callable, Dict, List, Optional
+from typing import Any, Dict, List, Optional
 
-from .game_bridge import SMAPIEventBridge
-from .game_knowledge import evaluate_curfew_and_vitals, lookup_npc_hint, parse_clock_int
-from .map_manager import EntityManager, MapManager
-from .memory_manager import PluginMemoryManager
-from .move_decision_service import MoveDecisionService
-from .schemas import DynamicEntity, LiveContextSnapshot, MoveDecisionTask
-from .world_translator_service import WorldTranslatorService
+from .executor_v2 import ExecResult, StardewExecutorV2
+from .rest_client import StardewRestClient, StardewRestError
+from .schemas import LiveContextSnapshot
+from .schemas_v2 import (
+    MacroPlanResponse,
+    MacroPlanStep,
+    RawAuditLogger,
+    TargetHint,
+    parse_strict_macro_response,
+)
+from .world_data import WorldData
+from .world_translator_v2 import WorldTranslatorV2Service
+
+COMPLEX_UI_TOOLS = (
+    "choose_dialogue", "say", "buy", "sell", "ship_items", "set_name", "choose_profession",
+    "menu_click", "festival", "leave_festival", "fight", "eat",
+)
 
 
-# 仅高情绪/里程碑事件允许触发主动分享，日常浇水/走路/挖矿绝不刷屏打扰用户
-SHAREABLE_MILESTONES = {
-    "revenge_completed",
-    "passed_out",
-    "rare_loot",
-    "npc_milestone",
-    "first_harvest",
-    "daily_diary_written",
-}
+class TokenLedger:
+    def __init__(self) -> None:
+        self.main_llm_calls = 0
+        self.prompt_tokens = 0
+        self.completion_tokens = 0
+        self.wt_calls = 0
+        self.local_primitives = 0
+        self.candidate_retries = 0
+
+    def record_main_llm(self, prompt_tokens: int, completion_tokens: int) -> None:
+        self.main_llm_calls += 1
+        self.prompt_tokens += int(prompt_tokens)
+        self.completion_tokens += int(completion_tokens)
+
+    def summary(self) -> Dict[str, int]:
+        return {
+            "main_llm_calls": self.main_llm_calls,
+            "prompt_tokens": self.prompt_tokens,
+            "completion_tokens": self.completion_tokens,
+            "wt_calls": self.wt_calls,
+            "local_primitives": self.local_primitives,
+            "candidate_retries": self.candidate_retries,
+        }
 
 
 class StardewAgentController:
     def __init__(
         self,
-        bridge: SMAPIEventBridge,
-        map_mgr: MapManager,
-        ent_mgr: EntityManager,
-        wt_service: WorldTranslatorService,
-        move_service: MoveDecisionService,
-        memory: PluginMemoryManager,
-        llm_chat_fn: Optional[Callable[[List[Dict[str, str]]], str]] = None,
-        on_proactive_share: Optional[Callable[[str, str], None]] = None,
-        min_share_interval_sec: float = 900.0,
+        rest: Optional[StardewRestClient] = None,
+        world: Optional[WorldData] = None,
+        wt_service: Optional[WorldTranslatorV2Service] = None,
+        executor: Optional[StardewExecutorV2] = None,
+        memory: Any = None,
+        llm_chat_fn: Any = None,
+        poll_interval: float = 2.0,
+        config: Optional[Dict[str, Any]] = None,
     ) -> None:
-        self.bridge = bridge
-        self.map_mgr = map_mgr
-        self.ent_mgr = ent_mgr
-        self.wt_service = wt_service
-        self.move_service = move_service
+        self.rest = rest or StardewRestClient()
+        self.world = world
+        self.wt = wt_service
+        self.executor = executor
         self.memory = memory
         self.llm_chat_fn = llm_chat_fn
-        self.on_proactive_share = on_proactive_share
-        self.min_share_interval_sec = min_share_interval_sec
-        self._last_share_ts = 0.0
+        self.poll_interval = max(0.5, float(poll_interval))
+        self.config = dict(config or {})
 
-        self.active_travel: Optional[Dict[str, Any]] = None
-        self.active_ui_state: Optional[Dict[str, Any]] = None
-        self._dialogue_buffer: List[str] = []
-        self._weekday: int = 4  # 1=Mon..7=Sun，DayStarted/TimeChanged 时实时校准
-        self._soft_curfew_warned = False
-
-        self.live_context = LiveContextSnapshot()
         self.playing = False
-        self.connected = False
-        self.save_name = ""
+        self.live_context = LiveContextSnapshot()
+        self.ledger = TokenLedger()
+        self.audit = RawAuditLogger()
+
         self.plan_epoch = 0
-        self.active_move_task: Optional[Dict[str, Any]] = None
+        self.macro: Optional[MacroPlanResponse] = None
+        self.macro_queue: List[MacroPlanStep] = []
+        self.active_step: Optional[MacroPlanStep] = None
+        self.last_result: Optional[ExecResult] = None
+        self.pending_user_intent: Optional[str] = None
         self.interrupted_task: Optional[Dict[str, Any]] = None
-        self._day_events: List[str] = []
+        self.active_ui_state: Optional[Dict[str, Any]] = None
+        self.on_proactive_share: Any = None
 
-        # 完整事件总线：4 级中断 + 跨图接力 + 对话/菜单状态机 + 动作回执 + 宵禁守护 + 睡前日记
-        self.bridge.on("DayStarted", self.on_day_started)
-        self.bridge.on("DayEnding", self.on_day_ending)
-        self.bridge.on("TimeChanged", self.on_time_changed)
-        self.bridge.on("MapChanged", self.on_map_changed)
-        self.bridge.on("DialogueOpened", self.on_dialogue_opened)
-        self.bridge.on("MenuOpened", self.on_menu_opened)
-        self.bridge.on("ActionResult", self.on_action_result)
-        self.bridge.on("MilestoneReached", self.on_milestone_reached)
-        self.bridge.on("TaskCompleted", self.on_task_completed)
-        self.bridge.on("CombatAlert", self.on_p0_critical_interrupt)
-        self.bridge.on("VitalsCritical", self.on_p0_critical_interrupt)
-        self.bridge.on("UserIntent", self.on_p1_user_intent)
-        self.bridge.on("EntityMoved", self.on_p3_silent_local_update)
-        self.bridge.on("StateSnapshot", self.on_state_snapshot)
-        self.bridge.on("PlayerMoved", self.on_player_moved)
-        self.bridge.on("SaveLoaded", self.on_save_loaded)
+        self._thread: Optional[threading.Thread] = None
+        self._stop = threading.Event()
+        self._lock = threading.RLock()
+        self._last_share_ts = 0.0
+        self._last_share_kind = ""
+        self._day_stamp = ""
+        self._recent_events: List[Dict[str, Any]] = []
+        self._tick_count = 0
+        self.last_error = ""
+        # P0 边沿触发 / 界面去重 / 升级冷却（防止每 tick 重复规划、重复点界面）
+        self._p0_reason = ""
+        self._p0_ts = 0.0
+        self._ui_signature = ""
+        self._ui_ts = 0.0
+        self._escalate_until = 0.0
+        self._last_escalation = ""
+        self._live_refresh_ts = 0.0
 
-    async def on_state_snapshot(self, event: Dict[str, Any]) -> None:
-        """把 /state 的真实 meta 映射到内存快照；所有字段都来自游戏，不猜。"""
-        state = event.get("state") or {}
+    # ---------------- 生命周期 ----------------
+    def start_playing(self, save: Optional[str] = None) -> Dict[str, Any]:
+        info: Dict[str, Any] = {"ok": False}
+        try:
+            if save:
+                self.rest.load(save)
+            state = self.rest.state()
+            info = {"ok": bool(state.get("ready")), "save": state.get("save")}
+        except StardewRestError as exc:
+            return {"ok": False, "reason": str(exc)}
+        self.playing = True
+        self.ensure_thread()
+        return info
+
+    def stop_playing(self) -> None:
+        self.playing = False
+
+    def ensure_thread(self) -> None:
+        with self._lock:
+            if self._thread and self._thread.is_alive():
+                return
+            self._stop.clear()
+            self._thread = threading.Thread(target=self._loop, name="stardew-embodiment-v2", daemon=True)
+            self._thread.start()
+
+    def stop_thread(self) -> None:
+        self._stop.set()
+        t = self._thread
+        if t and t.is_alive():
+            t.join(timeout=5.0)
+
+    def _loop(self) -> None:
+        while not self._stop.is_set():
+            try:
+                if self.playing:
+                    self.tick()
+            except Exception as exc:  # noqa: BLE001
+                self.last_error = f"{type(exc).__name__}: {exc}"
+            self._stop.wait(self.poll_interval)
+
+    # ---------------- 主循环 ----------------
+    def tick(self) -> Dict[str, Any]:
+        self._tick_count += 1
+        try:
+            state = self.rest.state()
+        except StardewRestError as exc:
+            self.live_context.current_activity = f"游戏未连接：{exc}"
+            return {"connected": False, "reason": str(exc)}
+
+        meta = state.get("meta") or {}
+        self._refresh_snapshot(meta)
+        self._poll_events()
+        now = time.time()
+        if self.world is not None and now - self._live_refresh_ts > 20.0:
+            self._live_refresh_ts = now
+            try:
+                self.world.update_live(self.rest.npcs_and_pets())
+            except Exception:  # noqa: BLE001
+                pass
+
+        player = meta.get("player") or {}
+        health = int(player.get("health") or 0)
+        max_health = max(1, int(player.get("max_health") or 1))
+        energy = int(player.get("energy") or 0)
+        clock = int((meta.get("game") or {}).get("time") or 0)
+
+        # P0：濒死 / 体力见底 / 宵禁 -> 边沿触发一次硬打断（避免每 tick 重规划）
+        p0 = None
+        if health <= max_health * 0.25:
+            p0 = "health_critical"
+        elif energy <= 8:
+            p0 = "energy_depleted"
+        elif clock >= 2500:
+            p0 = "past_midnight"
+        if p0:
+            now = time.time()
+            if p0 != self._p0_reason or now - self._p0_ts > 90.0:
+                self._p0_reason = p0
+                self._p0_ts = now
+                self._p0_interrupt(p0)
+            # 不 return：让已经排好的"回家睡觉"救援计划在本轮继续执行
+        elif self._p0_reason:
+            self._p0_reason = ""
+            self._p0_ts = 0.0
+
+        menu = (meta.get("menu") or {})
+        if menu.get("type"):
+            self.active_ui_state = menu
+            return self._handle_ui(menu, meta)
+        self.active_ui_state = None
+        self._ui_signature = ""
+
+        if self.pending_user_intent:
+            intent, self.pending_user_intent = self.pending_user_intent, None
+            self._replan(user_intent=intent)
+            return {"replan": intent}
+
+        if not self.active_step and not self.macro_queue:
+            self._request_macro_plan()
+
+        if not self.active_step and self.macro_queue:
+            self.active_step = self.macro_queue.pop(0)
+            self.active_step.status = "active"
+            self.live_context.current_goal = self.active_step.intent_text
+
+        step = self.active_step
+        if not step:
+            return {"idle": True}
+
+        result = self._ground_and_execute(step)
+        self.last_result = result
+        if result.needs_escalation:
+            self._escalate(result)
+        elif result.ok:
+            step.status = "completed"
+            self.active_step = None
+            self.live_context.current_activity = f"完成：{step.intent_text}"
+        else:
+            step.status = "escalated"
+            self.active_step = None
+            self._escalate(result)
+        return {"step": step.step_id, "result": result.to_dict()}
+
+    # ---------------- 状态快照 ----------------
+    def _refresh_snapshot(self, meta: Dict[str, Any]) -> None:
+        game = meta.get("game") or {}
+        player = meta.get("player") or {}
+        c = self.live_context
+        c.day_stamp = f"Y{game.get('year', 1)}-{game.get('season', '')}-{int(game.get('day') or 0):02d}"
+        t = int(game.get("time") or 0)
+        c.clock = f"{t // 100:02d}:{t % 100:02d}"
+        c.weather = "雨天" if game.get("raining") else ("雪天" if game.get("snowing") else "晴天")
+        c.location = str(player.get("location") or "")
+        c.energy = int(player.get("energy") or 0)
+        c.max_energy = int(player.get("max_energy") or 0)
+        c.health = int(player.get("health") or 0)
+        c.max_health = int(player.get("max_health") or 0)
+        c.money = int(player.get("money") or 0)
+        if self._day_stamp and c.day_stamp != self._day_stamp:
+            self._on_new_day()
+        self._day_stamp = c.day_stamp
+
+    def _on_new_day(self) -> None:
+        self.macro = None
+        self.macro_queue.clear()
+        self.active_step = None
+        self.maybe_emit_proactive_share("day_started", f"新的一天开始了（{self._day_stamp}）")
+
+    def _poll_events(self) -> None:
+        try:
+            events = self.rest.events()
+        except StardewRestError:
+            return
+        for ev in events[-20:]:
+            self._recent_events.append(ev)
+            name = str(ev.get("event") or "")
+            data = ev.get("data") or {}
+            if name == "DayEnding":
+                self.maybe_emit_proactive_share("day_ending", "今天忙完了，准备睡觉")
+            elif name in ("LevelUp", "Achievement"):
+                self.maybe_emit_proactive_share(name, str(data)[:120])
+        self._recent_events = self._recent_events[-50:]
+
+    def maybe_emit_proactive_share(self, kind: str, message: str, force: bool = False) -> bool:
+        now = time.time()
+        cooldown = float(self.config.get("share_cooldown_sec") or 1800)
+        if not force and (now - self._last_share_ts < cooldown or kind == self._last_share_kind):
+            return False
+        self._last_share_ts = now
+        self._last_share_kind = kind
+        self.live_context.pending_share = message
+        self.live_context.pending_share_reason = kind
+        if callable(self.on_proactive_share):
+            try:
+                self.on_proactive_share(kind, message)
+            except Exception:  # noqa: BLE001
+                pass
+        return True
+
+    def consume_pending_share(self) -> Optional[str]:
+        return self.live_context.consume_pending_share()
+
+    @property
+    def recent_memory_brief(self) -> str:
+        return self.live_context.recent_memory_brief
+
+    # ---------------- 中断 ----------------
+    def _p0_interrupt(self, reason: str) -> None:
+        if self.active_step:
+            self.interrupted_task = {
+                "step": self.active_step.to_dict(),
+                "result": (self.last_result.to_dict() if self.last_result else None),
+            }
+        self.macro_queue.clear()
+        self.active_step = None
+        try:
+            if reason in ("health_critical", "past_midnight"):
+                self.rest.get("/cancel", timeout=5.0)
+        except StardewRestError:
+            pass
+        activity = {
+            "health_critical": "血量告急，先跑路/补血",
+            "energy_depleted": "体力见底，得先休息",
+            "past_midnight": "快到晕倒时间，赶紧回家睡觉",
+        }.get(reason, reason)
+        self.live_context.current_activity = activity
+        self.live_context.current_thought = f"P0 打断：{reason}"
+        # 救援计划不走主 LLM（P0 优先保命），直接排队"回家睡觉"
+        rescue = MacroPlanStep(
+            step_id=f"p0_{reason}",
+            intent_text="回家睡觉（保命优先）",
+            goal_type="return_and_rest",
+            target_hint=TargetHint(kind="home", name=None, location_hint="unknown"),
+        )
+        self.macro = MacroPlanResponse(mode="macro_plan", thought="先保命，回家睡觉", mood="紧张", plan_steps=[rescue])
+        self.macro_queue = [rescue]
+        self.plan_epoch += 1
+
+    def push_user_suggestion(self, text: str) -> None:
+        self.pending_user_intent = str(text or "").strip()
+
+    # ---------------- 主 LLM ----------------
+    def _state_brief(self) -> Dict[str, Any]:
+        try:
+            state = self.rest.state()
+        except StardewRestError as exc:
+            return {"connected": False, "reason": str(exc)}
         meta = state.get("meta") or {}
         game = meta.get("game") or {}
         player = meta.get("player") or {}
-        if not state.get("ready"):
-            self.connected = False
-            return
-
-        self.connected = True
-        self.save_name = str(state.get("save") or self.save_name)
-        year = int(game.get("year") or 0)
-        season = str(game.get("season") or "")
-        day = int(game.get("day") or 0)
-        if year and season and day:
-            self.live_context.day_stamp = f"Y{year}-{season}-{day:02d}"
-        self.live_context.clock = _clock_text(int(game.get("time") or 0))
-        self.live_context.weather = _weather_text(game)
-        self._weekday = _weekday_number(str(game.get("day_of_week") or ""))
-        self.live_context.energy = int(player.get("energy") or 0)
-        self.live_context.max_energy = int(player.get("max_energy") or 0)
-        self.live_context.health = int(player.get("health") or 0)
-        self.live_context.max_health = int(player.get("max_health") or 0)
-        self.live_context.money = int(player.get("money") or 0)
-
-        location = str(player.get("location") or "")
-        if location:
-            self.live_context.location = location
-            self.map_mgr.map_name = location
-            if self.live_context.current_activity in ("", "尚未连接 8766"):
-                self.live_context.current_activity = f"在 {location}"
-        px, py = int(player.get("tile_x") or 0), int(player.get("tile_y") or 0)
-        self.map_mgr.player_pos = (px, py)
-        width = int(player.get("map_width") or 0)
-        height = int(player.get("map_height") or 0)
-        loaded = self.map_mgr.ensure_map(location) if location else False
-        if not loaded and width > 0 and height > 0:
-            if (self.map_mgr.width, self.map_mgr.height) != (width, height):
-                self.map_mgr.resize(width, height)
-
-        # 动态实体：同名实体稳定 ID，位置每轮更新
-        seen = set()
-        for npc in list(meta.get("npcs") or []):
-            name = str(npc.get("name") or "")
-            if not name:
-                continue
-            eid = "npc:" + name
-            seen.add(eid)
-            self.ent_mgr.update_entity(
-                DynamicEntity(
-                    id=eid,
-                    kind="monster" if npc.get("monster") else "npc",
-                    name=str(npc.get("display") or name),
-                    position=(int(npc.get("x") or 0), int(npc.get("y") or 0)),
-                    state="hostile" if npc.get("monster") else "wandering",
-                    interactable=True,
-                    hostile=bool(npc.get("monster")),
-                )
-            )
-        for npc in list(meta.get("animals") or []) + list(meta.get("pets") or []):
-            name = str(npc.get("name") or "")
-            if not name:
-                continue
-            if npc.get("location") and str(npc.get("location")) != location:
-                continue
-            eid = "animal:" + name
-            seen.add(eid)
-            self.ent_mgr.update_entity(
-                DynamicEntity(
-                    id=eid,
-                    kind="animal",
-                    name=str(npc.get("display") or name),
-                    position=(int(npc.get("x") or 0), int(npc.get("y") or 0)),
-                    state="wandering",
-                    interactable=True,
-                    hostile=False,
-                )
-            )
-        for eid in list(self.ent_mgr.entities):
-            if eid not in seen:
-                self.ent_mgr.remove_entity(eid)
-
-        # 当前界面：只在真实打开时写入；不要用旧 UI 状态假装还在菜单
-        menu = meta.get("menu") or {}
-        menu_type = str(menu.get("type") or "")
-        if menu_type:
-            self.active_ui_state = {
-                "ui": menu_type,
-                "text": str(menu.get("text") or ""),
-                "choices": list(menu.get("options") or menu.get("choices") or []),
-                "is_question": bool(menu.get("is_question")),
-            }
-        elif self.active_ui_state is not None:
-            self.active_ui_state = None
-
-    async def on_save_loaded(self, event: Dict[str, Any]) -> None:
-        save = str(event.get("save") or "")
-        if save:
-            self.save_name = save
-        if self.playing and self.connected:
-            await self.decide_next_semantic_step("save_loaded")
-
-    async def on_player_moved(self, event: Dict[str, Any]) -> None:
-        pos = event.get("position") or []
-        if isinstance(pos, list) and len(pos) == 2:
-            self.map_mgr.player_pos = (int(pos[0]), int(pos[1]))
-        if self.active_travel is not None:
-            self.live_context.current_activity = (
-                f"跨图赶路去 {self.active_travel.get('destination', '')}（当前 {self.live_context.location}）"
-            )
-
-    def maybe_emit_proactive_share(self, kind: str, message: str, force: bool = False) -> bool:
-        """
-        主动分享门控（抗刷屏）：
-        - 仅允许 SHAREABLE_MILESTONES 类型的高光/情绪事件通过；
-        - 强制 15 分钟真实冷却（passed_out 晕倒等强情绪可 force 豁免）；
-        - 若 Meowlisis 挂载了主动发言通道则直接推送，否则写入一次性 pending_share 待下次闲聊自然顺口分享。
-        """
-        if not self.playing or kind not in SHAREABLE_MILESTONES:
-            return False
-        now = time.time()
-        if not force and (now - self._last_share_ts) < self.min_share_interval_sec:
-            return False
-        self._last_share_ts = now
-        if self.on_proactive_share is not None:
-            self.on_proactive_share(kind, message)
-            return True
-        self.live_context.pending_share = message
-        self.live_context.pending_share_reason = kind
-        return True
-
-    async def start_multi_map_travel(
-        self,
-        destination: str,
-        reason: str = "",
-        final_focus_goal: str = "",
-    ) -> Dict[str, Any]:
-        """跨图入口：直接使用游戏 Mod 的真实 travel_to（真实 warps/门/矿洞梯子）。"""
-        norm_dest = str(destination or "").strip()
-        if not norm_dest:
-            return {"ok": False, "reason": "empty_destination"}
-        if norm_dest == self.live_context.location:
-            return {"ok": True, "already_there": True, "destination": norm_dest}
-
-        # 跨图交给游戏内 Mod 的真实 travel_to：warps/门/矿洞梯子全部由游戏数据决定。
-        self.active_travel = None
-        self.live_context.current_activity = f"前往 {norm_dest}"
-        ack = await self.bridge.send_command("travel_to", {"location": norm_dest})
-        ok = bool(ack.get("ok"))
-        if ok:
-            self.live_context.current_activity = f"已到达 {norm_dest}"
-        return {"ok": ok, "destination": norm_dest, "ack": ack}
-
-    async def on_map_changed(self, event: Dict[str, Any]) -> None:
-        loc = str(event.get("map") or self.live_context.location or "")
-        if not loc:
-            return
-        self.map_mgr.map_name = loc
-        self.live_context.location = loc
-        pos = event.get("player")
-        if isinstance(pos, list) and len(pos) == 2:
-            self.map_mgr.player_pos = (int(pos[0]), int(pos[1]))
-        self._day_events.append(f"到达 {loc}")
-
-    async def on_time_changed(self, event: Dict[str, Any]) -> None:
-        """SMAPI 每 10 分钟推送一次时间/体能：执行 22:30 软提醒与 23:30 P0 强制自动回家防晕倒。"""
-        if "clock" in event:
-            self.live_context.clock = str(event["clock"])
-        if "weekday" in event:
-            self._weekday = int(event["weekday"])
-        if "energy" in event:
-            self.live_context.energy = int(event["energy"])
-        if "health" in event:
-            self.live_context.health = int(event["health"])
-
-        guard = evaluate_curfew_and_vitals(
-            clock_int=parse_clock_int(self.live_context.clock),
-            energy=self.live_context.energy,
-            max_energy=self.live_context.max_energy,
-            health=self.live_context.health,
-            max_health=self.live_context.max_health,
-            current_map=self.live_context.location,
-        )
-        travel_dest = str((self.active_travel or {}).get("destination") or "")
-        if guard["level"] == "P0_CURFEW" and travel_dest != "FarmHouse":
-            self.plan_epoch += 1
-            self.active_move_task = None
-            await self.bridge.cancel_async()
-            self.live_context.current_mood = "着急赶路"
-            self.live_context.current_thought = "都 23:30 了，再不回农舍睡觉就要在外面晕倒扣钱啦！"
-            self._day_events.append("[P0宵禁] 23:30 自动启动跨图回家睡觉")
-            await self.start_multi_map_travel("FarmHouse", reason="防晕倒回家睡觉", final_focus_goal="sleep_in_bed")
-        elif guard["level"] == "SOFT_CURFEW" and not self._soft_curfew_warned:
-            self._soft_curfew_warned = True
-            self.memory.add_short_term("已经 22:30，手头忙完准备回农舍睡觉", source="knowledge_guard")
-
-    async def on_dialogue_opened(self, event: Dict[str, Any]) -> None:
-        """
-        NPC 对话状态机（极致省 Token）：
-        - 纯翻页无选项：本地静默缓存文本并自动翻页（0 主 LLM Token）；
-        - 出现回答选项或整段说完：拼接完整对话一次性唤醒主 LLM 选选项并沉淀社交记忆！
-        """
-        speaker = str(event.get("speaker") or "村民")
-        text = str(event.get("text") or "").strip()
-        choices = list(event.get("choices") or [])
-        has_more = bool(event.get("has_more_pages", False))
-        if text:
-            self._dialogue_buffer.append(text)
-
-        if not choices and has_more:
-            await self.bridge.send_command("dialogue", {})
-            return
-
-        full_text = " ".join(self._dialogue_buffer).strip()
-        self._dialogue_buffer.clear()
-        self.active_ui_state = {
-            "ui": "dialogue",
-            "speaker": speaker,
-            "full_text": full_text,
-            "choices": choices,
-        }
-        self._day_events.append(f"与 {speaker} 对话：「{full_text[:40]}」")
-        self.memory.add_short_term(f"刚和 {speaker} 聊了：{full_text[:60]}", source="npc_dialogue")
-        if self.playing:
-            await self.decide_next_semantic_step(focus_goal=f"respond_dialogue:{speaker}")
-
-    async def on_menu_opened(self, event: Dict[str, Any]) -> None:
-        """商店 / 出货箱 / 储物箱菜单事件：结构化交给主 LLM 决定买/卖/存什么，绝不交给小模型。"""
-        menu_type = str(event.get("menu_type") or "ShopMenu")
-        self.active_ui_state = {
-            "ui": menu_type,
-            "shop_items": list(event.get("shop_items") or [])[:20],
-            "inventory": list(event.get("inventory") or [])[:24],
-            "money": int(event.get("money", self.live_context.money)),
-        }
-        self.live_context.current_activity = f"正在查看 {menu_type} 界面做决定"
-        if self.playing:
-            await self.decide_next_semantic_step(focus_goal=f"handle_menu:{menu_type}")
-
-    async def on_action_result(self, event: Dict[str, Any]) -> None:
-        """动作执行回执校验：核实挥工具/买卖/对话是否真正生效，防止空气挥锄或菜单卡死。"""
-        cmd = str(event.get("cmd") or "unknown")
-        ok = bool(event.get("ok", True))
-        if "energy" in event:
-            self.live_context.energy = int(event["energy"])
-        if "health" in event:
-            self.live_context.health = int(event["health"])
-        if cmd in ("close_menu", "choose_dialogue", "finish_dialogue"):
-            self.active_ui_state = None
-        # 这些动作会真实改变地图；不刷新的话 A*/模型会继续把已砍掉的树当成墙。
-        if ok and cmd in (
-            "use_tool", "clear_area", "till_area", "plant_seeds", "water_crops",
-            "harvest_crops", "place_item", "craft", "tidy_backpack",
-        ):
+        inventory = [str(i.get("name") or "") for i in (meta.get("inventory") or []) if i.get("name")]
+        npcs = [
+            {"name": n.get("name"), "map": n.get("map"), "pos": [n.get("x"), n.get("y")]}
+            for n in (meta.get("npcs") or [])[:12]
+        ]
+        pets = [
+            {"name": p.get("name"), "map": p.get("map"), "pos": [p.get("x"), p.get("y")]}
+            for p in (meta.get("pets") or [])
+        ]
+        cur = str(player.get("location") or "")
+        reach = {}
+        if self.world is not None:
             try:
-                await asyncio.to_thread(self.map_mgr.reload_current)
-            except Exception:
-                pass
-        if not ok:
-            err = str(event.get("error_reason") or "action_failed")
-            self.memory.add_short_term(f"动作 {cmd} 失败：{err}", source="action_feedback")
-            self._day_events.append(f"[执行失败] {cmd}: {err}")
-            if self.playing:
-                await self.decide_next_semantic_step(focus_goal=f"recover_action_failure:{cmd}:{err}")
-
-    async def on_day_started(self, event: Dict[str, Any]) -> None:
-        self.live_context.day_stamp = str(event.get("day_stamp", self.live_context.day_stamp))
-        self.live_context.weather = str(event.get("weather", "晴天"))
-        self.live_context.clock = "06:00"
-        if "weekday" in event:
-            self._weekday = int(event["weekday"])
-        self._soft_curfew_warned = False
-        self.active_travel = None
-        self.active_ui_state = None
-        self._dialogue_buffer.clear()
-        self._day_events = [f"新的一天开始：{self.live_context.day_stamp} ({self.live_context.weather})"]
-        await self.decide_next_semantic_step(focus_goal="daily_planning")
-
-    async def on_milestone_reached(self, event: Dict[str, Any]) -> None:
-        """里程碑/复仇达成：自动将对应长期执念标记 resolved，并评估是否主动向用户报喜。"""
-        kind = str(event.get("kind") or "milestone")
-        summary = str(event.get("summary") or "完成了一件有意思的事")
-        mem_id = event.get("resolve_memory_id")
-        self._day_events.append(f"[高光] {summary}")
-        if mem_id:
-            self.memory.resolve_long_term(str(mem_id), self.live_context.day_stamp, summary)
-        else:
-            self.memory.add_long_term(self.live_context.day_stamp, "milestone", summary, emotion="开心")
-        self.live_context.recent_memory_brief = f"{self.live_context.day_stamp}：{summary}"
-        self.maybe_emit_proactive_share(kind, summary, force=(kind in ("passed_out", "revenge_completed")))
-
-    async def on_day_ending(self, event: Dict[str, Any]) -> None:
-        """睡前事件闭环：主 LLM 自主撰写第一人称日记（存插件独立目录），并刷新短期记忆摘要。"""
-        if self.llm_chat_fn is not None and self._day_events:
-            entry = self.memory.write_daily_diary_with_llm(
-                day_stamp=self.live_context.day_stamp,
-                weather=self.live_context.weather,
-                day_events=self._day_events,
-                llm_chat_fn=self.llm_chat_fn,
-            )
-            brief = entry["content"][:48] + ("..." if len(entry["content"]) > 48 else "")
-            self.live_context.recent_memory_brief = f"{entry['day_stamp']}日记：{brief}"
-            if any("[高光]" in e or "[P0中断]" in e for e in self._day_events):
-                self.maybe_emit_proactive_share(
-                    "daily_diary_written",
-                    f"刚在星露谷睡前写完 {entry['day_stamp']} 的日记：{brief}",
-                )
-
-    async def on_task_completed(self, event: Dict[str, Any]) -> None:
-        # P2 唤醒 + 乐观锁校验：丢弃过时 plan_epoch 的延迟回调，防止想法与操作错位
-        evt_epoch = event.get("plan_epoch")
-        if evt_epoch is not None and int(evt_epoch) < self.plan_epoch:
-            return
-        self.active_move_task = None
-        # 若仍在跨图接力中等待 MapChanged，不提前唤醒主 LLM
-        if self.active_travel is not None:
-            return
-        self._day_events.append(f"任务完成：{event.get('task_id')} ({event.get('status')})")
-        if self.playing:
-            await self.decide_next_semantic_step(focus_goal=self.live_context.current_goal)
-
-    async def on_p0_critical_interrupt(self, event: Dict[str, Any]) -> None:
-        """P0 紧急硬打断（濒死/贴脸怪/23:30 晕倒风险）：立即抢占并保留被中断任务上下文。"""
-        self.plan_epoch += 1
-        self.active_travel = None
-        if self.active_move_task is not None:
-            self.interrupted_task = dict(self.active_move_task)
-            self.active_move_task = None
-            await self.bridge.cancel_async()
-        reason = str(event.get("entity_name") or event.get("reason") or "紧急状况")
-        self.live_context.current_mood = "警觉紧绷"
-        self.live_context.current_thought = f"遇到紧急状况（{reason}），先看血量和食物决定应对还是撤退。"
-        self._day_events.append(f"[P0中断] {reason}")
-        if event.get("passed_out"):
-            note = f"在 {self.live_context.location} 被 {reason} 放倒晕过去了，下次一定要找回场子！"
-            self.memory.add_long_term(self.live_context.day_stamp, "grudge", note, emotion="不甘心")
-            self.live_context.recent_memory_brief = f"{self.live_context.day_stamp}：{note}"
-            self.maybe_emit_proactive_share("passed_out", note, force=True)
-            return
-        await self.decide_next_semantic_step(focus_goal=f"critical_response:{reason}")
-
-    async def on_p1_user_intent(self, event: Dict[str, Any]) -> None:
-        """P1 软中断：接收主链路对话中玩家给出的建议，记入短期记忆由数字人自主权衡。"""
-        text = str(event.get("text", "")).strip()
-        if not text:
-            return
-        self.memory.add_short_term(f"主人建议：{text}", source="meowlisis_chat")
-        self.live_context.current_thought = f"刚听到主人说「{text}」，等眼前这一步忙完我就调整安排。"
-
-    async def on_p3_silent_local_update(self, event: Dict[str, Any]) -> None:
-        """P3 静默消化：NPC/怪物小幅移动由本地 MoveDecision 重规划，不唤醒主 LLM 烧 Token。"""
-        eid = str(event.get("id") or "")
-        if self.active_move_task and self.active_move_task.get("target", {}).get("id") == eid:
-            self.live_context.current_activity = f"持续追踪动态目标 {eid}（本地局部重规划中）"
-
-    def _update_execution_progress(self, progress_text: str) -> None:
-        """双阶段快照提交：MoveDecision 只更新活动进度，绝不覆盖主 LLM 写好的想法与心情。"""
-        self.live_context.current_activity = progress_text
-
-    async def decide_next_semantic_step(self, focus_goal: str) -> Dict[str, Any]:
-        if not self.playing:
-            return {"skipped": "not_playing"}
-        if self.llm_chat_fn is None:
-            return {"skipped": "not_playing_or_no_llm"}
-        if not self.connected:
-            return {"skipped": "game_not_connected"}
-
-        self.plan_epoch += 1
-        current_epoch = self.plan_epoch
-
-        # 1. 环境信息链：由 WorldTranslator + 硬校验压缩真实环境（处于对话/菜单时跳过冗余扫图）
-        if self.active_ui_state is not None:
-            compact_env: Dict[str, Any] = {
-                "map": self.live_context.location,
-                "ui_mode": True,
-                "ui": self.active_ui_state,
-            }
-            audit_ok = True
-        else:
-            env_json, audit = await asyncio.to_thread(
-                self.wt_service.translate,
-                self.map_mgr,
-                self.ent_mgr,
-                focus_goal,
-                self.live_context.current_thought,
-            )
-            compact_env = env_json.to_dict()
-            audit_ok = audit.valid
-
-        # NPC 线索：没有真实日程数据时不猜，交给主 LLM/游戏实际判断
-        npc_hint = None
-        if "find_" in focus_goal.lower():
-            npc_name = focus_goal.split("find_", 1)[-1]
-            npc_hint = lookup_npc_hint(npc_name, self.live_context.weather, parse_clock_int(self.live_context.clock))
-
-        # 2. 主 LLM 决策
-        decision = await self._ask_main_llm(compact_env, npc_hint=npc_hint)
-
-        # 若思考期间已被更高优先级事件（如 P0 战斗/宵禁）抢占，则放弃旧决策
-        if current_epoch != self.plan_epoch:
-            return {"skipped_stale_epoch": current_epoch, "active_epoch": self.plan_epoch}
-
-        route = str(decision.get("route") or "wait")
-        self.live_context.current_goal = str(decision.get("goal") or focus_goal)
-        self.live_context.current_activity = str(decision.get("activity") or "执行决策中")
-        self.live_context.current_thought = str(decision.get("thought") or self.live_context.current_thought)
-        self.live_context.current_mood = str(decision.get("mood") or self.live_context.current_mood)
-        self.interrupted_task = None
-
-        if route == "wait":
-            return {"audit_ok": audit_ok, "decision": decision, "skipped": "decision_wait"}
-
-        # 3. 跨图：直接交给游戏 Mod 的真实 travel_to（真实 warps/门/矿洞梯子）
-        if route == "travel_to":
-            dest = str(decision.get("destination") or "").strip()
-            if not dest:
-                return {"audit_ok": audit_ok, "decision": decision, "dropped": "empty_destination"}
-            self.active_travel = None
-            self.live_context.current_activity = f"准备前往 {dest}"
-            ack = await self.bridge.send_command("travel_to", {"location": dest})
-            ok = bool(ack.get("ok"))
-            if ok:
-                self.live_context.current_activity = f"已到达 {dest}"
-            else:
-                self.memory.add_short_term(
-                    f"前往 {dest} 失败：{ack.get('result') or ack.get('reason') or 'unknown'}",
-                    source="game",
-                )
-            return {"audit_ok": audit_ok, "decision": decision, "travel_result": ack}
-
-        # 4. 单图移动/追踪：MoveDecision 计算真实地图路径，Mod 执行，不本地传送
-        if route == "move_decision":
-            try:
-                task = self._normalize_move_task(decision.get("move_task") or {})
-                if task is None:
-                    return {
-                        "audit_ok": audit_ok,
-                        "decision": decision,
-                        "dropped": "bad_move_task",
-                        "error": "move_task 缺少可定位的目标（target_id/id/position）",
-                    }
-            except Exception as exc:  # noqa: BLE001
-                return {"audit_ok": audit_ok, "decision": decision, "dropped": "bad_move_task", "error": str(exc)}
-            self.active_move_task = task.to_dict()
-            try:
-                result = await self.move_service.execute_task(
-                    task, bridge=self.bridge, on_progress=self._update_execution_progress
-                )
-            finally:
-                self.active_move_task = None
-            payload = result.to_dict()
-            payload["plan_epoch"] = current_epoch
-            if result.status != "completed":
-                self.memory.add_short_term(
-                    f"移动失败：{result.failure_reason or 'unknown'}（目标 {task.task_id}）", source="game"
-                )
-            return {"audit_ok": audit_ok, "decision": decision, "move_result": payload}
-
-        # 5. 其他动作：吃/战斗/换工具/对话/买卖等，仍然走 Mod 的 52 个工具
-        other = decision.get("other_action") or {}
-        if not isinstance(other, dict):
-            other = {}
-        if not other.get("cmd"):
-            # 主 LLM 也常写扁平结构 {"route":"other_action","action":"sleep"}；
-            # 兼容它，但不能把未知 action 当命令执行。
-            flat_cmd = str(decision.get("action") or decision.get("cmd") or "").strip()
-            if flat_cmd:
-                other = {"cmd": flat_cmd, "payload": decision.get("payload") or {}}
-        cmd = str(other.get("cmd") or "").strip()
-        if not cmd or cmd in ("idle", "wait_event"):
-            return {"audit_ok": audit_ok, "decision": decision, "skipped": "no_action"}
-        ack = await self.bridge.send_command(cmd, dict(other.get("payload") or {}))
-        return {"audit_ok": audit_ok, "decision": decision, "action_ack": ack}
-
-    def _normalize_move_task(self, raw: Dict[str, Any]) -> Optional[MoveDecisionTask]:
-        """把主 LLM 常见的几种 move_task 写法统一成 MoveDecisionTask。
-
-        LLM 不一定严格按训练 schema 输出；它可能写 target_id/action=interact，
-        这里用真实 MapManager/EntityManager 回填坐标，不能直接丢任务。
-        """
-        if not isinstance(raw, dict):
-            return None
-        if all(k in raw for k in ("task_id", "action", "target", "interaction", "path_policy")):
-            if raw.get("action") in ("move_to", "track_entity"):
-                return MoveDecisionTask(**raw)
-        target = raw.get("target") if isinstance(raw.get("target"), dict) else {}
-        tid = str(raw.get("target_id") or target.get("id") or raw.get("id") or "")
-        pos = target.get("position") or raw.get("position")
-        kind = str(target.get("type") or raw.get("type") or "")
-        name = str(target.get("name") or raw.get("name") or "")
-        obj = self.map_mgr.objects.get(tid) if tid else None
-        ent = self.ent_mgr.entities.get(tid) if tid else None
-        if obj is not None:
-            pos = list(obj.position)
-            kind, name = "object", obj.name
-        elif ent is not None:
-            pos = list(ent.position)
-            kind, name = "entity", ent.name
-        if tid.startswith("npc:") or tid.startswith("animal:"):
-            kind = "entity"
-        if not (isinstance(pos, (list, tuple)) and len(pos) == 2):
-            return None
-        act = str(raw.get("action") or "move_to").lower()
-        interaction_raw = raw.get("interaction") if isinstance(raw.get("interaction"), dict) else {}
-        authorized = bool(interaction_raw.get("authorized")) or act in ("interact", "use_tool", "talk", "attack", "harvest")
-        input_kind = str(interaction_raw.get("input") or ("left_click" if authorized else ""))
-        tool = str(interaction_raw.get("tool") or raw.get("tool") or "")
-        path_policy = raw.get("path_policy") if isinstance(raw.get("path_policy"), dict) else {}
-        return MoveDecisionTask(
-            task_id=str(raw.get("task_id") or f"move_{int(time.time() * 1000)}"),
-            action="track_entity" if kind == "entity" else "move_to",
-            target={"type": kind or "object", "id": tid, "name": name, "position": [int(pos[0]), int(pos[1])]},
-            interaction={"authorized": authorized, "input": input_kind, "tool": tool},
-            path_policy={
-                "allow_destroy_obstacles": bool(path_policy.get("allow_destroy_obstacles", False)),
-                "max_break_cost": int(path_policy.get("max_break_cost", 3)),
-            },
-        )
-
-    async def _ask_main_llm(
-        self,
-        compact_env: Dict[str, Any],
-        npc_hint: Optional[Dict[str, str]] = None,
-    ) -> Dict[str, Any]:
-        """KV-Cache 友好排版：静态人设/规则固定在 system 前缀，动态环境/UI 放 user 末尾。"""
-        static_system_prefix = (
-            "你是星露谷数字人主决策核心（LLM），不是机械任务脚本。\n"
-            f"固定人格倾向：{json.dumps(self.memory.traits.to_dict(), ensure_ascii=False)}\n"
-            "路由规则（严格输出 JSON）：\n"
-            "1) 跨地图前往其他区域（如 Mine/Town/SeedShop/Beach/FarmHouse）-> route='travel_to'，填 destination；\n"
-            "2) 当前地图内走到物体或追踪 NPC/怪物并授权点击 -> route='move_decision'，填 move_task；\n"
-            "   move_task 必须严格是：{\"task_id\":\"str\",\"action\":\"move_to|track_entity\","
-            "\"target\":{\"type\":\"object|entity\",\"id\":\"真实ID\",\"name\":\"名字\",\"position\":[x,y]},"
-            "\"interaction\":{\"authorized\":true|false,\"input\":\"left_click|use_tool\",\"tool\":\"\"},"
-            "\"path_policy\":{\"allow_destroy_obstacles\":false,\"max_break_cost\":3}}\n"
-            "   不要写 target_id/reason/action=interact 这类自定义字段；交互对象也用 move_to + authorized=true。\n"
-            "3) 对话选项(choose_dialogue)、买卖(buy_item/sell_item/ship_item)、吃食物/换工具/战斗 -> route='other_action'。"
-        )
-        if self.llm_chat_fn is not None:
-            messages = [
-                {"role": "system", "content": static_system_prefix},
-                {
-                    "role": "user",
-                    "content": json.dumps(
-                        {
-                            "clock": self.live_context.clock,
-                            "weekday": self._weekday,
-                            "location": self.live_context.location,
-                            "active_long_term_memory": self.memory.active_long_term(limit=5),
-                            "short_term_memory": self.memory.short_term[-5:],
-                            "interrupted_task": self.interrupted_task,
-                            "active_ui_state": self.active_ui_state,
-                            "npc_schedule_hint": npc_hint,
-                            "world_translator_env": compact_env,
-                        },
-                        ensure_ascii=False,
-                    ),
-                },
-            ]
-            raw = self.llm_chat_fn(messages)
-            if inspect.isawaitable(raw):
-                raw = await raw
-            parsed = _extract_json(raw)
-            if parsed is None:
-                self.memory.add_short_term("主 LLM 返回的不是合法 JSON，本轮不行动", source="llm")
-                return {
-                    "goal": self.live_context.current_goal,
-                    "activity": "等主 LLM 重新组织语言",
-                    "thought": self.live_context.current_thought,
-                    "mood": self.live_context.current_mood,
-                    "route": "wait",
-                }
-            return parsed
-
-        # 没有主 LLM 时绝不假装决策；等待外部注入
+                reach = dict(list(self.world.reachable_maps(cur, 2).items())[:12])
+            except Exception:  # noqa: BLE001
+                reach = {}
         return {
-            "goal": self.live_context.current_goal,
-            "activity": "等待主 LLM 接入",
-            "thought": self.live_context.current_thought,
-            "mood": self.live_context.current_mood,
-            "route": "wait",
-            "other_action": {"cmd": "wait", "payload": {"reason": "no_main_llm"}},
+            "day": f"Y{game.get('year')}-{game.get('season')}-{game.get('day')} {game.get('day_of_week')}",
+            "clock": game.get("time"),
+            "weather": "rain" if game.get("raining") else ("snow" if game.get("snowing") else "sun"),
+            "festival": game.get("festival"),
+            "location": cur,
+            "pos": [player.get("tile_x"), player.get("tile_y")],
+            "energy": player.get("energy"),
+            "health": player.get("health"),
+            "money": player.get("money"),
+            "inventory": inventory[:14],
+            "has_rod": player.get("has_rod"),
+            "nearby_npcs": npcs,
+            "pets": pets,
+            "reachable_maps": reach,
+            "active_ui": (meta.get("menu") or {}).get("type") or "",
+            "plan_progress": [s.intent_text for s in self.macro_queue[:4]],
+            "interrupted_task": self.interrupted_task,
         }
 
+    def _request_macro_plan(self, user_intent: Optional[str] = None, reason: str = "") -> None:
+        brief = self._state_brief()
+        memory_bits = []
+        if self.memory is not None:
+            try:
+                memory_bits = [m.get("content") for m in self.memory.active_long_term(limit=4)]
+            except Exception:  # noqa: BLE001
+                memory_bits = []
+        if self.llm_chat_fn is None:
+            self._fallback_macro(brief, user_intent)
+            return
+        system = (
+            "你是星露谷数字人的主决策 LLM。只输出严格 JSON（MacroPlanResponse）："
+            '{"mode":"macro_plan|complex_ui_action|wait","thought":"...","mood":"...","plan_steps":['
+            '{"step_id":"s1","intent_text":"动词+目标对象+行动意图（如 去找到小猫并摸摸它 / 去河边钓鱼 5 次）",'
+            '"goal_type":"location_activity|entity_interaction|area_exploration|return_and_rest",'
+            '"target_hint":{"kind":"pet|npc|animal|water_shore|mine|shop|crop|forage|festival|home|exploration",'
+            '"name":"实体名或null","location_hint":"unknown 或真实地图名"},'
+            '"priority":1,"stop_condition":"action_completed"}]}'
+            "规则：最多 5 步；严禁输出网格坐标；不知道在哪就填 location_hint=unknown；"
+            "复杂界面（对话选项/商店/取名/节日/战斗）用 mode=complex_ui_action 并在 complex_action 指定 cmd/args；"
+            "没想好就 mode=wait。"
+        )
+        user = {
+            "state": brief,
+            "memory": memory_bits,
+            "user_intent": user_intent or "",
+            "interrupt_reason": reason,
+            "recent_results": [r for r in [self.last_result.to_dict() if self.last_result else None] if r],
+        }
+        messages = [{"role": "system", "content": system},
+                    {"role": "user", "content": json.dumps(user, ensure_ascii=False)}]
+        try:
+            raw = self.llm_chat_fn(messages)
+        except Exception as exc:  # noqa: BLE001
+            self.last_error = f"主 LLM 调用失败：{exc}"
+            self._fallback_macro(brief, user_intent)
+            return
+        resp, errors = parse_strict_macro_response(str(raw), audit=self.audit, context_tag="macro_plan")
+        approx_prompt = (len(str(system)) + len(json.dumps(user, ensure_ascii=False))) // 2
+        self.ledger.record_main_llm(approx_prompt, len(str(raw)) // 2)
+        if resp is None:
+            self.last_error = f"主 LLM 输出不合规：{errors[:2]}"
+            self._fallback_macro(brief, user_intent)
+            return
+        self._apply_macro(resp)
 
-def _extract_json(text: Any) -> Optional[Dict[str, Any]]:
-    raw = str(text or "")
-    raw = re.sub(r"<think>[\s\S]*?</think>", "", raw, flags=re.IGNORECASE)
-    raw = re.sub(r"</?think>", "", raw, flags=re.IGNORECASE)
-    raw = re.sub(r"```[a-zA-Z]*", "", raw).replace("```", "")
-    start = raw.find("{")
-    while start >= 0:
-        depth = 0
-        in_string = False
-        escape = False
-        for i in range(start, len(raw)):
-            ch = raw[i]
-            if in_string:
-                if escape:
-                    escape = False
-                elif ch == "\\":
-                    escape = True
-                elif ch == '"':
-                    in_string = False
-                continue
-            if ch == '"':
-                in_string = True
-            elif ch == "{":
-                depth += 1
-            elif ch == "}":
-                depth -= 1
-                if depth == 0:
-                    try:
-                        value = json.loads(raw[start : i + 1])
-                        return value if isinstance(value, dict) else None
-                    except Exception:  # noqa: BLE001
-                        break
-        start = raw.find("{", start + 1)
-    return None
+    def _apply_macro(self, resp: MacroPlanResponse) -> None:
+        self.macro = resp
+        self.plan_epoch += 1
+        self.macro_queue = [s for s in resp.plan_steps if s.status == "pending"]
+        self.active_step = None
+        self.live_context.current_thought = resp.thought or self.live_context.current_thought
+        self.live_context.current_mood = resp.mood or self.live_context.current_mood
+        if resp.mode == "wait" or not self.macro_queue:
+            self.live_context.current_activity = "暂时没有新计划，先发会儿呆"
 
+    def _fallback_macro(self, brief: Dict[str, Any], user_intent: Optional[str]) -> None:
+        """无主 LLM 时的确定性宏计划（仍走真实数据判断，不编坐标、不装真进度）。"""
+        cur = str(brief.get("location") or "")
+        steps: List[MacroPlanStep] = []
+        intent = (user_intent or "").strip()
 
-def _clock_text(value: int) -> str:
-    value = int(value or 0)
-    return f"{value // 100:02d}:{value % 100:02d}"
+        def step(i: int, text: str, gtype: str, kind: str, name: Optional[str] = None) -> MacroPlanStep:
+            return MacroPlanStep(step_id=f"f{i}", intent_text=text, goal_type=gtype,
+                                 target_hint=TargetHint(kind=kind, name=name, location_hint="unknown"))
 
+        if intent:
+            lowered = intent.lower()
+            if any(k in intent for k in ("猫", "狗", "宠物")):
+                steps.append(step(1, "去找到宠物并摸摸它", "entity_interaction", "pet"))
+            elif any(k in intent for k in ("钓鱼", "鱼")):
+                steps.append(step(1, "去水边钓鱼 5 次", "location_activity", "water_shore"))
+            elif any(k in intent for k in ("矿", "下矿")):
+                steps.append(step(1, "去矿洞挖矿", "location_activity", "mine"))
+            elif any(k in intent for k in ("睡", "回家")):
+                steps.append(step(1, "回家睡觉", "return_and_rest", "home"))
+            elif any(k in intent for k in ("买", "商店", "种子")):
+                steps.append(step(1, "去商店看看", "location_activity", "shop"))
+            else:
+                steps.append(step(1, f"按主人的意思去做：{intent}", "area_exploration", "exploration"))
+            self._apply_macro(MacroPlanResponse(mode="macro_plan", thought=f"主人说：{intent}", mood="听话", plan_steps=steps))
+            return
 
-def _weekday_number(name: str) -> int:
-    return {"Mon": 1, "Tue": 2, "Wed": 3, "Thu": 4, "Fri": 5, "Sat": 6, "Sun": 7}.get(
-        str(name or "")[:3], 1
-    )
+        hour = int(brief.get("clock") or 600) // 100
+        energy = int(brief.get("energy") or 0)
+        rain = brief.get("weather") == "rain"
+        ready = 0
+        if self.world is not None:
+            try:
+                ready = sum(1 for c in self.world.crops(cur) if c["ready"])
+            except Exception:  # noqa: BLE001
+                ready = 0
+        if hour >= 22 or energy <= 20:
+            steps.append(step(1, "回家睡觉", "return_and_rest", "home"))
+        elif ready > 0:
+            steps.append(step(1, "把成熟的作物收掉", "location_activity", "crop"))
+            steps.append(step(2, "给还没长好的作物浇水", "location_activity", "crop"))
+        elif brief.get("has_rod") and not rain and 6 <= hour <= 19:
+            steps.append(step(1, "去水边钓鱼 5 次", "location_activity", "water_shore"))
+        elif self.world is not None and self.world.pet():
+            steps.append(step(1, "去找到宠物并摸摸它", "entity_interaction", "pet"))
+        else:
+            steps.append(step(1, "在附近逛逛看看有什么可做的", "area_exploration", "exploration"))
+        self._apply_macro(MacroPlanResponse(mode="macro_plan", thought="按真实状态排个简单计划", mood="平静", plan_steps=steps))
 
+    def _replan(self, reason: str = "", user_intent: Optional[str] = None) -> None:
+        self.plan_epoch += 1
+        self.macro = None
+        self.macro_queue.clear()
+        self.active_step = None
+        self._request_macro_plan(user_intent=user_intent, reason=reason)
 
-def _weather_text(game: Dict[str, Any]) -> str:
-    if game.get("raining"):
-        return "雨天"
-    if game.get("snowing"):
-        return "雪天"
-    return "晴天"
+    # ---------------- 接地 + 执行 ----------------
+    def _ground_and_execute(self, step: MacroPlanStep) -> ExecResult:
+        if self.wt is None or self.world is None or self.executor is None:
+            return ExecResult(ok=False, needs_escalation=True, escalation_reason="v2 语义链未装配（wt/world/executor 缺失）")
+        epoch = self.plan_epoch
+        meta = (self.rest.state().get("meta") or {})
+        player = meta.get("player") or {}
+        game = meta.get("game") or {}
+        cur = str(player.get("location") or "")
+        pos = (int(player.get("tile_x") or 0), int(player.get("tile_y") or 0))
+        tools = [str(i.get("name") or "") for i in (meta.get("inventory") or []) if i.get("name")]
+        local_objs: List[Dict[str, Any]] = []
+        if self.world is not None:
+            try:
+                grid_payload = self.world.map_payload(cur) or {}
+                for o in (grid_payload.get("objects") or [])[:16]:
+                    local_objs.append({
+                        "id": f"{str(o.get('name'))}:{int(o.get('x') or 0)}:{int(o.get('y') or 0)}",
+                        "type": str(o.get("type") or "object"),
+                        "name": str(o.get("name") or ""),
+                        "position": [int(o.get("x") or 0), int(o.get("y") or 0)],
+                    })
+            except Exception:  # noqa: BLE001
+                pass
+        # /state.meta 的字段真实形状：pets/npcs 用 location + x/y；pets 才是宠物
+        local_ents: List[Dict[str, Any]] = []
+        for e in (meta.get("pets") or []):
+            local_ents.append({"id": f"pet:{e.get('name')}", "kind": "pet", "name": e.get("name"),
+                               "position": [e.get("x"), e.get("y")], "map": e.get("location")})
+        for e in (meta.get("npcs") or []):
+            local_ents.append({"id": f"npc:{e.get('name')}", "kind": "npc", "name": e.get("name"),
+                               "position": [e.get("x"), e.get("y")], "map": e.get("location")})
+        local_ents = [e for e in local_ents if str(e.get("map") or "") == cur]
+        extra = {
+            "has_rod": player.get("has_rod"),
+            "money": player.get("money"),
+            "energy": player.get("energy"),
+            "max_energy": player.get("max_energy"),
+            "health": player.get("health"),
+            "max_health": player.get("max_health"),
+            "free_slots": max(0, int(player.get("inventory_slots") or 36) - int(player.get("used_slots") or 0)),
+            "is_festival": game.get("festival"),
+            "menu": (meta.get("menu") or {}).get("type") or "",
+        }
+        wt_out, report = self.wt.ground_step(
+            step, cur, pos,
+            "rain" if game.get("raining") else ("snow" if game.get("snowing") else "sun"),
+            int(game.get("time") or 600), tools, local_objs, local_ents, extra,
+        )
+        self.ledger.wt_calls += 1
+        if not report.valid:
+            self.audit.record("wt_v2_validate", json.dumps(wt_out.to_dict(), ensure_ascii=False), False, report.errors, step.step_id)
+        if epoch != self.plan_epoch:
+            return ExecResult(ok=False, mode="stale", message="计划已被更高优先级打断，丢弃旧决策")
+        self.live_context.current_activity = self._describe_grounding(wt_out)
+        result = self.executor.execute(wt_out, step, on_progress=self._set_progress)
+        if wt_out.arrival_action.execution_owner == "local_primitive":
+            self.ledger.local_primitives += 1
+        if result.searched:
+            self.ledger.candidate_retries += max(0, len(result.searched) - 1)
+        return result
+
+    def _describe_grounding(self, wt_out: Any) -> str:
+        mode = str(wt_out.destination_resolution_mode)
+        dest = wt_out.destination.map_name
+        prim = wt_out.arrival_action.primitive_cmd
+        return {
+            "exact_local_entity": f"就在{self.live_context.location}，去{dest}做{prim}",
+            "cross_map_known_entity": f"去{dest}做{prim}",
+            "search_candidates_unknown_location": f"不确定在哪，先去{dest}找找",
+            "escalate_to_main_llm": "这事得我自己想想怎么弄",
+        }.get(mode, f"{mode} -> {dest} {prim}")
+
+    def _set_progress(self, text: str) -> None:
+        self.live_context.current_activity = str(text)[:120]
+
+    def _handle_ui(self, menu: Dict[str, Any], meta: Dict[str, Any]) -> Dict[str, Any]:
+        ui_type = str(menu.get("type") or "")
+        self.live_context.current_activity = f"正在处理界面：{ui_type}"
+        signature = f"{ui_type}:{json.dumps(menu, ensure_ascii=False, sort_keys=True)[:160]}"
+        now = time.time()
+        if signature == self._ui_signature and now - self._ui_ts < 5.0:
+            return {"ui": ui_type, "waiting": True}
+        self._ui_signature = signature
+        self._ui_ts = now
+        if self.llm_chat_fn is None:
+            return {"ui": ui_type, "escalated": False, "reason": "无主 LLM，界面挂起"}
+        self._request_macro_plan(reason=f"complex_ui:{ui_type}")
+        resp = self.macro
+        if resp and resp.mode == "complex_ui_action" and resp.complex_action:
+            cmd = str(resp.complex_action.get("cmd") or "")
+            args = dict(resp.complex_action.get("args") or {})
+            if cmd:
+                try:
+                    ack = self.rest.command(cmd, args, timeout=120.0)
+                except StardewRestError as exc:
+                    return {"ui": ui_type, "error": str(exc)}
+                self.ledger.local_primitives += 1
+                return {"ui": ui_type, "action": cmd, "ack": ack}
+        return {"ui": ui_type, "escalated": True, "reason": "主 LLM 未给出界面动作"}
+
+    def _escalate(self, result: ExecResult) -> None:
+        key = f"{result.mode}:{result.escalation_reason or result.message}"[:200]
+        now = time.time()
+        self.live_context.current_activity = f"需要主 LLM 接管：{result.escalation_reason or result.message}"
+        if self.llm_chat_fn is None:
+            # 没有主 LLM 时不能把同一步无限重跑：清空当前步并冷却，等人工/下次有 LLM 再规划
+            self.active_step = None
+            self.macro_queue.clear()
+            self._escalate_until = now + 30.0
+            self._last_escalation = key
+            if self.memory is not None:
+                try:
+                    self.memory.add_short_term(f"执行受阻：{key}"[:200], source="stardew_v2")
+                except Exception:  # noqa: BLE001
+                    pass
+            return
+        if key == self._last_escalation and now < self._escalate_until:
+            self.active_step = None
+            return
+        self._last_escalation = key
+        self._escalate_until = now + 20.0
+        if self.memory is not None:
+            try:
+                self.memory.add_short_term(f"执行受阻：{key}"[:200], source="stardew_v2")
+            except Exception:  # noqa: BLE001
+                pass
+        self._request_macro_plan(reason=f"escalate:{key}")
+
+    # ---------------- 对外快照 ----------------
+    def plan_summary(self) -> str:
+        if not self.macro and not self.macro_queue and not self.active_step:
+            return ""
+        parts = []
+        if self.active_step:
+            parts.append(f"正在做：{self.active_step.intent_text}")
+        if self.macro_queue:
+            parts.append("接下来：" + "；".join(s.intent_text for s in self.macro_queue[:3]))
+        return " / ".join(parts)
+
+    def snapshot(self) -> Dict[str, Any]:
+        return {
+            "playing": self.playing,
+            "epoch": self.plan_epoch,
+            "queue": [s.to_dict() for s in self.macro_queue],
+            "active": self.active_step.to_dict() if self.active_step else None,
+            "last_result": self.last_result.to_dict() if self.last_result else None,
+            "ledger": self.ledger.summary(),
+            "live": {
+                "clock": self.live_context.clock,
+                "location": self.live_context.location,
+                "activity": self.live_context.current_activity,
+                "goal": self.live_context.current_goal,
+                "thought": self.live_context.current_thought,
+                "mood": self.live_context.current_mood,
+            },
+            "last_error": self.last_error,
+        }

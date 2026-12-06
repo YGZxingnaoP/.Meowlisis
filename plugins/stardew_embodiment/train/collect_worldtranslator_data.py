@@ -166,7 +166,7 @@ def make_sample(category: str, idx: int, rng: random.Random) -> Dict[str, Any]:
 def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--out", type=Path, default=Path("datasets/worldtranslator_sft.jsonl"))
-    parser.add_argument("--count", type=int, default=20000)
+    parser.add_argument("--count", type=int, default=24000)
     args = parser.parse_args()
 
     args.out.parent.mkdir(parents=True, exist_ok=True)

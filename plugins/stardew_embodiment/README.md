@@ -1,61 +1,84 @@
-# 星露谷数字人（stardew_embodiment）
+# 星露谷数字人 v2（stardew_embodiment）
 
-面向 `YGZxingnaoP/.Meowlisis` 的星露谷数字人插件。游戏数据、碰撞、动作执行全部来自
-游戏内 `Meowlisis.StardewEmbodiment` Mod（REST `127.0.0.1:8766`），Python 侧不猜地图。
+面向 `YGZxingnaoP/.Meowlisis` 的星露谷数字人插件。**所有地图 / 碰撞 / 岸点 / NPC 日程 / 动作执行都来自游戏内
+`Meowlisis.StardewEmbodiment` Mod（REST `127.0.0.1:8766`）**，Python 侧不猜坐标。
 
-详细方案与环境实测见：
-[PLAN_星露谷数字人_真实对接_2026-12-05.md](../../工作流程解析/docs/PLAN_星露谷数字人_真实对接_2026-12-05.md)。
+v2 架构（见 `implementation_plan.md`）：
+
+```
+主 LLM（Meowlisis ctx.llm()）→ MacroPlanStep（允许 location_hint=unknown，不编坐标）
+      ↓
+WorldTranslator v2（Qwen3-1.7B 本地 / 无模型时确定性四态接地）
+  exact_local_entity / cross_map_known_entity / search_candidates_unknown_location / escalate_to_main_llm
+      ↓
+执行器（52 个真实 Mod 原语 + 跨图 travel_to + track_npc + 硬前提升级）
+      ↓
+MoveDecision v3（11 通道 + 8 flags，BC+DAgger ONNX；未训练时用真实地图 A*）
+```
 
 ## 结构
 
 ```
 plugins/stardew_embodiment/
-├── plugin.py / schema.py / config.yml
-├── agent/           REST 事件桥、控制器、真实地图、MoveDecision、WorldTranslator、记忆
-├── game_mod/        新 Mod 完整源码（52 个动作 + 只读导出 + /step）
-├── tools/           真实地图/矿洞导出、WT 数据集构建
-├── train/           真实地图 21×21 环境、MoveDecision BC+DAgger、WT QLoRA
-└── datasets/        real_world/（地图/矿洞/WT 数据）
+├── plugin.py                 ToolboxPlugin 入口（prompt_hint / qq_knowledge / control 工具）
+├── schema.py / config.yml    GUI 配置面板与插件独立配置
+├── agent/
+│   ├── rest_client.py        真实 REST 8766 客户端（唯一执行/读取入口）
+│   ├── world_data.py         真实世界索引（地图/岸边/NPC日程/跨图图/作物/采集物/营业时间）
+│   ├── grid_world.py         真实网格：碰撞/破坏代价/真实连接点 + 11 通道
+│   ├── world_translator_v2.py WT v2 四态接地（含训练标签生成器 resolve_reference）
+│   ├── planner_v2.py         宏计划队列 + TokenLedger
+│   ├── executor_v2.py        四态执行器（跨图/追踪/巡检/原语/升级）
+│   ├── agent_controller.py   主循环：P0-P3 中断、plan_epoch、双阶段快照
+│   ├── schemas_v2.py         严格契约（MacroPlanResponse / WTOutputV2 / MoveDecisionTaskV2）
+│   └── …（memory_manager / schemas / world_graph / game_knowledge）
+├── game_mod/                 SMAPI Mod 源码（52 原语 + REST + v2 只读导出）
+├── tools/
+│   ├── export_real_world.py  导出 87 地点 + assets
+│   ├── export_mines.py       导出 150 层真实矿洞
+│   ├── export_world_v2.py    导出岸边/NPC与宠物/特殊地图/跨图图（v2）
+│   └── build_wt_v2_dataset.py 构建 WT v2 训练集（6 族 · 140+ 场景 · 双留出）
+├── train/
+│   ├── real_env_2d_v3.py     MD v3 真实地图 11 通道环境（7 场景）
+│   ├── collect_movedecision_v3.py 采集 MD v3 轨迹
+│   ├── train_movedecision_v3.py   BC+DAgger+三层反稀释+ONNX
+│   ├── train_wt_v2_lora.py   WT v2 QLoRA（云端）
+│   └── eval_wt_v2_gates.py   四项门禁 + v2 扩展门禁
+└── datasets/
+    ├── real_world/  maps/ mines/ fishing_spots.json npcs_and_pets.json world_graph.json
+    └── wt_v2_sft/   train/val/test.jsonl + manifest.json
 ```
 
-## 对齐边界
+## 对接边界
 
-- 执行层：`POST /command {"tool": "...", "args": {...}}`，与游戏内 52 个动作同一条路径。
-- 状态：`GET /state` 提供真实时间/体力/位置/NPC/菜单；`GET /world/location?name=Farm`
-  提供逐格图层、tile 属性、碰撞、物体、地形、建筑、NPC、动物。
-- 单步：`POST /step {"dir": 0..3}` 只走一格，供 MoveDecision；不暴露给主 LLM。
-- 未连接时 `prompt_hint()` 只说明“未连接”，不输出任何假进度。
-- 开机自动读档已删除；用户明确开始玩且配置 `save_name` 时才 `/load`。
+- 执行层：`POST /command {"tool","args"}`（52 原语）、`POST /step`、`GET /state`。
+- 世界：`GET /world/locations`、`/world/location`、`/world/fishing_spots`、`/world/npcs_and_pets`、
+  `/world/special_maps`、`/world/world_graph`、`/world/mine`。
+- 未连接时 `prompt_hint()` 只说“未连接”，不输出假进度。
+- 复杂界面（对话/商店/取名/节日/升级）一律升级主 LLM，本地层绝不擅自乱点。
 
-## 快速验证
+## 采样（游戏运行且已读档时）
 
 ```powershell
 cd D:\.Meowlisis
-runtime\311\python.exe scripts\test_stardew_plugin_e2e.py
-```
-
-```powershell
-# 游戏已启动并进入存档后
 runtime\311\python.exe plugins\stardew_embodiment\tools\export_real_world.py --only-locations --force
-runtime\311\python.exe plugins\stardew_embodiment\tools\export_mines.py --start 1 --end 120
-runtime\311\python.exe plugins\stardew_embodiment\tools\build_worldtranslator_dataset.py --per-map 250
+runtime\311\python.exe plugins\stardew_embodiment\tools\export_mines.py --start 1 --end 150
+runtime\311\python.exe plugins\stardew_embodiment\tools\export_world_v2.py
+runtime\311\python.exe plugins\stardew_embodiment\tools\build_wt_v2_dataset.py --total 24000
 ```
 
-## 训练
+## 训练（云端 GPU，禁止本地训练）
 
-```powershell
-cd plugins\stardew_embodiment\train
-..\..\..\runtime\311\python.exe collect_movedecision_data.py --episodes-per-scenario 200
-..\..\..\runtime\311\python.exe train_movedecision.py --episodes-per-scenario 200 --epochs 12 --dagger-rounds 2
-..\..\..\runtime\311\python.exe train_worldtranslator_sft.py --base-model Qwen/Qwen3-4B-Instruct-2507
-```
+见 [TRAINING_RUNBOOK.md](TRAINING_RUNBOOK.md)。两个模型：
 
-WorldTranslator 验收必须提供模型真实输出：
+1. **WorldTranslator v2**：Qwen3-1.7B + QLoRA，数据 `datasets/wt_v2_sft/`；
+2. **MoveDecision v3**：11 通道 CNN，数据 `datasets/movedecision_v3/`，导出 `<1MB` ONNX。
 
-```powershell
-..\..\..\runtime\311\python.exe train_worldtranslator_sft.py --eval-only `
-  --data ..\datasets\real_world\wt\test_holdout_mine.jsonl `
-  --predictions <模型输出.jsonl>
-```
+门禁（必须用模型真实输出）：
 
-四项门禁：JSON 解析 ≥ 99.5%、幻觉 = 0%、召回 ≥ 95%、`target_accessibility` 恒为 `unknown`。
+- JSON 可解析率 = 100%（约束解码）
+- 实体/坐标幻觉 = 0
+- 目的地命中率 ≥ 92%
+- 四态分类准确率 ≥ 94%
+- `target_accessibility == "unknown"` = 100%
+- MD v3：21–50 格纯模型自主率 ≥ 85%、违规破障 = 0、误踩非目标 Warp = 0

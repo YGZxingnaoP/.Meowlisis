@@ -164,7 +164,7 @@ class StardewMove2DEnv(gym.Env if gym is not None else object):
                 if 0 <= nx < self.width and 0 <= ny < self.height and self.grid[4, ny, nx] > 0.5:
                     mask[4] = True
                     break
-        if abs(px - tx) + abs(py - ty) == 1 and self.grid[1, ty, tx] > 0.5:
+        if abs(px - tx) + abs(py - ty) == 1:
             mask[5] = True
         mask[6] = True  # WAIT 始终合法兜底
         return mask
@@ -247,10 +247,6 @@ class StardewMove2DEnv(gym.Env if gym is not None else object):
                 new_opt = self._shortest_opt_cost()
                 # 势能差分奖励：缩短真实最短路为正，走回头路为负
                 reward += (prev_opt - new_opt) * 0.35 - 0.04
-                if self.player_pos == self.target_pos:
-                    # 目标本身可站立：走到目标格才算完成；不能站在旁边假装到达
-                    reward += 10.0 if self.scenario != "entity_tracking" else 8.0
-                    terminated = True
         elif action == 4:  # BREAK_OBSTACLE（势能差分 + 体力成本，杜绝乱砸刷分）
             broken = False
             candidates = []
@@ -279,8 +275,8 @@ class StardewMove2DEnv(gym.Env if gym is not None else object):
                 broken = True
             if not broken:
                 reward -= 0.5
-        elif action == 5:  # INTERACT：只有目标格不可站立时才在相邻格交互
-            if prev_dist == 1 and self.grid[1, self.target_pos[1], self.target_pos[0]] > 0.5:
+        elif action == 5:  # INTERACT
+            if prev_dist == 1:
                 reward += 8.0 if self.scenario == "entity_tracking" else 10.0
                 terminated = True
             else:

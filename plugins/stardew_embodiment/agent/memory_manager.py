@@ -13,7 +13,7 @@ from .schemas import PersonalityTraits
 
 
 class PluginMemoryManager:
-    def __init__(self, storage_dir: str | Path = "character/plugin_data/stardew_embodiment") -> None:
+    def __init__(self, storage_dir: str = "data/stardew_embodiment") -> None:
         self.root = Path(storage_dir)
         self.root.mkdir(parents=True, exist_ok=True)
         self.traits = PersonalityTraits()
@@ -21,17 +21,6 @@ class PluginMemoryManager:
         self.short_term: List[Dict[str, Any]] = []
         self.game_state: Dict[str, Any] = {}
         self.diaries: List[Dict[str, Any]] = []
-        self._load()
-
-    def rebind(self, storage_dir: str | Path) -> None:
-        """切换存档/用户隔离目录，并重新加载该目录下的记忆。"""
-        self.root = Path(storage_dir)
-        self.root.mkdir(parents=True, exist_ok=True)
-        self.traits = PersonalityTraits()
-        self.long_term = []
-        self.short_term = []
-        self.game_state = {}
-        self.diaries = []
         self._load()
 
     def _path(self, name: str) -> Path:

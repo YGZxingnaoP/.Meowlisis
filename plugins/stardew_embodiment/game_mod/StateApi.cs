@@ -319,6 +319,121 @@ namespace StardewEmbodiment
                     return;
                 }
 
+                if (path == "/world/time" && req.HttpMethod == "POST")
+                {
+                    // 仅用于采样：把游戏时钟直接拨到某个时刻（不用真的等/睡过去）
+                    var payload = await ReadBody(req).ConfigureAwait(false);
+                    int target = payload?["time"]?.GetValue<int>() ?? -1;
+                    if (target < 0 || target > 2600)
+                    {
+                        await Json(resp, 400, new JsonObject { ["ok"] = false, ["reason"] = "time 需要 0~2600 的 HHMM" });
+                        return;
+                    }
+                    try
+                    {
+                        await mod.MainThread.Invoke(() =>
+                        {
+                            Game1.timeOfDay = target;
+                            Game1.gameTimeInterval = 0;
+                            return 0;
+                        }).ConfigureAwait(false);
+                    }
+                    catch (Exception ex)
+                    {
+                        await Json(resp, 500, new JsonObject { ["ok"] = false, ["reason"] = ex.Message });
+                        return;
+                    }
+                    await Json(resp, 200, new JsonObject { ["ok"] = true, ["time"] = target });
+                    return;
+                }
+
+                if (path == "/world/game_data")
+                {
+                    string asset = req.QueryString["asset"] ?? "";
+                    JsonObject dump = null;
+                    try
+                    {
+                        await mod.MainThread.Invoke(() => { dump = GameDataExport.Dump(asset); return 0; }).ConfigureAwait(false);
+                    }
+                    catch (Exception ex)
+                    {
+                        await Json(resp, 500, new JsonObject { ["ok"] = false, ["reason"] = ex.Message });
+                        return;
+                    }
+                    await Json(resp, 200, dump ?? new JsonObject { ["ok"] = false });
+                    return;
+                }
+
+                if (path == "/world/game_data_caps")
+                {
+                    await Json(resp, 200, new JsonObject { ["ok"] = true, ["candidates"] = GameDataExport.ListCandidates() });
+                    return;
+                }
+
+                if (path == "/world/fishing_spots")
+                {
+                    JsonObject dump = null;
+                    try
+                    {
+                        await mod.MainThread.Invoke(() => { dump = WorldExportV2.BuildAllFishingSpots(); return 0; }).ConfigureAwait(false);
+                    }
+                    catch (Exception ex)
+                    {
+                        await Json(resp, 500, new JsonObject { ["ok"] = false, ["reason"] = ex.Message });
+                        return;
+                    }
+                    await Json(resp, 200, dump ?? new JsonObject { ["ok"] = false });
+                    return;
+                }
+
+                if (path == "/world/npcs_and_pets")
+                {
+                    JsonObject dump = null;
+                    try
+                    {
+                        await mod.MainThread.Invoke(() => { dump = WorldExportV2.BuildNpcsAndPets(); return 0; }).ConfigureAwait(false);
+                    }
+                    catch (Exception ex)
+                    {
+                        await Json(resp, 500, new JsonObject { ["ok"] = false, ["reason"] = ex.Message });
+                        return;
+                    }
+                    await Json(resp, 200, dump ?? new JsonObject { ["ok"] = false });
+                    return;
+                }
+
+                if (path == "/world/special_maps")
+                {
+                    JsonObject dump = null;
+                    try
+                    {
+                        await mod.MainThread.Invoke(() => { dump = WorldExportV2.BuildSpecialMapsStatus(); return 0; }).ConfigureAwait(false);
+                    }
+                    catch (Exception ex)
+                    {
+                        await Json(resp, 500, new JsonObject { ["ok"] = false, ["reason"] = ex.Message });
+                        return;
+                    }
+                    await Json(resp, 200, dump ?? new JsonObject { ["ok"] = false });
+                    return;
+                }
+
+                if (path == "/world/world_graph")
+                {
+                    JsonObject dump = null;
+                    try
+                    {
+                        await mod.MainThread.Invoke(() => { dump = WorldExportV2.BuildWorldGraph(); return 0; }).ConfigureAwait(false);
+                    }
+                    catch (Exception ex)
+                    {
+                        await Json(resp, 500, new JsonObject { ["ok"] = false, ["reason"] = ex.Message });
+                        return;
+                    }
+                    await Json(resp, 200, dump ?? new JsonObject { ["ok"] = false });
+                    return;
+                }
+
                 if (path == "/world/asset")
                 {
                     string asset = req.QueryString["asset"] ?? "";
@@ -437,7 +552,8 @@ namespace StardewEmbodiment
                 {
                     var payload = await ReadBody(req).ConfigureAwait(false);
                     int dir = payload?["dir"]?.GetValue<int>() ?? -1;
-                    int steps = payload?["steps"]?.GetValue<int>() ?? 1;
+                    // 契约：/step 只走一格（MoveDecision v3 的原子动作），不接受多步
+                    int steps = 1;
                     string result;
                     Interlocked.Exchange(ref lastActionTicks, DateTime.UtcNow.Ticks);
                     try
