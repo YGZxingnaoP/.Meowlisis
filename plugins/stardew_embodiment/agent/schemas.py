@@ -1,112 +1,17 @@
 # -*- coding: utf-8 -*-
-"""
-星露谷数字人插件统一数据协议 (对齐 Sandbox Digital Human V1.0)
-严格原则：
-1. Tile 支持多属性并存，物体按独立 ID 索引，绝不因 interactable 覆盖 passable/collision。
-2. WorldTranslator 仅输出筛选后的结构化 JSON，不推断路径可达性（未知填 "unknown"）。
-3. MoveDecision 仅接收明确移动与授权基础输入任务，不拥有独立游戏目标。
+"""插件运行期共享的轻量数据类（v3）。
+
+只保留主链路/面板真正用到的两个：
+- PersonalityTraits：人格参数（插件独立存储，可成长）；
+- LiveContextSnapshot：给 Meowlisis 主链路 prompt_hint / qq_knowledge 的 O(1) 只读快照。
+
+旧的 WorldObject/TileCell/WorldTranslatorInput/MoveDecisionTask 等 v1 结构已随
+WorldTranslator v1 一起下线，避免“看起来还在用”的死代码误导。
 """
 from __future__ import annotations
 
-from dataclasses import dataclass, field, asdict
-from typing import Any, Dict, List, Literal, Optional, Tuple
-
-
-PassableState = Literal["passable", "blocked", "conditional"]
-FailureReason = Literal[
-    "target_missing", "unreachable", "blocked", "input_failed", "target_changed"
-]
-
-
-@dataclass
-class WorldObject:
-    id: str
-    type: str
-    name: str
-    position: Tuple[int, int]
-    state: str = "intact"
-    interactable: bool = False
-    passable: bool = False
-    destructible: bool = False
-    break_cost: int = 0
-    required_tool: Optional[str] = None
-
-
-@dataclass
-class DynamicEntity:
-    id: str
-    kind: Literal["npc", "monster", "animal"]
-    name: str
-    position: Tuple[int, int]
-    velocity: Tuple[int, int] = (0, 0)
-    state: str = "wandering"
-    interactable: bool = True
-    hostile: bool = False
-
-
-@dataclass
-class TileCell:
-    x: int
-    y: int
-    passable: PassableState = "passable"
-    collision: bool = False
-    interaction_type: str = "none"
-    object_ids: List[str] = field(default_factory=list)
-    destructible: bool = False
-    break_cost: int = 0
-    dynamic_entity_id: Optional[str] = None
-    state: str = "ground"
-
-
-@dataclass
-class WorldTranslatorInput:
-    map: str
-    map_version: int
-    player: Dict[str, Any]
-    current_focus: Dict[str, str]
-    objects: List[Dict[str, Any]]
-    dynamic_entities: List[Dict[str, Any]] = field(default_factory=list)
-
-    def to_dict(self) -> Dict[str, Any]:
-        return asdict(self)
-
-
-@dataclass
-class WorldTranslatorOutput:
-    map: str
-    relevant_objects: List[Dict[str, Any]]
-    dynamic_entities_summary: List[Dict[str, Any]]
-    environment_summary: Dict[str, Any]
-
-    def to_dict(self) -> Dict[str, Any]:
-        return asdict(self)
-
-
-@dataclass
-class MoveDecisionTask:
-    task_id: str
-    action: Literal["move_to", "track_entity"]
-    target: Dict[str, Any]
-    interaction: Dict[str, Any]
-    path_policy: Dict[str, Any]
-
-    def to_dict(self) -> Dict[str, Any]:
-        return asdict(self)
-
-
-@dataclass
-class MoveDecisionResult:
-    task_id: str
-    status: Literal["completed", "failed"]
-    position: Tuple[int, int]
-    interaction_result: Literal["success", "skipped", "failed"]
-    target_reached: bool
-    failure_reason: Optional[FailureReason] = None
-    steps_taken: int = 0
-    obstacles_broken: List[str] = field(default_factory=list)
-
-    def to_dict(self) -> Dict[str, Any]:
-        return asdict(self)
+from dataclasses import asdict, dataclass
+from typing import Dict, Optional
 
 
 @dataclass
@@ -124,20 +29,20 @@ class PersonalityTraits:
 @dataclass
 class LiveContextSnapshot:
     """推送更新的内存态只读快照，供 Meowlisis 主链路 O(1) 读取（不轮询游戏）。"""
-    day_stamp: str = "Y1-Spring-04"
-    clock: str = "09:20"
-    weather: str = "晴天"
-    location: str = "farm"
-    energy: int = 240
-    max_energy: int = 270
-    health: int = 100
-    max_health: int = 100
-    money: int = 1280
-    current_goal: str = "准备去矿洞找上次打晕我的绿史莱姆复仇"
-    current_activity: str = "正在整理背包里的奶酪和铁剑"
-    current_thought: str = "昨天被史莱姆阴了一把真不服气，今天带够补给再去会会它。"
-    current_mood: str = "跃跃欲试"
-    recent_memory_brief: str = "Y1-Spring-03：矿洞第5层被绿史莱姆击倒，立志复仇"
+    day_stamp: str = ""
+    clock: str = ""
+    weather: str = ""
+    location: str = ""
+    energy: int = 0
+    max_energy: int = 0
+    health: int = 0
+    max_health: int = 0
+    money: int = 0
+    current_goal: str = ""
+    current_activity: str = ""
+    current_thought: str = ""
+    current_mood: str = ""
+    recent_memory_brief: str = ""
     pending_share: Optional[str] = None
     pending_share_reason: str = ""
 
@@ -180,9 +85,3 @@ class LiveContextSnapshot:
         if self.pending_share:
             lines.append(f"刚发生想分享的事: {self.pending_share}")
         return "\n".join(lines)[:max_chars]
-
-
-if __name__ == "__main__":
-    snap = LiveContextSnapshot()
-    print("=== LiveContextSnapshot.render_prompt_hint() ===")
-    print(snap.render_prompt_hint())

@@ -1,0 +1,1045 @@
+{
+ "source": {
+  "tools_cs": "game_mod/Tools.cs",
+  "data_tables": 123,
+  "maps_exported": 88,
+  "maps_assets": 259
+ },
+ "mod_tools": [
+  {
+   "name": "move_to",
+   "description": "走到当前地点的某一格（自动寻路）。"
+  },
+  {
+   "name": "cross_warp",
+   "description": "触发当前地图上 (x,y) 的真实 Warp 入口完成换图（走游戏自己的 Warp/TouchAction，不是寻路；走到入口由 MoveDecision 负责）。heal=true 时只做场景错位自愈，不换图。"
+  },
+  {
+   "name": "walk_path",
+   "description": "沿给定格子序列一次性连续走完整段（不逐格停顿，MoveDecision v3 批量执行用）。tiles 必须是 [[x,y],...]，从当前位置四邻相接开始，最多 64 格；遇阻挡/界面/切图会停在真实位置并返回。"
+  },
+  {
+   "name": "travel_to",
+   "description": "自动走到另一个地点（会自动经过多个地图、开门）。地点用英文内部名，如 Farm、FarmHouse、Town、SeedShop(皮埃尔杂货店)、Blacksmith(铁匠)、ScienceHouse(木匠)、Saloon、Beach、FishShop、Mountain、Forest、BusStop、Mine、JojaMart、ManorHouse(镇长家)、CommunityCenter。"
+  },
+  {
+   "name": "use_tool",
+   "description": "走到目标格旁边并对它使用工具。工具可写：axe/hoe/pickaxe/watering_can/scythe/weapon，或背包序号。可以砍树、敲石头、锄地、浇水、给水壶灌水（对水面使用水壶）、打怪。目标被清除后会自动停止。"
+  },
+  {
+   "name": "interact",
+   "description": "走到目标旁边并按“动作键”：和村民聊天、开门、捡采集品、收获作物、收取机器产物、读邮箱、看告示板。传 npc 名字可以自动追着村民走。传 item 则先拿着该物品再交互（用于送礼、往机器里放材料）。"
+  },
+  {
+   "name": "place_item",
+   "description": "把背包里的物品放到某一格（种单颗种子、施肥、放置箱子/稻草人/机器等）。"
+  },
+  {
+   "name": "till_area",
+   "description": "用锄头开垦一个矩形区域里所有能开垦的空地（最多80格）。区域里有石头杂草的格子会跳过，先用 clear_area。"
+  },
+  {
+   "name": "plant_seeds",
+   "description": "在空耕地上批量播种（或施肥）。不给区域就在本地点所有空耕地上按由近到远播种。"
+  },
+  {
+   "name": "water_crops",
+   "description": "给本地点所有需要浇水的作物浇水（水壶空了会自动去最近的水源灌水）。"
+  },
+  {
+   "name": "harvest_crops",
+   "description": "收获本地点所有成熟的作物（需要镰刀的会自动用镰刀）。"
+  },
+  {
+   "name": "clear_area",
+   "description": "清理一个矩形区域里的杂物：石头用镐、杂草和草用镰刀、树枝/树苗/树桩用斧头、远古斑点用锄头。默认不砍大树。一次最多60处。"
+  },
+  {
+   "name": "ship_items",
+   "description": "把物品放进农场的出货箱（每晚自动结算成钱）。不在农场会自动走回农场。"
+  },
+  {
+   "name": "store_items",
+   "description": "把背包里的东西存进箱子，腾出背包（工具和武器只存写了全名的，比如“训练用鱼竿”；整理背包更推荐 tidy_backpack）。不传坐标就用本地点最近的箱子。"
+  },
+  {
+   "name": "festival",
+   "description": "参加节日：enter 走去节日地点并入场（节日开放时间内）；greet 和在场的村民挨个打招呼（节日上说话也加好感）；"
+  },
+  {
+   "name": "tidy_backpack",
+   "description": "整理背包：每类工具只留最好的一把（低级鱼竿、多余的武器等存起来），身上留吃的（料理；不够两样时再留回血最多的普通食物）、种子、肥料、鱼饵钓具、炸弹、任务物品、要摆放的机器，"
+  },
+  {
+   "name": "take_items",
+   "description": "从箱子里取东西回背包。结果会列出箱子里还有什么。"
+  },
+  {
+   "name": "eat",
+   "description": "吃掉背包里的食物恢复体力和生命。"
+  },
+  {
+   "name": "open_shop",
+   "description": "在商店所在地点打开商店界面（店主要在场、在营业时间）。不传 shop_id 就自动判断：SeedShop→杂货店，Blacksmith→铁匠，ScienceHouse→木匠，FishShop→鱼店，Saloon→酒吧。"
+  },
+  {
+   "name": "buy",
+   "description": "在已打开的商店里购买。"
+  },
+  {
+   "name": "sell",
+   "description": "在已打开的商店里出售背包物品（立即得钱，价格和出货箱一样）。"
+  },
+  {
+   "name": "craft",
+   "description": "用已学会的配方制作物品（如 Chest 箱子、Scarecrow 稻草人、Basic Fertilizer 肥料）。"
+  },
+  {
+   "name": "dialogue",
+   "description": "推进当前对话框；如果是选择题，传 choice 选项序号。"
+  },
+  {
+   "name": "menu_click",
+   "description": "点击当前界面里的某个可点击元素（序号见“当前界面”）。"
+  },
+  {
+   "name": "close_menu",
+   "description": "关闭当前界面/信件/商店，或确认提示。"
+  },
+  {
+   "name": "force_clear_ui",
+   "description": "硬兜底：强制关闭任何卡住的界面/对话框（close_menu 清不掉时用）。"
+  },
+  {
+   "name": "choose_profession",
+   "description": "升级时选择职业。"
+  },
+  {
+   "name": "skip_event",
+   "description": "跳过当前可以跳过的剧情事件。"
+  },
+  {
+   "name": "leave_festival",
+   "description": "离开正在参加的节日（复活节、花舞节等）。节日里时间停止、普通的移动/干活工具都不能用；离开后游戏会把你送回去（时间按游戏规则推进）。"
+  },
+  {
+   "name": "fishing_spots",
+   "description": "只读：列出玩家附近真实可钓的站位（站得住、面朝水、离岸距离），返回 JSON。不做任何移动——走过去由 MoveDecision 负责。"
+  },
+  {
+   "name": "fish",
+   "description": "钓鱼：自动在附近找岸边、抛竿、等咬钩、提竿并完成钓鱼小游戏，连钓多次。需要背包里有鱼竿。每次抛竿约消耗 8 体力、几十分钟游戏时间。也可以指定站立坐标和朝向。"
+  },
+  {
+   "name": "care_animals",
+   "description": "照顾所有动物：自动走进每个鸡舍/畜棚，捡蛋和羊毛等地上的产物、清空自动采集器、给食槽放干草（用筒仓里的干草）、摸每只动物、用挤奶桶/剪刀收奶和毛，最后处理农场上在外面的动物。每天做一次（早上最好）。door=open 会打开动物门让它们出去吃草（晴天、非冬季），door=close 关门（下雨/晚上）。"
+  },
+  {
+   "name": "gift_info",
+   "description": "查询村民的送礼喜好（最爱/喜欢/讨厌）、生日、好感和本周送礼次数，以及背包里哪些东西他喜欢。不花游戏时间。"
+  },
+  {
+   "name": "give_gift",
+   "description": "给村民送礼：村民不在当前地点会自动找过去。每人每天 1 次、每周 2 次（生日不限）；生日送最爱的礼物效果 8 倍。送之前最好用 gift_info 确认他喜欢。送花束开始恋爱、送美人鱼吊坠求婚也用它，这两样不受次数限制。"
+  },
+  {
+   "name": "donate_museum",
+   "description": "去博物馆（ArchaeologyHouse，8:00-18:00）把背包里所有还没捐过的矿物/古物捐掉，并领取捐赠奖励（种子、配方、家具等）。"
+  },
+  {
+   "name": "bundle_info",
+   "description": "查看社区中心收集包：每个包还缺哪些材料、背包里有哪些能交。all=true 时也列出还没解锁的区域。"
+  },
+  {
+   "name": "donate_bundles",
+   "description": "去社区中心把背包里能交的材料全部交进收集包，完成的收集包会自动领奖励，整个房间完成时会播放修复过场。"
+  },
+  {
+   "name": "cook",
+   "description": "在厨房做菜（农舍升级后才有厨房；不在家会自动回家）。背包和冰箱里的材料都能用。不传 recipe 或写错时会列出已学会的菜谱和材料、标出现在能做的。料理回体力回血多，也是好礼物。"
+  },
+  {
+   "name": "check_crab_pots",
+   "description": "收当前地点（或指定地点）所有蟹笼里的东西，并给没鱼饵的蟹笼放鱼饵。蟹笼用 place_item 放在水面上（紧挨岸边）。"
+  },
+  {
+   "name": "fight",
+   "description": "打附近的怪物：自动靠近、挥最好的武器，生命低时自动吃回血食物；没有食物会停下让你撤退。最长约 2 分钟。"
+  },
+  {
+   "name": "explore_mine",
+   "description": "自动下矿洞：打附近的怪、用镐敲石头找楼梯、下楼，下够 levels 层或体力/生命/时间不够时停下。在矿洞外会先去矿洞入口；start_level 可用电梯直达（5 的倍数且到过）。出发前带上武器、镐子和回血食物。"
+  },
+  {
+   "name": "leave_mine",
+   "description": "离开矿洞：走到上一层的梯子并确认离开，回到矿洞入口（矿洞里回家/去别处之前必须先调用）。"
+  },
+  {
+   "name": "upgrade_tool",
+   "description": "找铁匠 Clint（Blacksmith）升级工具（花钱+矿锭，2 天后取，期间工具不能用），或者领取已经升级好的工具（tool 可省略）。建议在下雨天升级水壶。"
+  },
+  {
+   "name": "crack_geodes",
+   "description": "找铁匠 Clint（Blacksmith，9:00-16:00）砸晶球，每个 25g，返回开出了什么。会自己走过去，不用打开界面。"
+  },
+  {
+   "name": "quest_board",
+   "description": "去镇上皮埃尔店门口的告示板查看今天的委托任务；accept=true 接受（2 天内完成，有报酬和好感）。"
+  },
+  {
+   "name": "buy_animal",
+   "description": "去 Marnie 的牧场（AnimalShop）买动物，自动放进有空位的鸡舍/畜棚并起名。不传 type 会列出能买的动物和价格。"
+  },
+  {
+   "name": "build",
+   "description": "找木匠 Robin（ScienceHouse）在农场建造或升级建筑（鸡舍 Coop、畜棚 Barn、筒仓 Silo 等；Big Coop 等是升级）。不传 x,y 会在农舍附近自动找空地。不传 building 会列出能建的和价格。"
+  },
+  {
+   "name": "upgrade_house",
+   "description": "找 Robin 升级农舍：第一次 10000g+450木材，升级后有厨房（可以 cook）和冰箱。"
+  },
+  {
+   "name": "sleep",
+   "description": "回家上床睡觉，结束这一天（会自动走回农舍）。体力恢复，作物生长。必须在凌晨2点前睡觉，否则会晕倒并损失金钱。会等到第二天早上（结算界面确认完）才返回。"
+  },
+  {
+   "name": "watch_tv",
+   "description": "回家看电视：走到电视前打开，选频道（默认天气预报），看一会儿再关掉。节目内容会写进结果。"
+  },
+  {
+   "name": "wait",
+   "description": "原地等待若干游戏分钟（10~600），比如等商店开门。"
+  },
+  {
+   "name": "say",
+   "description": "联机时在游戏聊天里说一句话，其他玩家能看到。只有联机时能用。"
+  },
+  {
+   "name": "set_name",
+   "description": "给孩子或者刚出生的动物起名（弹出起名界面时用）。"
+  },
+  {
+   "name": "set_mode",
+   "description": "切换联机模式：别的玩家让你换模式时用，会在聊天里说一声。solo 自己玩、command 主要听指令、hybrid 指令做完接着自己玩。别人没要求就不要自己换。只有联机时能用。"
+  },
+  {
+   "name": "wait_chat",
+   "description": "联机时等别人说话：有人说话就立刻返回，最多等 seconds 秒（5~300）。闲着等吩咐时用。"
+  },
+  {
+   "name": "follow",
+   "description": "联机时跟着别的玩家走，换地图也会跟过去，有人说话、出现剧情或界面就停下。只有联机时能用。"
+  },
+  {
+   "name": "propose",
+   "description": "联机时拿结婚戒指向别的玩家求婚：自动走到对方旁边，对方的窗口里会弹问题，等对方回答（最多 2 分钟）。背包里要有结婚戒指。先用 say 说一声。只有联机时能用。"
+  }
+ ],
+ "tile_interactions": {
+  "total_entries": 629,
+  "unique_raw": 539,
+  "prefix_counts": [
+   [
+    "Message",
+    291
+   ],
+   [
+    "Door",
+    30
+   ],
+   [
+    "LockedDoorWarp",
+    30
+   ],
+   [
+    "Notes",
+    21
+   ],
+   [
+    "DropBox",
+    15
+   ],
+   [
+    "Garbage",
+    9
+   ],
+   [
+    "Letter",
+    7
+   ],
+   [
+    "Buy",
+    6
+   ],
+   [
+    "Crystal",
+    5
+   ],
+   [
+    "playSound",
+    5
+   ],
+   [
+    "NPCMessage",
+    4
+   ],
+   [
+    "PoolEntrance",
+    4
+   ],
+   [
+    "ClubCards",
+    4
+   ],
+   [
+    "ClubSlots",
+    4
+   ],
+   [
+    "ElliottPiano",
+    4
+   ],
+   [
+    "Warp",
+    4
+   ],
+   [
+    "EnterSewer",
+    4
+   ],
+   [
+    "MagicWarp",
+    4
+   ],
+   [
+    "WomensLocker",
+    3
+   ],
+   [
+    "MensLocker",
+    3
+   ],
+   [
+    "FixRaccoonStump",
+    3
+   ],
+   [
+    "HospitalShop",
+    3
+   ],
+   [
+    "BananaShrine",
+    3
+   ],
+   [
+    "Starpoint",
+    3
+   ],
+   [
+    "Concessions",
+    3
+   ],
+   [
+    "Saloon",
+    3
+   ],
+   [
+    "Yoba",
+    3
+   ],
+   [
+    "TownMailbox",
+    3
+   ],
+   [
+    "ConditionalDoor",
+    2
+   ],
+   [
+    "AnimalShop",
+    2
+   ],
+   [
+    "ChangeOutOfSwimsuit",
+    2
+   ],
+   [
+    "ChangeIntoSwimsuit",
+    2
+   ],
+   [
+    "BrokenBeachBridge",
+    2
+   ],
+   [
+    "ClubComputer",
+    2
+   ],
+   [
+    "legendarySword",
+    2
+   ],
+   [
+    "DesertBus",
+    2
+   ],
+   [
+    "SandDragon",
+    2
+   ],
+   [
+    "none",
+    2
+   ],
+   [
+    "DesertFishingBoard",
+    2
+   ],
+   [
+    "DesertVendor",
+    2
+   ],
+   [
+    "DesertShadyGuy",
+    2
+   ],
+   [
+    "DesertCactusMan",
+    2
+   ],
+   [
+    "FaceDirection",
+    2
+   ],
+   [
+    "Sleep",
+    2
+   ],
+   [
+    "MasteryRoom",
+    2
+   ],
+   [
+    "Tailoring",
+    2
+   ],
+   [
+    "DyePot",
+    2
+   ],
+   [
+    "Gourmand",
+    2
+   ],
+   [
+    "kitchen",
+    2
+   ],
+   [
+    "FieldOfficeSurvey",
+    2
+   ],
+   [
+    "FieldOfficeDesk",
+    2
+   ],
+   [
+    "JojaShop",
+    2
+   ],
+   [
+    "Mine",
+    2
+   ],
+   [
+    "MinecartTransport",
+    2
+   ],
+   [
+    "Theater_Doors",
+    2
+   ],
+   [
+    "CraneGame",
+    2
+   ],
+   [
+    "Theater_Exit",
+    2
+   ],
+   [
+    "QiChallengeBoard",
+    2
+   ],
+   [
+    "SummitBoulder",
+    2
+   ],
+   [
+    "Jukebox",
+    2
+   ],
+   [
+    "ColaMachine",
+    2
+   ],
+   [
+    "DogStatue",
+    2
+   ],
+   [
+    "Shop",
+    2
+   ],
+   [
+    "WarpCommunityCenter",
+    2
+   ],
+   [
+    "Bookseller",
+    2
+   ],
+   [
+    "Billboard",
+    2
+   ],
+   [
+    "TunnelSafe",
+    2
+   ],
+   [
+    "ForestPylon",
+    2
+   ],
+   [
+    "AdventureShop",
+    1
+   ],
+   [
+    "Rearrange",
+    1
+   ],
+   [
+    "Gunther",
+    1
+   ],
+   [
+    "WarpWomensLocker",
+    1
+   ],
+   [
+    "WarpMensLocker",
+    1
+   ],
+   [
+    "Blacksmith",
+    1
+   ],
+   [
+    "BoatTicket",
+    1
+   ],
+   [
+    "None",
+    1
+   ],
+   [
+    "SpecialWaterDroppable",
+    1
+   ],
+   [
+    "ClubShop",
+    1
+   ],
+   [
+    "BuyQiCoins",
+    1
+   ],
+   [
+    "ClubSeller",
+    1
+   ],
+   [
+    "DesertFestivalMineExplanation",
+    1
+   ],
+   [
+    "DesertMarlon",
+    1
+   ],
+   [
+    "DesertScholar",
+    1
+   ],
+   [
+    "DesertGil",
+    1
+   ],
+   [
+    "DesertEggShop",
+    1
+   ],
+   [
+    "DesertFood",
+    1
+   ],
+   [
+    "DesertRacerMan",
+    1
+   ],
+   [
+    "MakeoverBox",
+    1
+   ],
+   [
+    "DesertMakeover",
+    1
+   ],
+   [
+    "Emote",
+    1
+   ],
+   [
+    "ElliottBook",
+    1
+   ],
+   [
+    "WarpBoatTunnel",
+    1
+   ],
+   [
+    "Bobbers",
+    1
+   ],
+   [
+    "EmilyRoomObject",
+    1
+   ],
+   [
+    "Sleep2",
+    1
+   ],
+   [
+    "Parrot",
+    1
+   ],
+   [
+    "LeaveIsland",
+    1
+   ],
+   [
+    "CrystalCaveActivate",
+    1
+   ],
+   [
+    "JoinJoja",
+    1
+   ],
+   [
+    "LeoParrot",
+    1
+   ],
+   [
+    "MayorFridge",
+    1
+   ],
+   [
+    "PrizeMachine",
+    1
+   ],
+   [
+    "LedgerBook",
+    1
+   ],
+   [
+    "DivorceBook",
+    1
+   ],
+   [
+    "LostAndFound",
+    1
+   ],
+   [
+    "MasteryCave_Foraging",
+    1
+   ],
+   [
+    "MasteryCave_Farming",
+    1
+   ],
+   [
+    "MasteryCave_Fishing",
+    1
+   ],
+   [
+    "MasteryCave_Combat",
+    1
+   ],
+   [
+    "MasteryCave_Mining",
+    1
+   ],
+   [
+    "MasteryCave_Pedestal",
+    1
+   ],
+   [
+    "GrandpaMasteryNote",
+    1
+   ],
+   [
+    "MineElevator",
+    1
+   ],
+   [
+    "Theater_Poster",
+    1
+   ],
+   [
+    "QiGemShop",
+    1
+   ],
+   [
+    "QiCat",
+    1
+   ],
+   [
+    "WitchCaveBlock",
+    1
+   ],
+   [
+    "RailroadBox",
+    1
+   ],
+   [
+    "Arcade_Prairie",
+    1
+   ],
+   [
+    "Arcade_Minecart",
+    1
+   ],
+   [
+    "Carpenter",
+    1
+   ],
+   [
+    "'The",
+    1
+   ],
+   [
+    "Warp_Sunroom_Door",
+    1
+   ],
+   [
+    "BuyBackpack",
+    1
+   ],
+   [
+    "MagicalSeal",
+    1
+   ],
+   [
+    "SkullDoor",
+    1
+   ],
+   [
+    "HMTGF",
+    1
+   ],
+   [
+    "DwarfGrave",
+    1
+   ],
+   [
+    "IceCreamStand",
+    1
+   ],
+   [
+    "EvilShrineCenter",
+    1
+   ],
+   [
+    "EvilShrineLeft",
+    1
+   ],
+   [
+    "EvilShrineRight",
+    1
+   ],
+   [
+    "MagicInk",
+    1
+   ],
+   [
+    "WizardHatch",
+    1
+   ],
+   [
+    "WizardBook",
+    1
+   ],
+   [
+    "WizardShrine",
+    1
+   ]
+  ],
+  "sample_raw": [
+   [
+    "Door",
+    8
+   ],
+   [
+    "PoolEntrance",
+    4
+   ],
+   [
+    "ClubSlots",
+    4
+   ],
+   [
+    "EnterSewer",
+    4
+   ],
+   [
+    "WomensLocker",
+    3
+   ],
+   [
+    "MensLocker",
+    3
+   ],
+   [
+    "LockedDoorWarp 3 9 ElliottHouse 1000 1800 Elliott 500",
+    3
+   ],
+   [
+    "LockedDoorWarp 5 9 FishShop 900 1700",
+    3
+   ],
+   [
+    "DropBox WillyBarrel",
+    3
+   ],
+   [
+    "Buy Fish",
+    3
+   ],
+   [
+    "FixRaccoonStump",
+    3
+   ],
+   [
+    "HospitalShop",
+    3
+   ],
+   [
+    "BananaShrine",
+    3
+   ],
+   [
+    "Concessions",
+    3
+   ],
+   [
+    "Saloon",
+    3
+   ],
+   [
+    "Yoba",
+    3
+   ],
+   [
+    "ConditionalDoor PLAYER_STAT Current monstersKilled 1000",
+    2
+   ],
+   [
+    "AnimalShop",
+    2
+   ],
+   [
+    "ChangeOutOfSwimsuit",
+    2
+   ],
+   [
+    "ChangeIntoSwimsuit",
+    2
+   ],
+   [
+    "BrokenBeachBridge",
+    2
+   ],
+   [
+    "ClubComputer",
+    2
+   ],
+   [
+    "ClubCards 1000",
+    2
+   ],
+   [
+    "legendarySword",
+    2
+   ],
+   [
+    "DesertBus",
+    2
+   ],
+   [
+    "SandDragon",
+    2
+   ],
+   [
+    "LockedDoorWarp 4 9 SandyHouse 900 2350",
+    2
+   ],
+   [
+    "none",
+    2
+   ],
+   [
+    "DesertFishingBoard",
+    2
+   ],
+   [
+    "DesertVendor",
+    2
+   ],
+   [
+    "DesertShadyGuy",
+    2
+   ],
+   [
+    "DesertCactusMan",
+    2
+   ],
+   [
+    "Sleep",
+    2
+   ],
+   [
+    "MasteryRoom",
+    2
+   ],
+   [
+    "Message \"HaleyHouse.10\"",
+    2
+   ],
+   [
+    "Tailoring",
+    2
+   ],
+   [
+    "DyePot",
+    2
+   ],
+   [
+    "Door Harvey",
+    2
+   ],
+   [
+    "Gourmand",
+    2
+   ],
+   [
+    "kitchen",
+    2
+   ]
+  ]
+ },
+ "data_counts": {
+  "Objects": 807,
+  "BigCraftables": 182,
+  "Machines": 39,
+  "Crops": 50,
+  "FruitTrees": 8,
+  "WildTrees": 11,
+  "Shops": 77,
+  "Characters": 48,
+  "NPCGiftTastes": 39,
+  "Quests": 66,
+  "SpecialOrders": 33,
+  "mail": 179,
+  "CraftingRecipes": 150,
+  "CookingRecipes": 81,
+  "Fish": 74,
+  "Monsters": 51,
+  "Tools": 37,
+  "Weapons": 67,
+  "Buildings": 25,
+  "HomeRenovations": 18,
+  "Festivals__FestivalDates": 8,
+  "Minecarts": 1,
+  "TriggerActions": 31,
+  "RandomBundles": 5,
+  "Bundles": 31,
+  "Pets": 3,
+  "FarmAnimals": 14,
+  "SecretNotes": 38,
+  "Movies": 8,
+  "TV__CookingChannel": 32,
+  "TV__TipChannel": 64
+ },
+ "objects": {
+  "count": 807,
+  "type_counts": [
+   [
+    "Basic",
+    248
+   ],
+   [
+    "Litter",
+    92
+   ],
+   [
+    "Cooking",
+    85
+   ],
+   [
+    "Fish",
+    83
+   ],
+   [
+    "Crafting",
+    69
+   ],
+   [
+    "Minerals",
+    53
+   ],
+   [
+    "Seeds",
+    52
+   ],
+   [
+    "Arch",
+    42
+   ],
+   [
+    "asdf",
+    33
+   ],
+   [
+    "Ring",
+    31
+   ],
+   [
+    "Quest",
+    18
+   ],
+   [
+    "interactive",
+    1
+   ]
+  ]
+ },
+ "shops": {
+  "count": 77,
+  "item_entries": 897
+ },
+ "events": {
+  "files": 45,
+  "scripts": 258
+ },
+ "festivals": 9
+}

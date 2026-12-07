@@ -1,15 +1,26 @@
-# 真实游戏导出数据较大，保留在本机，不入库
-datasets/real_world/
+﻿# ===== 本地生成数据（大文件，不入库）=====
+datasets/
 datasets/movedecision_real/
-# 训练产物
+datasets/wt_v2_sft/
+datasets/movedecision_v3/
 checkpoints/
-# 本地底模权重（Qwen3-4B-Instruct-2507 约 8GB，只留在本机，不入库）
-checkpoints/Qwen3-4B-Instruct-2507/
 artifacts/
-# Mod 编译产物
+
+# ===== Mod 构建产物 =====
 game_mod/bin/
 game_mod/obj/
 
-# ���ɵ�ѵ�����ݼ������� tools/ �ű��� real_world �ؽ���
-datasets/wt_v2_sft/
-datasets/movedecision_v3/
+# ===== 运行时数据 / 日志 / 抓取记录 =====
+data/
+outputs/
+logs/
+
+# ===== 本机工具链 / 推理缓存 =====
+tools/llama.cpp/
+.venv/
+
+# ===== Python 缓存 =====
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.mypy_cache/

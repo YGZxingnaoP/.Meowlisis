@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.Linq;
 using System.Text.Json.Nodes;
 using System.Threading.Tasks;
+using Microsoft.Xna.Framework;
 
 namespace StardewEmbodiment
 {
@@ -50,6 +51,31 @@ namespace StardewEmbodiment
                 j => () => a.MoveTo(Int(j, "x"), Int(j, "y")),
                 P("x", "integer", "目标 x"), P("y", "integer", "目标 y"));
 
+            Add("cross_warp", "触发当前地图上 (x,y) 的真实 Warp 入口完成换图（走游戏自己的 Warp/TouchAction，不是寻路；走到入口由 MoveDecision 负责）。heal=true 时只做场景错位自愈，不换图。", 180,
+                j => () => a.CrossWarp(Int(j, "x"), Int(j, "y"), OptStr(j, "target"),
+                                       OptInt(j, "target_x") ?? -1, OptInt(j, "target_y") ?? -1,
+                                       OptBool(j, "heal") == true),
+                P("x", "integer", "入口 x"), P("y", "integer", "入口 y"),
+                P("heal", "boolean", "只做场景错位自愈，不触发换图（x/y 忽略）", false),
+                P("target", "string", "目标地图（省略则查本图 Warp 表）", false),
+                P("target_x", "integer", "目标格 x", false), P("target_y", "integer", "目标格 y", false));
+
+            Add("walk_path", "沿给定格子序列一次性连续走完整段（不逐格停顿，MoveDecision v3 批量执行用）。tiles 必须是 [[x,y],...]，从当前位置四邻相接开始，最多 64 格；遇阻挡/界面/切图会停在真实位置并返回。", 90,
+                j => () =>
+                {
+                    var list = new List<Point>();
+                    if (j["tiles"] is JsonArray arr)
+                    {
+                        foreach (var item in arr)
+                        {
+                            if (item is JsonArray pair && pair.Count >= 2)
+                                list.Add(new Point(pair[0]!.GetValue<int>(), pair[1]!.GetValue<int>()));
+                        }
+                    }
+                    return a.WalkPath(list);
+                },
+                P("tiles", "array", "格子序列 [[x,y],...]（从当前位置相邻格开始）"));
+
             Add("travel_to", "自动走到另一个地点（会自动经过多个地图、开门）。地点用英文内部名，如 Farm、FarmHouse、Town、SeedShop(皮埃尔杂货店)、Blacksmith(铁匠)、ScienceHouse(木匠)、Saloon、Beach、FishShop、Mountain、Forest、BusStop、Mine、JojaMart、ManorHouse(镇长家)、CommunityCenter。", 180,
                 j => () => a.TravelTo(Str(j, "location"), OptBool(j, "detour") == true),
                 P("location", "string", "目标地点内部名"),
@@ -84,6 +110,9 @@ namespace StardewEmbodiment
             Add("water_crops", "给本地点所有需要浇水的作物浇水（水壶空了会自动去最近的水源灌水）。", 400,
                 j => () => a.WaterCrops(OptInt(j, "max") ?? 300),
                 P("max", "integer", "最多浇几株", false));
+
+            Add("refill_can", "找附近真实可灌水的水面，走到岸边给水壶灌满；不是钓鱼。", 120,
+                j => () => a.RefillCan());
 
             Add("harvest_crops", "收获本地点所有成熟的作物（需要镰刀的会自动用镰刀）。", 300,
                 j => () => a.HarvestCrops(OptInt(j, "max") ?? 300),
@@ -149,6 +178,9 @@ namespace StardewEmbodiment
             Add("close_menu", "关闭当前界面/信件/商店，或确认提示。", 20,
                 j => () => a.CloseMenu());
 
+            Add("force_clear_ui", "硬兜底：强制关闭任何卡住的界面/对话框（close_menu 清不掉时用）。", 20,
+                j => () => a.ForceClearUi());
+
             Add("choose_profession", "升级时选择职业。", 20,
                 j => () => a.ChooseProfession(Str(j, "side")),
                 P("side", "string", "left 或 right"));
@@ -158,6 +190,10 @@ namespace StardewEmbodiment
 
             Add("leave_festival", "离开正在参加的节日（复活节、花舞节等）。节日里时间停止、普通的移动/干活工具都不能用；离开后游戏会把你送回去（时间按游戏规则推进）。", 320,
                 j => () => a.LeaveFestival());
+
+            Add("fishing_spots", "只读：列出玩家附近真实可钓的站位（站得住、面朝水、离岸距离），返回 JSON。不做任何移动——走过去由 MoveDecision 负责。", 20,
+                j => () => a.FishingSpots(OptInt(j, "radius") ?? 30),
+                P("radius", "integer", "搜索半径，默认 30，范围 4~60", false));
 
             Add("fish", "钓鱼：自动在附近找岸边、抛竿、等咬钩、提竿并完成钓鱼小游戏，连钓多次。需要背包里有鱼竿。每次抛竿约消耗 8 体力、几十分钟游戏时间。也可以指定站立坐标和朝向。", 900,
                 j => () => a.Fish(OptInt(j, "casts") ?? 5, OptInt(j, "x"), OptInt(j, "y"), OptStr(j, "direction")),
@@ -195,15 +231,19 @@ namespace StardewEmbodiment
                 j => () => a.CheckCrabPots(OptStr(j, "location")),
                 P("location", "string", "蟹笼所在地点（可省略=当前地点）", false));
 
-            Add("fight", "打附近的怪物：自动靠近、挥最好的武器，生命低时自动吃回血食物；没有食物会停下让你撤退。最长约 2 分钟。", 150,
-                j => () => a.Fight(OptInt(j, "radius") ?? 12, OptInt(j, "min_health_percent") ?? 40),
+            Add("fight", "打附近的怪物：自动靠近、挥最好的武器，生命低时自动吃回血食物；没有食物会停下让你撤退。默认最长约 2 分钟，可传 max_seconds 限制单次战斗时长。", 150,
+                j => () => a.Fight(OptInt(j, "radius") ?? 12, OptInt(j, "min_health_percent") ?? 40, OptInt(j, "max_seconds") ?? 120),
                 P("radius", "integer", "多远以内的怪（格），默认 12", false),
-                P("min_health_percent", "integer", "生命低于百分之多少就吃东西，默认 40", false));
+                P("min_health_percent", "integer", "生命低于百分之多少就吃东西，默认 40", false),
+                P("max_seconds", "integer", "单次战斗最长秒数，默认 120", false));
 
             Add("explore_mine", "自动下矿洞：打附近的怪、用镐敲石头找楼梯、下楼，下够 levels 层或体力/生命/时间不够时停下。在矿洞外会先去矿洞入口；start_level 可用电梯直达（5 的倍数且到过）。出发前带上武器、镐子和回血食物。", 900,
                 j => () => a.ExploreMine(OptInt(j, "levels") ?? 3, OptInt(j, "start_level")),
                 P("levels", "integer", "这次往下走几层（1~20），默认 3", false),
                 P("start_level", "integer", "从哪层开始（电梯层，可省略）", false));
+
+            Add("leave_mine", "离开矿洞：走到上一层的梯子并确认离开，回到矿洞入口（矿洞里回家/去别处之前必须先调用）。", 180,
+                j => () => a.LeaveMineNow());
 
             Add("upgrade_tool", "找铁匠 Clint（Blacksmith）升级工具（花钱+矿锭，2 天后取，期间工具不能用），或者领取已经升级好的工具（tool 可省略）。建议在下雨天升级水壶。", 240,
                 j => () => a.UpgradeTool(OptStr(j, "tool")),

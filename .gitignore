@@ -172,3 +172,9 @@ plugins/stardew_agent/.nuget/
 plugins/stardew_embodiment/artifacts/
 plugins/stardew_embodiment/__pycache__/
 
+
+# 屏幕录制/视频备份（本地媒体不入库）
+*.mp4
+*.mov
+*.mkv
+

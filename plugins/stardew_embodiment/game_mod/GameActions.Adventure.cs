@@ -463,6 +463,8 @@ namespace StardewEmbodiment
             }
             while (Game1.ticks - start < maxSeconds * 60)
             {
+                // 每个战斗回合都必须让出一帧；否则不可攻击目标会在同一 tick 里死循环，整局卡死。
+                yield return null;
                 if (Game1.activeClickableMenu != null || Game1.eventUp || Game1.isWarping || Player.health <= 0)
                     break;
 
@@ -490,7 +492,7 @@ namespace StardewEmbodiment
                 var me = Player.TilePoint;
                 // 会加血的怪（暗影萨满）先打：不然它一直给自己和别的怪回血。打残了它会逃跑，所以盯上以后追出 radius 也要追到死
                 if (chasing != null && (chasing.Health <= 0 || !Loc.characters.Contains(chasing) || unreachable.Contains(chasing)
-                                        || Util.Manhattan(chasing.TilePoint, me) > radius + 10))
+                                        || st.Immune.Contains(chasing) || Util.Manhattan(chasing.TilePoint, me) > radius + 10))
                     chasing = null;
                 var target = chasing ?? LiveMonsters(Loc)
                     .Where(m => !unreachable.Contains(m) && !st.Immune.Contains(m) && Util.Manhattan(m.TilePoint, me) <= radius)
@@ -505,6 +507,9 @@ namespace StardewEmbodiment
                 if (CannotHurt(target))
                 {
                     st.Immune.Add(target);
+                    if (ReferenceEquals(chasing, target))
+                        chasing = null;
+                    yield return null;
                     continue;
                 }
 
@@ -613,7 +618,7 @@ namespace StardewEmbodiment
             o.Succeed();
         }
 
-        public IEnumerable<object> Fight(int radius, int minHealthPercent)
+        public IEnumerable<object> Fight(int radius, int minHealthPercent, int maxSeconds = 120)
         {
             if (Blocked(out string why))
             {
@@ -627,7 +632,8 @@ namespace StardewEmbodiment
             }
             var st = new FightStats();
             var o = new Outcome();
-            foreach (var s in FightInner(Math.Clamp(radius, 2, 40), Math.Clamp(minHealthPercent, 10, 90) / 100f, 120, st, o))
+            foreach (var s in FightInner(Math.Clamp(radius, 2, 40), Math.Clamp(minHealthPercent, 10, 90) / 100f,
+                                         Math.Clamp(maxSeconds, 5, 120), st, o))
                 yield return s;
             int left = LiveMonsters(Loc).Count(m => Util.Manhattan(m.TilePoint, Player.TilePoint) <= radius);
             string msg = $"挥了 {st.Swings} 下，打倒 {st.Kills} 只，吃了 {st.Eaten} 次东西，生命 {Player.health}/{Player.maxHealth}，附近还剩 {left} 只";

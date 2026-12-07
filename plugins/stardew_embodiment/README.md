@@ -1,4 +1,4 @@
-# 星露谷数字人 v2（stardew_embodiment）
+﻿# 星露谷数字人 v2（stardew_embodiment）
 
 面向 `YGZxingnaoP/.Meowlisis` 的星露谷数字人插件。**所有地图 / 碰撞 / 岸点 / NPC 日程 / 动作执行都来自游戏内
 `Meowlisis.StardewEmbodiment` Mod（REST `127.0.0.1:8766`）**，Python 侧不猜坐标。
@@ -16,6 +16,14 @@ WorldTranslator v2（Qwen3-1.7B 本地 / 无模型时确定性四态接地）
 MoveDecision v3（11 通道 + 8 flags，BC+DAgger ONNX；未训练时用真实地图 A*）
 ```
 
+文档入口：
+
+- **实现逻辑**：[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)（五层结构 + 一次决策的完整生命周期 + 数据来源）
+- **实时状态面板**：[docs/STATUS.html](docs/STATUS.html)（直接用浏览器打开）
+- **云端训练**：[TRAINING_RUNBOOK.md](TRAINING_RUNBOOK.md)
+- **方案原文**：[docs/implementation_plan.md](docs/implementation_plan.md)
+- **历史文档**：`docs/history/`（旧 WebSocket 对接指南、v2 重构草稿、4090 旧笔记、外部 AI 方案）
+
 ## 结构
 
 ```
@@ -27,11 +35,12 @@ plugins/stardew_embodiment/
 │   ├── world_data.py         真实世界索引（地图/岸边/NPC日程/跨图图/作物/采集物/营业时间）
 │   ├── grid_world.py         真实网格：碰撞/破坏代价/真实连接点 + 11 通道
 │   ├── world_translator_v2.py WT v2 四态接地（含训练标签生成器 resolve_reference）
-│   ├── planner_v2.py         宏计划队列 + TokenLedger
+│   ├── mine_task.py          轮询挖矿（interact 下梯 / use_tool 敲石 / leave_mine）
+│   ├── farm_task.py          LLM 选定矩形后的清草/开垦/播种执行
 │   ├── executor_v2.py        四态执行器（跨图/追踪/巡检/原语/升级）
-│   ├── agent_controller.py   主循环：P0-P3 中断、plan_epoch、双阶段快照
-│   ├── schemas_v2.py         严格契约（MacroPlanResponse / WTOutputV2 / MoveDecisionTaskV2）
-│   └── …（memory_manager / schemas / world_graph / game_knowledge）
+│   ├── agent_controller.py   主循环：宏计划 / 长任务 / 界面决策 / 四层记忆
+│   ├── schemas_v2.py         严格契约（MacroPlanStep / MacroPlanResponse / WTOutputV2）
+│   └── …（memory_manager / schemas / game_clock / grid_world）
 ├── game_mod/                 SMAPI Mod 源码（52 原语 + REST + v2 只读导出）
 ├── tools/
 │   ├── export_real_world.py  导出 87 地点 + assets
@@ -39,11 +48,12 @@ plugins/stardew_embodiment/
 │   ├── export_world_v2.py    导出岸边/NPC与宠物/特殊地图/跨图图（v2）
 │   └── build_wt_v2_dataset.py 构建 WT v2 训练集（6 族 · 140+ 场景 · 双留出）
 ├── train/
-│   ├── real_env_2d_v3.py     MD v3 真实地图 11 通道环境（7 场景）
-│   ├── collect_movedecision_v3.py 采集 MD v3 轨迹
-│   ├── train_movedecision_v3.py   BC+DAgger+三层反稀释+ONNX
-│   ├── train_wt_v2_lora.py   WT v2 QLoRA（云端）
-│   └── eval_wt_v2_gates.py   四项门禁 + v2 扩展门禁
+│   ├── md/common/real_env_2d_v3.py   MD v3 真实地图 11 通道环境
+│   ├── md/local/collect_movedecision_v3.py  采集 MD v3 轨迹
+│   ├── md/cloud/train_movedecision_v3.py    BC+DAgger+三层反稀释+ONNX
+│   ├── wt/cloud/train_wt_v2_lora.py         WT v2 QLoRA（云端）
+│   ├── wt/common/eval_wt_v2_gates.py        门禁
+│   └── legacy/                               v1/v2 旧脚本
 └── datasets/
     ├── real_world/  maps/ mines/ fishing_spots.json npcs_and_pets.json world_graph.json
     └── wt_v2_sft/   train/val/test.jsonl + manifest.json

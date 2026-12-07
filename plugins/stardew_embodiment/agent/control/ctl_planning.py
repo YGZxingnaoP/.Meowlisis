@@ -1,0 +1,431 @@
+# -*- coding: utf-8 -*-
+"""规划 mixin：状态简报、主 LLM 宏计划请求/校验/兜底、时间窗、接地描述与升级。"""
+from __future__ import annotations
+
+import json
+import time
+from typing import Any, Dict, List, Optional
+
+from ..executor_v2 import ExecResult
+from ..game_clock import clock_minutes, parse_window, time_brief
+from ..rest_client import StardewRestError
+from ..schemas_v2 import (
+    MacroPlanResponse,
+    MacroPlanStep,
+    TargetHint,
+    parse_strict_macro_response,
+)
+
+from .affordances import build_capabilities, build_opportunities
+from .ctl_base import MINE_INTERIOR_RE
+
+
+class ControlPlanningMixin:
+    def _state_brief(self) -> Dict[str, Any]:
+        try:
+            state = self.rest.state()
+        except StardewRestError as exc:
+            return {"connected": False, "reason": str(exc)}
+        meta = state.get("meta") or {}
+        game = meta.get("game") or {}
+        player = meta.get("player") or {}
+        inv_items = [i for i in (meta.get("inventory") or []) if i.get("name")]
+        inventory = [str(i.get("name")) for i in inv_items]
+        seeds = [
+            {"id": str(i.get("id") or ""), "name": str(i.get("name")), "count": int(i.get("count") or 0)}
+            for i in inv_items
+            if int(i.get("category") or 0) == -74 or "种子" in str(i.get("name") or "")
+        ][:12]
+        farm_brief = dict(meta.get("farm") or {})
+        if self.world is not None:
+            try:
+                catalog = self.world.crop_catalog()
+                for s in seeds:
+                    info = catalog.get(str(s.get("id") or ""))
+                    if info:
+                        s["seasons"] = info.get("seasons") or []
+                        s["days"] = info.get("days")
+                        s["regrow"] = info.get("regrow")
+                        s["seed_price"] = info.get("seed_price")
+                        s["sell_price"] = info.get("sell_price")
+                farm_brief["plots"] = self.world.farm_plots("Farm")[:6]
+            except Exception:  # noqa: BLE001
+                pass
+        machines: List[Dict[str, Any]] = []
+        action_tiles: List[Dict[str, Any]] = []
+        furniture: List[Dict[str, Any]] = []
+        try:
+            from ..tasks.machine_task import MACHINE_NAMES
+
+            cur_loc = str(player.get("location") or "")
+            # 这里只用导出的静态地图数据，绝不为了 brief 去读 /world/location：
+            # 那个接口会让游戏主线程序列化整张 Town（13k tile_properties），周期性卡死。
+            payload = (self.world.map_payload(cur_loc) if self.world is not None else {}) or {}
+            for o in payload.get("objects") or []:
+                if str(o.get("name") or "") in MACHINE_NAMES:
+                    machines.append({"name": str(o.get("name")), "x": o.get("x"), "y": o.get("y")})
+            seen_actions = set()
+            for t in payload.get("tile_properties") or []:
+                for key in ("Action", "TouchAction"):
+                    val = str((t.get("props") or {}).get(key) or "").strip()
+                    if not val or val in seen_actions:
+                        continue
+                    if val.startswith(("Message", "playSound", "NPCMessage")):
+                        continue
+                    seen_actions.add(val)
+                    action_tiles.append({"x": t.get("x"), "y": t.get("y"),
+                                         "action": val[:80], "key": key})
+                if len(action_tiles) >= 64:
+                    break
+            # 商店/信箱/电视/任务板/矿车/门优先，避免被一屏 Message 挤掉
+            hot = ("Buy", "Shop", "Mailbox", "TV", "Quest", "Garbage", "Door", "Warp",
+                   "Minecart", "Sleep", "Arcade", "Jukebox", "Backpack")
+            action_tiles.sort(key=lambda a: (0 if any(k in a["action"] for k in hot) else 1,
+                                             str(a["action"])))
+            action_tiles = action_tiles[:16]
+            furniture: List[Dict[str, Any]] = []
+            furniture_names = ("TV", "Bed", "Chest", "Fridge", "Kitchen", "Workbench", "Sewing", "Fireplace")
+            for f in payload.get("furniture") or []:
+                name = str(f.get("name") or "")
+                if not any(k.lower() in name.lower() for k in furniture_names):
+                    continue
+                furniture.append({"name": name, "x": f.get("x"), "y": f.get("y")})
+        except Exception:  # noqa: BLE001
+            pass
+        npcs = [
+            {"name": n.get("name"), "map": n.get("location") or n.get("map"),
+             "pos": [n.get("x"), n.get("y")]}
+            for n in (meta.get("npcs") or [])[:8]
+        ]
+        pets = [
+            {"name": p.get("name"), "map": p.get("location") or p.get("map"),
+             "pos": [p.get("x"), p.get("y")], "petted_today": p.get("petted_today")}
+            for p in (meta.get("pets") or [])
+        ]
+        cur = str(player.get("location") or "")
+        clock_int = int(game.get("time") or 600)
+        tb = time_brief(clock_int)
+        mine_match = MINE_INTERIOR_RE.search(cur)
+        in_mine = bool(mine_match)
+        mine_level = int(mine_match.group(1)) if mine_match else 0
+        reach = {}
+        if self.world is not None:
+            try:
+                reach = dict(list(self.world.reachable_maps(cur, 2).items())[:10])
+            except Exception:  # noqa: BLE001
+                reach = {}
+        menu = meta.get("menu") or {}
+        memory_block: Dict[str, Any] = {}
+        if self.memory is not None:
+            for key, fn_name in (("today", "today_events"), ("summaries", "active_summaries")):
+                fn = getattr(self.memory, fn_name, None)
+                if callable(fn):
+                    try:
+                        memory_block[key] = fn(limit=12 if key == "today" else 6)
+                    except Exception:  # noqa: BLE001
+                        memory_block[key] = []
+            recall_fn = getattr(self.memory, "recall", None)
+            if callable(recall_fn):
+                try:
+                    query = self.live_context.current_goal or self.live_context.current_activity
+                    if not query:
+                        query = " ".join(self._recent_activities[-3:]) if getattr(self, "_recent_activities", None) else ""
+                    memory_block["summaries"] = recall_fn(query, limit=6)
+                except Exception:  # noqa: BLE001
+                    pass
+        return {
+            "game_day": f"Y{game.get('year')}-{game.get('season')}-{int(game.get('day') or 0):02d} "
+                        f"{game.get('day_of_week') or ''}".strip(),
+            "game_clock": tb["game_clock"],
+            # 现实时间只用于动作超时/估算；计划一律按游戏刻。
+            "real_time_note": tb["real_time_note"],
+            "minutes_left_today": tb["minutes_left_today"],
+            "clock": clock_int,  # 兼容面板/旧接口
+            "weather": "rain" if game.get("raining") else ("snow" if game.get("snowing") else "sun"),
+            "festival": game.get("festival"),
+            "location": cur,
+            "in_mine": in_mine,
+            "mine_level": mine_level,
+            "pos": [player.get("tile_x"), player.get("tile_y")],
+            "energy": player.get("energy"),
+            "health": player.get("health"),
+            "money": player.get("money"),
+            "passed_out": bool(player.get("passed_out")),
+            "knocked_out_notice": str(getattr(self, "_knocked_out_notice", "") or ""),
+            "survival_notice": str(getattr(self, "_survival_notice", "") or ""),
+            "inventory_slots": int(player.get("inventory_slots") or 12),
+            "used_slots": int(player.get("used_slots") or 0),
+            "inventory": inventory[:14],
+            "seeds": seeds,
+            "free_slots": max(0, int(player.get("inventory_slots") or 36) - int(player.get("used_slots") or 0)),
+            "has_rod": player.get("has_rod"),
+            "nearby_npcs": npcs,
+            "pets": pets,
+            "reachable_maps": reach,
+            "farm": farm_brief,
+            "machines": machines[:12],
+            "action_tiles": action_tiles,
+            "furniture": furniture[:12],
+            "notes": str(getattr(self.memory, "notes", "") if self.memory is not None else ""),
+            "capabilities": self._build_capabilities(inv_items, player, machines, action_tiles,
+                                                     bool(game.get("festival")), furniture,
+                                                     bool(player.get("event_up"))),
+            "active_ui": str(menu.get("type") or ""),
+            "ui_seq": int(menu.get("menu_seq") or 0),
+            "ui_text": str(menu.get("text") or "")[:8000],
+            "ui_options": list(menu.get("options") or [])[:32],
+            "ui_is_question": bool(menu.get("is_question")),
+            "ui_elements": [
+                {"index": i, "label": str(e.get("label") or e.get("name") or "")[:60]}
+                for i, e in enumerate((menu.get("elements") or [])[:12])
+            ],
+            "last_dialogue": str(getattr(self, "_last_dialogue", ""))[:8000],
+            "dialogue_transcript": list(getattr(self, "_dialogue_transcript", [])[-80:]),
+            "last_ui": getattr(self, "_last_ui", {}) or {},
+            "memory": memory_block,
+            "plan_progress": [s.intent_text for s in self.macro_queue[:4]],
+            "active_step": self.active_step.intent_text if self.active_step else "",
+            "interrupted_task": self.interrupted_task,
+            "task": self._task_brief(),
+        }
+
+    def _build_capabilities(self, inventory, player, machines, action_tiles=None, festival=False,
+                            furniture=None, event_up=False):
+        return build_capabilities(inventory, player, machines, action_tiles, festival, furniture, event_up)
+
+    def _build_opportunities(self, brief):
+        return build_opportunities(brief)
+
+    def _request_macro_plan(self, user_intent: Optional[str] = None, reason: str = "") -> None:
+        if not user_intent and self._sticky_user_goal and time.time() - self._sticky_user_ts < 1800:
+            user_intent = self._sticky_user_goal
+        brief = self._state_brief()
+        self.ledger.start_day(str(brief.get("game_day") or self.live_context.day_stamp or ""))
+        # 只有用户明确说“种/播种/开地”才走强制农活；仅仅提到“农场”不触发。
+        if user_intent and any(k in user_intent for k in ("种地", "播种", "种下", "开地", "开一块", "种一")):
+            if self._apply_farm_intent_plan(brief, user_intent):
+                return
+        if not self._can_main_llm():
+            # 预算耗尽：不生成静态兜底计划，不替角色做决定；保留现场。
+            self.live_context.current_activity = "主 LLM 预算耗尽，保留当前界面/状态"
+            self.active_step = None
+            return
+        system = (
+            "你是星露谷数字人「星露谷中的自己」的决策者。只输出一个 JSON 对象：\n"
+            '{"mode":"macro_plan|wait","thought":"一句心里话","mood":"2-4字",'
+            '"plan_steps":[{"step_id":"s1","intent_text":"要做什么","goal_type":'
+            '"location_activity|entity_interaction|area_exploration|return_and_rest|capability",'
+            '"target_hint":{"kind":"pet|npc|animal|water_shore|mine|shop|crop|forage|festival|home|exploration|machine",'
+            '"name":null,"location_hint":"unknown"},"priority":1,"stop_condition":"action_completed","params":null}],'
+            '"notes":null}\n'
+            "分工：你只决定做什么、做到什么程度；不选工具、不写网格坐标。目的地与动作由本地 WT 解析。\n"
+            "决策顺序：1) 有 user_intent 只做它，缺前提最多补 1 步前置；2) 没有就自己决定此刻最值得做的一件事；"
+            "3) 确实无事才 wait。\n"
+            "从 state 里真实存在的人/宠物/地点/物品自己决定；不要按固定的活动顺序，也不要默认某一种活动。\n"
+            "pets[].petted_today=true 表示今天已经摸过，不要再摸，换别的互动；没有这个标记才考虑摸。\n"
+            "recent_activities 里如果同一类活动已经连续多次，考虑换一件不同的事；只是提示，不强制。\n"
+            "state.passed_out / knocked_out_notice / survival_notice 非空时，说明上一天被打晕、晕倒或保命跑回家；"
+            "系统只给事实，感受和记忆由你自己写进 notes/日记；先确认钱/背包损失，不要当成正常睡醒。\n"
+            "capabilities 是高层能力及其前置条件；选能力时输出 goal_type=\"capability\"、"
+            "params={\"capability\":\"upgrade_backpack|upgrade_house|upgrade_tool|buy_animal|sell_items|ship_all|place_item|machine_collect|facility_batch|furniture_interact|festival_join|event_skip|tool_call\"}。"
+            "available=false 时先按 blocked_reason 补前置，不要硬做。\n"
+            "价格/材料没有现成数据时自己估、自己记在 notes；猜错就按游戏失败结果自己承担、自己改。\n"
+            "tool_call 是通用逃生口：params={\"capability\":\"tool_call\",\"tool\":\"buy_animal\",\"args\":{...}}，"
+            "只在没有专门 capability 时用，args 必须符合该工具参数。\n"
+            "时间：state.game_clock 是游戏刻 HH:MM；现实换算见 real_time_note。要限时就把 stop_condition 写成 "
+            "'by 17:00'（游戏刻），本地会做可行性检查。\n"
+            "params 只在需要时写：\n"
+            "- 矿洞：{\"mine\":{\"game_hours\":3,\"target_floor\":10,\"target_ores\":10}}；"
+            "挖到点/受阻后再让你审查是否继续。\n"
+            "- 农田：{\"farm\":{\"plot_id\":\"P3\",\"width\":5,\"height\":6,\"seed\":\"防风草种子\","
+            "\"ops\":[\"clear\",\"till\",\"plant\"]}}；地块从 state.farm.plots 选，宽高按种子数决定，别把田开小。\n"
+            "- 机器：{\"machine\":{}} 收产物；{\"machine\":{\"item\":\"铜矿石\"}} 给空机器放料。"
+            "按 state.machines 的数量决定值不值得去。\n"
+            "- 任意地图交互：{\"interact_tile\":{\"x\":7,\"y\":18}}；从 state.action_tiles 里选，"
+            "用于信箱/电视/任务板/矿车/垃圾桶/背包升级柜台等。\n"
+            "notes：你自己记的短记（价格猜测、升级结论等），可错；按之后的对话框/失败结果自己改，≤200字。\n"
+            "界面：Dialogue 的每一页原文/选项都必须先看 state.last_dialogue 和 dialogue_transcript；"
+            "无选项剧情也要由你决定继续，不许把对话当背景跳过。\n"
+            "硬约束：不写坐标；location_hint=unknown 可以；只能写 state 里真实存在的地名/人名/动物名；"
+            "thought≤40字、mood≤4字、plan_steps≤3（最多5），intent_text≤20字；不要解释 JSON。"
+        )
+        user = {
+            "state": brief,
+            "notes": str(getattr(self.memory, "notes", "") if self.memory is not None else ""),
+            "user_intent": user_intent or "",
+            "interrupt_reason": reason,
+            "recent_results": [r for r in [self.last_result.to_dict() if self.last_result else None] if r],
+            # 最近做过的事（供模型判断别重复）
+            "recent_activities": list(getattr(self, "_recent_activities", []))[-8:],
+        }
+        messages = [{"role": "system", "content": system},
+                    {"role": "user", "content": json.dumps(user, ensure_ascii=False)}]
+        try:
+            raw = self.llm_chat_fn(messages)
+            # 空返回（偶发：completion=1 token、raw 长度 0）→ 立刻重试一次，别直接掉进兜底计划
+            if not str(raw or "").strip():
+                self._set_progress("主 LLM 返回空内容，重试一次")
+                raw = self.llm_chat_fn(messages)
+        except Exception as exc:  # noqa: BLE001
+            self.last_error = f"主 LLM 调用失败：{exc}"
+            self.live_context.current_activity = "主 LLM 调用失败，保留现场，不本地兜底"
+            self.active_step = None
+            return
+        resp, errors = parse_strict_macro_response(str(raw), audit=self.audit, context_tag="macro_plan")
+        approx_prompt = (len(str(system)) + len(json.dumps(user, ensure_ascii=False))) // 2
+        self.ledger.record_main_llm(approx_prompt, len(str(raw)) // 2)
+        if resp is None and self.llm_chat_fn is not None:
+            # 把不合规原因回传，要求它按 schema 重写一次（这是校验反馈，不是猜动作）
+            fix_msgs = messages + [
+                {"role": "assistant", "content": str(raw)[:1200]},
+                {"role": "user", "content": "上面这份 JSON 不合规："
+                                            + "；".join(str(e) for e in errors[:4])
+                                            + "。请严格按 schema 重新输出完整 JSON（不要解释）。"},
+            ]
+            try:
+                raw2 = self.llm_chat_fn(fix_msgs)
+            except Exception:  # noqa: BLE001
+                raw2 = ""
+            if str(raw2 or "").strip():
+                resp2, errors2 = parse_strict_macro_response(str(raw2), audit=self.audit,
+                                                             context_tag="macro_plan_retry")
+                self.ledger.record_main_llm(approx_prompt, len(str(raw2)) // 2)
+                if resp2 is not None:
+                    self._apply_macro(resp2)
+                    return
+                errors = errors2 or errors
+        if resp is None:
+            self.last_error = f"主 LLM 输出不合规：{errors[:2]}"
+            self.live_context.current_activity = "主 LLM 输出不合规，保留现场，不本地兜底"
+            self.active_step = None
+            return
+        self._apply_macro(resp)
+
+    def _apply_macro(self, resp: MacroPlanResponse) -> None:
+        try:
+            hist = getattr(self, "_recent_activities", [])
+            for st in (resp.plan_steps or []):
+                hist.append(f"{(st.target_hint.kind if st.target_hint else '')}:{st.intent_text}"[:80])
+            self._recent_activities = hist[-20:]
+        except Exception:  # noqa: BLE001
+            pass
+        self.macro = resp
+        self.plan_epoch += 1
+        self.macro_queue = [s for s in resp.plan_steps if s.status == "pending"]
+        self.active_step = None
+        self._last_task_brief = {}
+        self._window_miss_count = 0
+        if resp.todos and self.memory is not None:
+            try:
+                self.memory.apply_todo_ops(resp.todos)
+            except Exception:  # noqa: BLE001
+                pass
+        if getattr(resp, "notes", None) and self.memory is not None:
+            try:
+                self.memory.set_note(str(resp.notes))
+            except Exception:  # noqa: BLE001
+                pass
+        self.live_context.current_thought = resp.thought or self.live_context.current_thought
+        self.live_context.current_mood = resp.mood or self.live_context.current_mood
+        if resp.mode == "wait" or not self.macro_queue:
+            self.live_context.current_activity = "暂时没有新计划，先发会儿呆"
+
+    def _apply_farm_intent_plan(self, brief: Dict[str, Any], intent: str) -> bool:
+        import re as _re
+        m = _re.search(r"(\d{1,2})\s*[x×]\s*(\d{1,2})", intent)
+        width, height = (int(m.group(1)), int(m.group(2))) if m else (5, 6)
+        width, height = max(1, min(10, width)), max(1, min(10, height))
+        seeds = list(brief.get("seeds") or [])
+        steps: List[MacroPlanStep] = []
+        if not seeds:
+            steps.append(MacroPlanStep(
+                step_id="farm_shop", intent_text="去杂货店买当季种子",
+                goal_type="location_activity",
+                target_hint=TargetHint(kind="shop", name=None, location_hint="SeedShop"),
+                priority=1, stop_condition="action_completed",
+            ))
+        steps.append(MacroPlanStep(
+            step_id="farm_plant", intent_text=f"在农场开 {width}x{height} 地并播种",
+            goal_type="location_activity",
+            target_hint=TargetHint(kind="crop", name=None, location_hint="Farm"),
+            priority=2, stop_condition="by 20:00",
+            params={"farm": {"width": width, "height": height, "seed": "",
+                            "ops": ["clear", "till", "plant"]}},
+        ))
+        resp = MacroPlanResponse(
+            mode="macro_plan",
+            thought=f"主人要种 {width}x{height}；{'先买种子，' if not seeds else ''}再开地播种",
+            mood="务实", plan_steps=steps,
+        )
+        self._apply_macro(resp)
+        return True
+
+    def _replan(self, reason: str = "", user_intent: Optional[str] = None) -> None:
+        self._cancel_task()
+        self.plan_epoch += 1
+        self.macro = None
+        self.macro_queue.clear()
+        self.active_step = None
+        self._request_macro_plan(user_intent=user_intent, reason=reason)
+
+    def _step_window_ok(self, step: MacroPlanStep) -> bool:
+        """只拦“时间窗已经过了”的任务；本地不做耗时估算的硬承诺，避免死循环。"""
+        win = parse_window(step.stop_condition)
+        if not win:
+            return True
+        if str(getattr(step, "goal_type", "")) == "return_and_rest":
+            return True  # 回家/睡觉是保命动作，晚到也要做
+        now = self._current_clock_int()
+        left = clock_minutes(win[1]) - clock_minutes(now)
+        if left < 10:
+            self._window_miss_count = getattr(self, "_window_miss_count", 0) + 1
+            self._set_progress(
+                f"时间窗只剩 {max(0, left)} 游戏分钟（现在 {now // 100:02d}:{now % 100:02d}，截止 "
+                f"{win[1] // 100:02d}:{win[1] % 100:02d}），赶不上就不开始"
+            )
+            if self._window_miss_count >= 2:
+                self._idle_until = time.time() + 120.0
+            return False
+        return True
+
+    def _describe_grounding(self, wt_out: Any) -> str:
+        mode = str(wt_out.destination_resolution_mode)
+        dest = wt_out.destination.map_name
+        prim = wt_out.arrival_action.primitive_cmd
+        return {
+            "exact_local_entity": f"就在{self.live_context.location}，去{dest}做{prim}",
+            "cross_map_known_entity": f"去{dest}做{prim}",
+            "search_candidates_unknown_location": f"不确定在哪，先去{dest}找找",
+            "escalate_to_main_llm": "这事得我自己想想怎么弄",
+        }.get(mode, f"{mode} -> {dest} {prim}")
+
+    def _escalate(self, result: ExecResult) -> None:
+        key = f"{result.mode}:{result.escalation_reason or result.message}"[:200]
+        now = time.time()
+        self.live_context.current_activity = f"需要主 LLM 接管：{result.escalation_reason or result.message}"
+        if self.llm_chat_fn is None:
+            # 没有主 LLM 时不能把同一步无限重跑：清空当前步并冷却，等人工/下次有 LLM 再规划
+            self.active_step = None
+            self.macro_queue.clear()
+            self._escalate_until = now + 30.0
+            self._last_escalation = key
+            if self.memory is not None:
+                try:
+                    self.memory.add_short_term(f"执行受阻：{key}"[:200], source="stardew_v2")
+                except Exception:  # noqa: BLE001
+                    pass
+            return
+        if key == self._last_escalation and now < self._escalate_until:
+            self.active_step = None
+            return
+        self._last_escalation = key
+        self._escalate_until = now + 20.0
+        if self.memory is not None:
+            try:
+                self.memory.add_short_term(f"执行受阻：{key}"[:200], source="stardew_v2")
+            except Exception:  # noqa: BLE001
+                pass
+        detail = str(getattr(result, "message", "") or "").strip()
+        reason = f"escalate:{key}" + (f"；具体失败：{detail[:160]}" if detail else "")
+        # 升级时必须保留当前任务意图，否则 LLM 会把“去找潘妮”丢掉、改回下矿。
+        self._request_macro_plan(user_intent=self._sticky_user_goal or self._current_step_intent or None, reason=reason)

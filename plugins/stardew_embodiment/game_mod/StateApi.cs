@@ -738,6 +738,12 @@ namespace StardewEmbodiment
             {
                 ["name"] = me?.Name ?? "",
                 ["location"] = me?.currentLocation?.NameOrUniqueName ?? "",
+                // 渲染地图（Game1.currentLocation）单独上报：和 player.location 不一致时就是
+                // “人换了图、画面没换”的脏状态，Python 侧每段换图后都拿它校验。
+                ["render_location"] = Game1.currentLocation?.NameOrUniqueName ?? "",
+                ["is_warping"] = Game1.isWarping || Game1.fadeToBlack || Game1.globalFade || Game1.locationRequest != null,
+                // 剧情/节日事件里禁走，Python 侧据此先 skip_event，而不是白走 200 步
+                ["event_up"] = Game1.eventUp,
                 ["tile_x"] = me?.TilePoint.X ?? 0,
                 ["tile_y"] = me?.TilePoint.Y ?? 0,
                 ["map_width"] = mapWidth,
@@ -752,6 +758,7 @@ namespace StardewEmbodiment
                 ["max_energy"] = (int)(me?.MaxStamina ?? 0),
                 ["health"] = me?.health ?? 0,
                 ["max_health"] = me?.maxHealth ?? 0,
+                ["passed_out"] = me?.passedOut ?? false,
                 ["money"] = me?.Money ?? 0,
                 ["inventory_slots"] = me?.MaxItems ?? 36,
                 ["used_slots"] = me?.Items?.Count(i => i != null) ?? 0,
@@ -841,14 +848,16 @@ namespace StardewEmbodiment
                             continue;
                         if (npc is Pet)
                         {
-                            pets.Add(new JsonObject
+                            var petObj = new JsonObject
                             {
                                 ["name"] = npc.Name ?? "",
                                 ["display"] = npc.displayName ?? npc.Name ?? "",
                                 ["x"] = npc.TilePoint.X,
                                 ["y"] = npc.TilePoint.Y,
                                 ["location"] = Game1.currentLocation.NameOrUniqueName ?? "",
-                            });
+                            };
+                            try { petObj["petted_today"] = ((Pet)npc).grantedFriendshipForPet.Value; } catch { }
+                            pets.Add(petObj);
                             continue;
                         }
                         bool villager = npc.IsVillager;
@@ -864,6 +873,28 @@ namespace StardewEmbodiment
                             ["villager"] = villager,
                             ["monster"] = monster,
                         });
+                        if (npc is StardewValley.Monsters.Monster mon)
+                        {
+                            try { npcs[npcs.Count - 1]["health"] = mon.Health; } catch { }
+                            try { npcs[npcs.Count - 1]["max_health"] = mon.MaxHealth; } catch { }
+                            try { npcs[npcs.Count - 1]["damage_to_farmer"] = mon.DamageToFarmer; } catch { }
+                            bool shellClosed = false;
+                            if (npc is StardewValley.Monsters.RockCrab crab)
+                            {
+                                try { npcs[npcs.Count - 1]["waiter"] = crab.waiter; } catch { }
+                                try { npcs[npcs.Count - 1]["shell_gone"] = crab.shellGone.Value; } catch { }
+                                try { npcs[npcs.Count - 1]["shell_health"] = crab.shellHealth.Value; } catch { }
+                                try { npcs[npcs.Count - 1]["crab"] = true; } catch { }
+                                try { shellClosed = !crab.shellGone.Value && crab.waiter; } catch { }
+                            }
+                            try
+                            {
+                                npcs[npcs.Count - 1]["threat"] =
+                                    mon.DamageToFarmer > 0 && !shellClosed && !mon.IsInvisible;
+                                npcs[npcs.Count - 1]["shell_closed"] = shellClosed;
+                            }
+                            catch { }
+                        }
                     }
                 }
             }
@@ -887,6 +918,7 @@ namespace StardewEmbodiment
                             ["x"] = npc.TilePoint.X,
                             ["y"] = npc.TilePoint.Y,
                             ["location"] = loc.NameOrUniqueName ?? "",
+                            ["petted_today"] = ((Pet)npc).grantedFriendshipForPet.Value,
                         });
                         if (pets.Count >= 8)
                             break;
@@ -1093,23 +1125,80 @@ namespace StardewEmbodiment
             }
         }
 
-        private static JsonObject MenuInfo()
+        private string lastMenuSig = "";
+        private long menuSeq;
+
+        private JsonObject MenuInfo()
         {
-            var result = new JsonObject { ["type"] = "", ["is_profession_chooser"] = false };
-            try
+            var result = new JsonObject
             {
-                var menu = Game1.activeClickableMenu;
-                if (menu == null && !Game1.dialogueUp)
-                    return result;
-                if (Game1.dialogueUp && menu == null)
+                ["type"] = "",
+                ["is_profession_chooser"] = false,
+                ["dialogue_up"] = false,
+                ["menu_class"] = "",
+                ["menu_seq"] = 0,
+                ["text"] = "",
+                ["options"] = new JsonArray(),
+                ["option_details"] = new JsonArray(),
+                ["elements"] = new JsonArray(),
+            };
+            StardewValley.Menus.IClickableMenu menu = null;
+            bool dialogueUp = false;
+            try { menu = Game1.activeClickableMenu; } catch { menu = null; }
+            try { dialogueUp = Game1.dialogueUp; } catch { dialogueUp = false; }
+            result["dialogue_up"] = dialogueUp;
+
+            string cls = "None";
+            string text = "";
+            var options = new JsonArray();
+            var optionDetails = new JsonArray();
+            JsonObject shopInfo = null;
+            JsonObject namingInfo = null;
+            JsonObject letterInfo = null;
+
+            try { text = mod.Observer.DescribeMenu() ?? ""; } catch { text = ""; }
+
+            if (menu == null)
+            {
+                if (dialogueUp)
+                    result["type"] = "Dialogue";
+            }
+            else
+            {
+                try { cls = menu.GetType().Name; } catch { cls = "Menu"; }
+                result["menu_class"] = cls;
+                result["type"] = cls;
+
+                if (menu is DialogueBox box)
                 {
                     result["type"] = "Dialogue";
-                    return result;
+                    var speaker = "";
+                    try { speaker = box.characterDialogue?.speaker?.displayName ?? ""; } catch { }
+                    if (!string.IsNullOrEmpty(speaker))
+                        result["speaker"] = speaker;
+                    var isQuestion = false;
+                    try { isQuestion = box.isQuestion; } catch { }
+                    result["is_question"] = isQuestion;
+                    if (box.responses != null)
+                    {
+                        for (int i = 0; i < box.responses.Length; i++)
+                        {
+                            var response = box.responses[i];
+                            string optionText = response?.responseText ?? "";
+                            string key = response?.responseKey ?? "";
+                            options.Add(optionText);
+                            optionDetails.Add(new JsonObject
+                            {
+                                ["index"] = i,
+                                ["text"] = optionText,
+                                ["response_key"] = key,
+                            });
+                        }
+                    }
                 }
-                result["type"] = menu.GetType().Name;
-                if (menu is LevelUpMenu lvl)
+                else if (menu is LevelUpMenu lvl)
                 {
-                    result["is_profession_chooser"] = lvl.isProfessionChooser;
+                    try { result["is_profession_chooser"] = lvl.isProfessionChooser; } catch { }
                     var choices = new JsonArray();
                     var ids = new List<int>();
                     try
@@ -1129,57 +1218,144 @@ namespace StardewEmbodiment
                             string desc = "";
                             try
                             {
-                                // 不同版本方法名不一样，统一走反射，拿不到就留空。
                                 var titleMethod = typeof(LevelUpMenu).GetMethod("getProfessionTitleFromNumber",
                                     System.Reflection.BindingFlags.Public | System.Reflection.BindingFlags.NonPublic
                                     | System.Reflection.BindingFlags.Static);
                                 if (titleMethod != null)
                                     name = titleMethod.Invoke(null, new object[] { id }) as string ?? "";
+                            }
+                            catch { }
+                            try
+                            {
                                 var descMethod = typeof(LevelUpMenu).GetMethod("getProfessionDescription",
                                     System.Reflection.BindingFlags.Public | System.Reflection.BindingFlags.NonPublic
                                     | System.Reflection.BindingFlags.Static);
-                                if (descMethod != null && descMethod.Invoke(null, new object[] { id }) is string[] lines)
-                                    desc = string.Join(" ", lines);
+                                if (descMethod != null)
+                                    desc = descMethod.Invoke(null, new object[] { id }) as string ?? "";
                             }
                             catch { }
-                            choices.Add(new JsonObject
-                            {
-                                ["id"] = id,
-                                ["name"] = name,
-                                ["desc"] = desc,
-                            });
+                            choices.Add(new JsonObject { ["id"] = id, ["name"] = name, ["desc"] = desc });
                         }
                     }
                     result["choices"] = choices;
                 }
-                else if (menu is DialogueBox box)
+                else if (menu is ShopMenu shop)
                 {
-                    result["type"] = "Dialogue";
+                    var items = new JsonArray();
+                    int idx = 0;
                     try
                     {
-                        result["text"] = box.getCurrentString() ?? "";
-                        var options = new JsonArray();
-                        if (box.responses != null)
+                        foreach (var s in shop.forSale)
                         {
-                            foreach (var response in box.responses)
+                            if (!shop.itemPriceAndStock.TryGetValue(s, out var info))
+                                continue;
+                            var item = new JsonObject
                             {
-                                if (response != null && !string.IsNullOrEmpty(response.responseText))
-                                    options.Add(response.responseText);
+                                ["index"] = idx,
+                                ["name"] = s.DisplayName ?? s.Name ?? "",
+                                ["price"] = info.Price,
+                                ["stock"] = info.Stock == int.MaxValue ? -1 : info.Stock,
+                            };
+                            if (info.TradeItem != null)
+                            {
+                                item["trade_item"] = Util.ObjectName(info.TradeItem);
+                                item["trade_count"] = info.TradeItemCount ?? 1;
                             }
+                            items.Add(item);
+                            idx++;
+                            if (idx >= 60)
+                                break;
                         }
-                        result["options"] = options;
-                        result["is_question"] = box.isQuestion;
                     }
                     catch { }
+                    shopInfo = new JsonObject
+                    {
+                        ["shop_id"] = shop.ShopId ?? "",
+                        ["money"] = Game1.player?.Money ?? 0,
+                        ["items"] = items,
+                    };
+                }
+                else if (menu is NamingMenu)
+                {
+                    namingInfo = new JsonObject
+                    {
+                        ["hint"] = "用 set_name 传 1~12 字名字",
+                    };
+                }
+                else if (menu is LetterViewerMenu letter)
+                {
+                    var body = new List<string>();
+                    try
+                    {
+                        var msg = mod.Helper.Reflection.GetField<List<string>>(letter, "mailMessage", false)?.GetValue();
+                        if (msg != null)
+                            body.AddRange(msg);
+                    }
+                    catch { }
+                    var attached = new JsonArray();
+                    try
+                    {
+                        foreach (var c in letter.itemsToGrab)
+                            if (c?.item != null)
+                                attached.Add(Util.ItemLabel(c.item));
+                    }
+                    catch { }
+                    letterInfo = new JsonObject
+                    {
+                        ["body"] = string.Join("\n", body),
+                        ["attached"] = attached,
+                        ["money"] = letter.moneyIncluded,
+                        ["recipe"] = letter.learnedRecipe ?? "",
+                    };
                 }
                 else if (menu is ShippingMenu)
                 {
                     result["type"] = "ShippingMenu";
                 }
+
+                // 可点击元素：通用兜底，方便 menu_click(index)
+                var elements = new JsonArray();
+                try
+                {
+                    var comps = Observer.MenuComponents(menu);
+                    for (int i = 0; i < comps.Count && i < 40; i++)
+                    {
+                        var c = comps[i];
+                        string label = string.Join(" / ", new[] { c.name, c.label,
+                            (c as ClickableTextureComponent)?.hoverText }
+                            .Where(s => !string.IsNullOrWhiteSpace(s)).Distinct());
+                        elements.Add(new JsonObject
+                        {
+                            ["index"] = i,
+                            ["label"] = label,
+                            ["name"] = c.name ?? "",
+                            ["hover"] = (c as ClickableTextureComponent)?.hoverText ?? "",
+                        });
+                    }
+                }
+                catch { }
+                result["elements"] = elements;
             }
-            catch
+
+            result["text"] = text;
+            result["options"] = options;
+            result["option_details"] = optionDetails;
+            if (shopInfo != null)
+                result["shop"] = shopInfo;
+            if (namingInfo != null)
+                result["naming"] = namingInfo;
+            if (letterInfo != null)
+                result["letter"] = letterInfo;
+
+            // 内容签名：只有真正变化才递增，Python 用它做去重与预算。
+            string sig = cls + "|" + text + "|" + options.Count + "|"
+                         + (shopInfo?["items"]?.AsArray().Count ?? 0);
+            if (sig != lastMenuSig)
             {
+                lastMenuSig = sig;
+                menuSeq++;
             }
+            result["menu_seq"] = menuSeq;
             return result;
         }
 

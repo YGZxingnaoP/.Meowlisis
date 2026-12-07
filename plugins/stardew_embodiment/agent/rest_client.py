@@ -12,7 +12,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, Iterable, List, Optional, Sequence
 
 
 class StardewRestError(RuntimeError):
@@ -26,6 +26,7 @@ class StardewRestClient:
         self._lock = threading.Lock()
         self._last_ok_ts = 0.0
         self._last_error = ""
+        self._loc_cache: Dict[str, Any] = {}
 
     # ---------- 基础 ----------
     def _request(self, method: str, path: str, payload: Optional[Dict[str, Any]] = None, timeout: Optional[float] = None,
@@ -92,11 +93,29 @@ class StardewRestClient:
     # ---------- 动作 ----------
     def command(self, tool: str, args: Optional[Dict[str, Any]] = None, timeout: Optional[float] = None,
                 raise_on_error: bool = False) -> Dict[str, Any]:
-        return self.post("/command", {"tool": tool, "args": args or {}}, timeout=timeout or 180.0,
+        resp = self.post("/command", {"tool": tool, "args": args or {}}, timeout=timeout or 180.0,
                          raise_on_error=raise_on_error)
+        # 这些命令会改变地图对象/机器/作物/背包可见状态；只清地图缓存，不缓存玩家/菜单状态。
+        if str(tool) in {
+            "interact", "use_tool", "clear_area", "till_area", "plant_seeds", "water_crops",
+            "harvest_crops", "place_item", "ship_items", "store_items", "take_items",
+            "cross_warp", "travel_to", "buy", "sell", "buy_animal", "cook", "craft",
+            "care_animals", "check_crab_pots", "upgrade_tool", "upgrade_house", "sleep",
+        }:
+            self.clear_location_cache()
+        return resp
 
     def step(self, direction: int, steps: int = 1, timeout: float = 10.0) -> Dict[str, Any]:
         return self.post("/step", {"dir": int(direction), "steps": int(steps)}, timeout=timeout)
+
+    def walk_path(self, tiles: Iterable[Sequence[int]], timeout: float = 120.0) -> Dict[str, Any]:
+        """整段连续走（Mod 侧一个 PathFindController 走完，不逐格停顿）。"""
+        payload = [[int(t[0]), int(t[1])] for t in tiles]
+        return self.command("walk_path", {"tiles": payload}, timeout=timeout)
+
+    def track_npc(self, name: str, timeout: float = 240.0) -> Dict[str, Any]:
+        """追 NPC（跨图自动换图跟随，不主动对话）。"""
+        return self.post("/track_npc", {"name": str(name)}, timeout=timeout)
 
     def load(self, save: str) -> Dict[str, Any]:
         return self.post("/load", {"save": save}, timeout=30.0)
@@ -108,6 +127,20 @@ class StardewRestClient:
     def location(self, name: str, passability: bool = True) -> Dict[str, Any]:
         q = {"name": name, "passability": "1" if passability else "0"}
         return dict(self.get("/world/location", q, timeout=120.0).get("location") or {})
+
+    def location_cached(self, name: str, ttl: float = 3.0, passability: bool = True) -> Dict[str, Any]:
+        """静态地图/通行缓存：避免每个 task step 都让游戏主线程序列化整张图。"""
+        key = f"{name}:{int(passability)}"
+        now = time.time()
+        hit = self._loc_cache.get(key)
+        if hit and now - float(hit[0]) <= max(0.0, float(ttl)):
+            return dict(hit[1])
+        payload = self.location(name, passability=passability)
+        self._loc_cache[key] = (now, payload)
+        return dict(payload)
+
+    def clear_location_cache(self) -> None:
+        self._loc_cache.clear()
 
     def fishing_spots(self) -> Dict[str, Any]:
         return self.get("/world/fishing_spots", timeout=300.0)

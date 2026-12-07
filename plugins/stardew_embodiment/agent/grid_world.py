@@ -170,12 +170,6 @@ class MapGrid:
         return None
 
 
-def _set(arr: np.ndarray, x: int, y: int, value: float) -> None:
-    h, w = arr.shape
-    if 0 <= x < w and 0 <= y < h:
-        arr[y, x] = value
-
-
 def build_grid(payload: Dict[str, Any], name: Optional[str] = None) -> Optional[MapGrid]:
     loc = payload.get("location") if isinstance(payload, dict) and "location" in payload else payload
     if not isinstance(loc, dict):
@@ -269,12 +263,3 @@ def build_grid(payload: Dict[str, Any], name: Optional[str] = None) -> Optional[
         interactable=interactable, destructible=destructible, break_cost=break_cost,
         dynamic=dynamic, portals=portals,
     )
-
-
-def gate_window(obs: np.ndarray, grid: MapGrid, size: int = 21) -> np.ndarray:
-    """把 (C,size,size) 窗口里的水印/越界清掉，保证玩家格恒在中心（训练/推理一致）。"""
-    out = obs.copy()
-    half = size // 2
-    if out.shape[1] == size and out.shape[2] == size:
-        out[4, half, half] = 1.0
-    return out

@@ -94,6 +94,7 @@ namespace StardewEmbodiment
                 ["characters"] = BuildCharacters(loc),
                 ["animals"] = BuildAnimals(loc),
                 ["furniture"] = BuildFurniture(loc),
+                ["debris"] = BuildDebris(loc),
             };
             if (includePassability)
                 root["passability"] = BuildPassability(loc);
@@ -485,6 +486,47 @@ namespace StardewEmbodiment
                     ["right"] = (bb.Right - 1) / 64,
                     ["bottom"] = (bb.Bottom - 1) / 64,
                     ["passable"] = f.isPassable(),
+                });
+            }
+            return arr;
+        }
+
+        /// <summary>散落在地上的掉落物（砍树/敲石头/割草/收获后产生），供 Python 侧规划"走过去捡"。</summary>
+        private static JsonArray BuildDebris(GameLocation loc)
+        {
+            var arr = new JsonArray();
+            if (loc?.debris == null)
+                return arr;
+            foreach (var d in loc.debris)
+            {
+                if (d == null)
+                    continue;
+                string name = null;
+                try { name = d.item?.DisplayName ?? d.itemId?.Value ?? d.debrisType.ToString(); }
+                catch { name = d.debrisType.ToString(); }
+                int dx = 0, dy = 0;
+                try
+                {
+                    var sum = Vector2.Zero;
+                    foreach (var c in d.Chunks)
+                        sum += c.position.Value;
+                    var avg = sum / Math.Max(1, d.Chunks.Count);
+                    dx = (int)(avg.X + 32) / 64;
+                    dy = (int)(avg.Y + 32) / 64;
+                }
+                catch
+                {
+                    dx = (int)(d.Chunks[0].position.Value.X + 32) / 64;
+                    dy = (int)(d.Chunks[0].position.Value.Y + 32) / 64;
+                }
+                arr.Add(new JsonObject
+                {
+                    ["x"] = dx,
+                    ["y"] = dy,
+                    ["type"] = d.debrisType.ToString(),
+                    ["name"] = name ?? "",
+                    ["item_id"] = d.itemId?.Value ?? "",
+                    ["chunks"] = d.Chunks?.Count ?? 0,
                 });
             }
             return arr;

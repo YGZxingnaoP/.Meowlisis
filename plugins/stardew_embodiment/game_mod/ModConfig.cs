@@ -51,10 +51,10 @@ namespace StardewEmbodiment
         public bool ShowHud { get; set; } = true;
 
         /// <summary>自动点掉出货结算界面、无需选择的升级界面（默认关：由角色自己读、自己确认）。</summary>
-        public bool AutoConfirmNightMenus { get; set; } = true;
+        public bool AutoConfirmNightMenus { get; set; } = false;
 
         /// <summary>剧情卡死时自动跳过（默认关：角色要认真读剧情）。</summary>
-        public bool RecoverStuckEvents { get; set; } = true;
+        public bool RecoverStuckEvents { get; set; } = false;
 
         /// <summary>走路时顺手采集野生采集物的范围（格，含斜角）。0 表示不顺手采。</summary>
         public int ForageRadius { get; set; } = 1;

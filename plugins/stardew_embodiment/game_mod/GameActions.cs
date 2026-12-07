@@ -4,6 +4,7 @@ using System.Linq;
 using Microsoft.Xna.Framework;
 using StardewModdingAPI;
 using StardewValley;
+using StardewValley.Characters;
 using StardewValley.Buildings;
 using StardewValley.GameData.Crops;
 using StardewValley.Locations;
@@ -158,8 +159,63 @@ namespace StardewEmbodiment
             _ => FarmerSprite.walkDown
         };
 
-        /// <summary>沿路径逐格移动：交给游戏自己的移动和走路动画，不再手动改坐标/播动画。</summary>
+        /// <summary>连续走整条路径（与 WalkPath 同一实现，保留旧名字兼容调用点）。</summary>
+        private IEnumerable<object> WalkPathFast(List<Point> path, Outcome o)
+        {
+            foreach (var s in WalkPath(path, o))
+                yield return s;
+        }
+
+        /// <summary>贴到目标格旁边（连续走版本，供追踪移动 NPC 使用）。</summary>
+        private IEnumerable<object> GoAdjacentFast(Point target, Outcome o)
+        {
+            var me = Player.TilePoint;
+            if (Util.Manhattan(me, target) == 1)
+            {
+                SnapToTile(me);
+                Face(target);
+                o.Succeed();
+                yield break;
+            }
+            var stands = Pathfinder.AdjacentStandTiles(Loc, target);
+            if (stands.Count == 0)
+            {
+                foreach (var (dx, dy) in new[] { (1, 1), (1, -1), (-1, 1), (-1, -1) })
+                    if (Pathfinder.IsPassable(Loc, target.X + dx, target.Y + dy))
+                        stands.Add(new Point(target.X + dx, target.Y + dy));
+            }
+            if (stands.Count == 0)
+            {
+                o.Fail($"({target.X},{target.Y}) 旁边没有可站的地方");
+                yield break;
+            }
+            var path = Pathfinder.FindPath(Loc, me, stands);
+            if (path == null)
+            {
+                o.Fail($"找不到通往 ({target.X},{target.Y}) 的路");
+                yield break;
+            }
+            foreach (var s in WalkPathFast(path, o))
+                yield return s;
+            if (o.Ok) Face(target);
+        }
+
+        /// <summary>
+        /// 沿路径**连续**走完整段：每 16 格一个 PathFindController，段间不返回、不重建决策。
+        /// 这是所有会走路工具（move_to / travel_to / track / interact / use_tool / clear_area…）
+        /// 共用的原语，替换旧的逐格版，避免「一格一停」。
+        /// </summary>
         private IEnumerable<object> WalkPath(List<Point> path, Outcome o)
+        {
+            // 硬约束：模组内部不再寻路/走路，走路一律由 MoveDecision(walk_path) 完成。
+            Player.Halt();
+            o.Fail("禁止模组内部寻路：移动必须由 MoveDecision 的 walk_path 驱动");
+            yield break;
+        }
+
+
+        /// <summary>旧版逐格走（保留给需要逐格碰撞判定的极少数场景，默认不再使用）。</summary>
+        private IEnumerable<object> WalkPathTiled(List<Point> path, Outcome o)
         {
             var loc = Loc;
             // 刚读档时角色可能还躺在被窝里：CanMove=true 但 isInBed=true 时
@@ -445,44 +501,55 @@ namespace StardewEmbodiment
         private IEnumerable<object> GoAdjacent(Point target, Outcome o, Point? prefer = null)
         {
             var me = Player.TilePoint;
-            if (Util.Manhattan(me, target) == 1)
+            if (Util.Manhattan(me, target) <= 1 && me != target)
             {
                 SnapToTile(me);
                 Face(target);
                 o.Succeed();
                 yield break;
             }
-            var stands = Pathfinder.AdjacentStandTiles(Loc, target);
-            // 矿洞里被杂草、石头、木桶围住：边走边清
-            if (NeedsClearing(target, stands))
+            // 硬约束：模组内部不再自行寻路。位置必须由 MoveDecision（walk_path）先走到。
+            Player.Halt();
+            o.Fail($"禁止模组内部寻路：请先用 MoveDecision 走到 ({target.X},{target.Y}) 旁边（当前 ({me.X},{me.Y})）");
+            yield break;
+        }
+
+
+        /// <summary>
+        /// 农活批量执行专用：先走到目标相邻格。普通移动仍必须由 MoveDecision 驱动；
+        /// 只有 till_area / plant_seeds / water_crops / harvest_crops / clear_area 这类
+        /// “一次要处理很多格”的批量工具才允许用游戏原生 PathFindController 自动贴近。
+        /// </summary>
+        private IEnumerable<object> GoAdjacentAuto(Point target, Outcome o)
+        {
+            var me = Player.TilePoint;
+            if (Util.Manhattan(me, target) <= 1 && me != target)
             {
-                foreach (var x in GoToAnyClearing(StandOrClearTiles(target), o, $"({target.X},{target.Y}) 旁边"))
-                    yield return x;
-                if (o.Ok)
-                    Face(target);
+                SnapToTile(me);
+                Face(target);
+                o.Succeed();
                 yield break;
             }
-            if (prefer.HasValue && stands.Contains(prefer.Value))
+            var stands = Pathfinder.AdjacentStandTiles(Loc, target)
+                .Where(p => Pathfinder.IsPassable(Loc, p.X, p.Y))
+                .OrderBy(p => Util.Manhattan(p, Player.TilePoint))
+                .Take(4)
+                .ToList();
+            foreach (var stand in stands)
             {
-                var path = Pathfinder.FindPath(Loc, me, new[] { prefer.Value });
-                if (path != null)
+                foreach (var s in MoveTo(stand.X, stand.Y))
                 {
-                    foreach (var x in WalkPath(path, o))
-                        yield return x;
-                    if (o.Ok)
-                        Face(target);
+                    if (s is ActionResult ar && ar.Ok) continue;
+                    yield return s;
+                }
+                if (Util.Manhattan(Player.TilePoint, target) <= 1)
+                {
+                    Face(target);
+                    o.Succeed();
                     yield break;
                 }
             }
-            if (stands.Count == 0)
-            {
-                o.Fail($"({target.X},{target.Y}) 四周没有可以站的地方");
-                yield break;
-            }
-            foreach (var x in GoToAny(stands, o, $"({target.X},{target.Y}) 旁边"))
-                yield return x;
-            if (o.Ok)
-                Face(target);
+            o.Fail($"走不到 ({target.X},{target.Y}) 旁边（批量农活自动贴近失败）");
         }
 
         /// <summary>选中背包某格并对 target 使用一次工具（会播放动画、消耗体力，和手动一样）。</summary>
@@ -996,7 +1063,7 @@ namespace StardewEmbodiment
                     yield break;
                 }
                 var go = new Outcome();
-                foreach (var s in GoAdjacent(villager.TilePoint, go))
+                foreach (var s in GoAdjacentFast(villager.TilePoint, go))
                     yield return s;
                 if (go.Ok && NextTo(FindVillager(npcName)?.TilePoint ?? villager.TilePoint))
                 {
@@ -1150,11 +1217,12 @@ namespace StardewEmbodiment
             var fromLoc = Loc;
             var v = new Vector2(target.X, target.Y);
             bool ok;
+            NPC who = null;
             if (npc != null)
                 ok = npc.checkAction(Player, Loc);
             else
             {
-                var who = Loc.isCharacterAtTile(v);
+                who = Loc.isCharacterAtTile(v);
                 ok = who != null && who.checkAction(Player, Loc);
                 // 游戏里家具只有按右键才打开（电视选台、坐椅子），左键是把桌上的东西拿走；
                 // checkAction 认不出这是右键，所以家具在这里直接按右键处理
@@ -1176,6 +1244,10 @@ namespace StardewEmbodiment
                 yield return ActionResult.Success($"进入了 {Game1.currentLocation.NameOrUniqueName}");
             else if (ok)
                 yield return ActionResult.Success($"与 ({target.X},{target.Y}) 交互成功");
+            else if (who is Pet petWho && petWho.grantedFriendshipForPet.Value)
+                yield return ActionResult.Fail($"{petWho.displayName} 今天已经摸过了（宠物每天只能摸一次，明天再来）");
+            else if (who is Pet)
+                yield return ActionResult.Fail($"({target.X},{target.Y}) 的宠物没有反应（可能已摸过或不在可交互状态）");
             else if (npc != null && Player.friendshipData.TryGetValue(npc.Name, out var friend) && friend.TalkedToToday)
                 yield return ActionResult.Fail($"{npc.displayName} 今天已经聊过了，没有新的话（每人每天只能聊一次；买东西用 open_shop，送礼用 give_gift）");
             else if (npc != null)
@@ -1258,7 +1330,7 @@ namespace StardewEmbodiment
             var o = new Outcome();
             foreach (var p in Util.NearestOrder(Player.TilePoint, tiles))
             {
-                foreach (var s in GoAdjacent(p, o))
+                foreach (var s in GoAdjacentAuto(p, o))
                     yield return s;
                 if (!o.Ok)
                 {
@@ -1314,7 +1386,7 @@ namespace StardewEmbodiment
                     err = "种子用完了";
                     break;
                 }
-                foreach (var s in GoAdjacent(p, o))
+                foreach (var s in GoAdjacentAuto(p, o))
                     yield return s;
                 if (!o.Ok)
                 {
@@ -1368,6 +1440,20 @@ namespace StardewEmbodiment
             o.Fail("没能给水壶灌水");
         }
 
+        public IEnumerable<object> RefillCan()
+        {
+            int idx = Util.FindTool<WateringCan>();
+            if (idx < 0)
+            {
+                yield return ActionResult.Fail("背包里没有水壶");
+                yield break;
+            }
+            var o = new Outcome();
+            foreach (var s in RefillWateringCan(idx, o))
+                yield return s;
+            yield return o.Ok ? ActionResult.Success(o.Message) : ActionResult.Fail(o.Message);
+        }
+
         public IEnumerable<object> WaterCrops(int max)
         {
             int canIdx = Util.FindTool<WateringCan>();
@@ -1400,7 +1486,7 @@ namespace StardewEmbodiment
                         break;
                     }
                 }
-                foreach (var s in GoAdjacent(p, o))
+                foreach (var s in GoAdjacentAuto(p, o))
                     yield return s;
                 if (!o.Ok)
                 {
@@ -1449,7 +1535,7 @@ namespace StardewEmbodiment
                 var v = new Vector2(p.X, p.Y);
                 if (!loc.terrainFeatures.TryGetValue(v, out var tf) || tf is not HoeDirt hd || hd.crop == null || !hd.readyForHarvest())
                     continue;
-                foreach (var s in GoAdjacent(p, o))
+                foreach (var s in GoAdjacentAuto(p, o))
                     yield return s;
                 if (!o.Ok)
                 {
@@ -1612,7 +1698,7 @@ namespace StardewEmbodiment
                 string before = TileName(p);
                 if (before == null)
                     continue;
-                foreach (var s in GoAdjacent(p, o))
+                foreach (var s in GoAdjacentAuto(p, o))
                     yield return s;
                 if (!o.Ok)
                 {
@@ -1844,7 +1930,11 @@ namespace StardewEmbodiment
                 }
             }
             string name = salable.DisplayName;
-            reflection.GetMethod(shop, "tryToPurchaseItem").Invoke<bool>(salable, null, count, 0, 0);
+            int moneyBeforeDirect = Player.Money;
+            bool bought = false;
+            string dbgBuyError = "";
+            try { bought = reflection.GetMethod(shop, "tryToPurchaseItem").Invoke<bool>(salable, null, count, 0, 0); }
+            catch (Exception ex) { dbgBuyError = ex.GetType().Name + ":" + ex.Message; }
             if (shop.heldItem is Item held)
             {
                 if (!Player.addItemToInventoryBool(held))
@@ -1858,9 +1948,11 @@ namespace StardewEmbodiment
             }
             yield return null;
             int spent = moneyBefore - Player.Money;
+            string dbg = $"type={salable.GetType().Name} isItem={salable is Item} money={Player.Money} price={info.Price} stock={info.Stock} held={shop.heldItem?.GetType().Name ?? "null"}";
+            dbg += $" bought={bought} err={dbgBuyError}";
             yield return spent > 0 || info.Price == 0
                 ? ActionResult.Success($"买了 {count} 个 {name}，花费 {spent}g，剩余 {Player.Money}g")
-                : ActionResult.Fail($"没买成 {name}（钱或交换物不够，或者不能购买）");
+                : ActionResult.Fail($"没买成 {name}（{dbg}）");
         }
 
         public IEnumerable<object> Sell(string itemSpec, int? count)

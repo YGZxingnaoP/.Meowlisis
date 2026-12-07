@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import json
 import time
+
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any, Dict, List, Literal, Optional, Tuple
@@ -29,6 +30,7 @@ GoalType = Literal[
     "entity_interaction",
     "area_exploration",
     "return_and_rest",
+    "capability",
 ]
 
 MoveStrategy = Literal[
@@ -42,19 +44,10 @@ MoveStrategy = Literal[
 
 ExecutionOwner = Literal["local_primitive", "escalate_main_llm"]
 
-# 明确需要主 LLM 接管的复杂交互界面（绝不交由本地 1.7B 擅自乱点）
-COMPLEX_UI_TYPES = frozenset({
-    "DialogueBox",
-    "ShopMenu",
-    "NamingMenu",
-    "CarpenterMenu",
-    "FestivalQuestion",
-    "ShippingMenu",
-})
-
 # 到达目标点后允许本地执行器自动调用的简单原语（仍属于既有 52 个 Mod 原语）
 LOCAL_SIMPLE_PRIMITIVES = frozenset({
     "fish",
+    "refill_can",
     "water_crops",
     "harvest",
     "interact",
@@ -65,11 +58,24 @@ LOCAL_SIMPLE_PRIMITIVES = frozenset({
     "mine_rock",
     "enter_mine",
     "descend_mine",
+    "explore_mine",
     "explore",
     "ship_item",
+    "ship_items",
     "pickup",
     "sleep",
+    # "none" 保留为合法标记：由 _repair_output 的终局规则负责把它转成 escalate，
+    # 这样纯到达步骤（exploration + move_strategy）不会被误判成非法。
     "none",
+    "store_items",
+    "tidy_backpack",
+    "sell",
+    "clear_area",
+    "till_area",
+    "plant_seeds",
+    "take_items",
+    "watch_tv",
+    "tidy",
 })
 
 
@@ -89,9 +95,33 @@ class MacroPlanStep:
     priority: int = 1
     stop_condition: str = "action_completed"
     status: str = "pending"  # pending | active | completed | escalated | skipped
+    # 运行时扩展参数（农田矩形/矿洞 session/时间窗等），绝不喂给 WT。
+    # WT 只认它训练时见过的 7 个字段，见 to_dict()。
+    params: Optional[Dict[str, Any]] = None
+    # 旧版契约字段，仅为兼容旧脚本保留；运行时不再读取，也不进 WT 输入。
+    arrive_primitive: Optional[str] = None
+    arrive_args: Optional[Dict[str, Any]] = None
 
-    def to_dict(self) -> Dict[str, Any]:
-        return asdict(self)
+    def to_dict(self, include_runtime: bool = False) -> Dict[str, Any]:
+        """返回 WT 训练输入同构的 macro_step。
+
+        训练样本的字段固定为 step_id/intent_text/goal_type/target_hint/
+        priority/stop_condition/status；params 与旧 arrive_* 只在面板/调试时输出。
+        """
+        data: Dict[str, Any] = {
+            "step_id": self.step_id,
+            "intent_text": self.intent_text,
+            "goal_type": self.goal_type,
+            "target_hint": asdict(self.target_hint),
+            "priority": self.priority,
+            "stop_condition": self.stop_condition,
+            "status": self.status,
+        }
+        if include_runtime:
+            data["params"] = dict(self.params or {})
+            data["arrive_primitive"] = self.arrive_primitive
+            data["arrive_args"] = self.arrive_args
+        return data
 
 
 @dataclass
@@ -100,7 +130,9 @@ class MacroPlanResponse:
     thought: str
     mood: str
     plan_steps: List[MacroPlanStep] = field(default_factory=list)
-    complex_action: Optional[Dict[str, Any]] = None  # 仅 complex_ui_action 模式使用
+    complex_action: Optional[Dict[str, Any]] = None  # 旧版界面契约，保留兼容
+    todos: Optional[List[Dict[str, Any]]] = None  # 记事本增量（可选）
+    notes: Optional[str] = None  # LLM 自己写的记事本短记（价格猜测、结论等）
 
     def to_dict(self) -> Dict[str, Any]:
         return asdict(self)
@@ -157,77 +189,6 @@ class WTOutputV2:
         return asdict(self)
 
 
-@dataclass
-class MoveDecisionTaskV2:
-    """MoveDecision v3 运动控制任务契约：显式区分目标连接点与禁止误踩的非目标 Warp。"""
-    schema_version: int = 2
-    task_id: str = ""
-    action: Literal["move_to_tile", "move_to_area", "track_entity", "cross_map_portal"] = "move_to_tile"
-    destination_map: str = ""
-    target_id: str = ""
-    target_pos: Tuple[int, int] = (0, 0)
-    area_tiles: List[Tuple[int, int]] = field(default_factory=list)
-    target_portal: Optional[Tuple[int, int]] = None       # Ch8: 本次明确要踩入的门/Warp/梯子
-    avoid_portals: List[Tuple[int, int]] = field(default_factory=list)  # Ch9: 沿途严禁误踩的非目标连接点
-    lookahead_radius: int = 6                              # Ch7: 局部前瞻路标半径（根治 >6 格失明）
-    allow_destroy_obstacles: bool = False
-    max_break_cost: int = 0
-    on_arrival_primitive: Optional[Dict[str, Any]] = None
-    fallback_candidates: List[Dict[str, Any]] = field(default_factory=list)
-
-    def to_dict(self) -> Dict[str, Any]:
-        return asdict(self)
-
-
-# ===== 严格 JSON Schema 定义（用于主 LLM response_format & 本地 llama-server GBNF/json_schema） =====
-MAIN_LLM_MACRO_SCHEMA: Dict[str, Any] = {
-    "type": "object",
-    "additionalProperties": False,
-    "required": ["mode", "thought", "mood", "plan_steps"],
-    "properties": {
-        "mode": {"type": "string", "enum": ["macro_plan", "complex_ui_action", "wait"]},
-        "thought": {"type": "string", "minLength": 2, "maxLength": 260},
-        "mood": {"type": "string", "minLength": 1, "maxLength": 40},
-        "plan_steps": {
-            "type": "array",
-            "maxItems": 5,
-            "items": {
-                "type": "object",
-                "additionalProperties": False,
-                "required": ["step_id", "intent_text", "goal_type", "target_hint"],
-                "properties": {
-                    "step_id": {"type": "string"},
-                    "intent_text": {"type": "string", "minLength": 3, "maxLength": 120},
-                    "goal_type": {
-                        "type": "string",
-                        "enum": ["location_activity", "entity_interaction", "area_exploration", "return_and_rest"],
-                    },
-                    "target_hint": {
-                        "type": "object",
-                        "additionalProperties": False,
-                        "required": ["kind", "location_hint"],
-                        "properties": {
-                            "kind": {"type": "string"},
-                            "name": {"type": ["string", "null"]},
-                            "location_hint": {"type": "string"},
-                        },
-                    },
-                    "priority": {"type": "integer", "minimum": 1, "maximum": 5},
-                    "stop_condition": {"type": "string"},
-                },
-            },
-        },
-        "complex_action": {
-            "type": ["object", "null"],
-            "properties": {
-                "cmd": {"type": "string"},
-                "args": {"type": "object"},
-            },
-        },
-    },
-}
-
-
 class RawAuditLogger:
     """记录原始 LLM / WT 输出与严格校验失败原因，供后续困难样本挖掘（绝不做静默兜底放行）。"""
 
@@ -273,7 +234,7 @@ def parse_strict_macro_response(
     if not isinstance(data, dict):
         errors.append("顶层必须是 JSON Object")
     else:
-        allowed_top = {"mode", "thought", "mood", "plan_steps", "complex_action"}
+        allowed_top = {"mode", "thought", "mood", "plan_steps", "complex_action", "todos", "notes"}
         extra = set(data.keys()) - allowed_top
         if extra:
             errors.append(f"禁止自造顶层字段（疑似旧版畸形扁平输出）: {sorted(extra)}")
@@ -293,6 +254,9 @@ def parse_strict_macro_response(
             ca = data.get("complex_action")
             if not isinstance(ca, dict) or not ca.get("cmd"):
                 errors.append("mode=complex_ui_action 必须提供 complex_action.cmd")
+        todos_raw = data.get("todos")
+        if todos_raw is not None and not isinstance(todos_raw, list):
+            errors.append("todos 必须是数组或 null")
 
         parsed_steps: List[MacroPlanStep] = []
         if isinstance(steps_raw, list):
@@ -305,7 +269,8 @@ def parse_strict_macro_response(
                 hint = st.get("target_hint")
                 if len(intent_text) < 3:
                     errors.append(f"plan_steps[{idx}].intent_text 过短或缺失")
-                if goal_type not in ("location_activity", "entity_interaction", "area_exploration", "return_and_rest"):
+                if goal_type not in ("location_activity", "entity_interaction", "area_exploration",
+                                     "return_and_rest", "capability"):
                     errors.append(f"plan_steps[{idx}].goal_type 非法: {goal_type!r}")
                 if not isinstance(hint, dict) or not hint.get("kind") or "location_hint" not in hint:
                     errors.append(f"plan_steps[{idx}].target_hint 缺少 kind 或 location_hint")
@@ -327,6 +292,7 @@ def parse_strict_macro_response(
                             ),
                             priority=priority,
                             stop_condition=str(st.get("stop_condition") or "action_completed"),
+                            params=(st.get("params") if isinstance(st.get("params"), dict) else None),
                         )
                     )
 
@@ -341,6 +307,8 @@ def parse_strict_macro_response(
         mood=data["mood"].strip(),
         plan_steps=parsed_steps,
         complex_action=data.get("complex_action"),
+        todos=(data.get("todos") if isinstance(data.get("todos"), list) else None),
+        notes=(str(data.get("notes"))[:400] if isinstance(data.get("notes"), str) else None),
     )
     if audit:
         audit.record("main_llm", raw_text, True, [], context_tag)

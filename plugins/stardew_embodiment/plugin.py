@@ -11,8 +11,8 @@
 """
 from __future__ import annotations
 
-import asyncio
 import os
+from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 try:
@@ -97,8 +97,10 @@ class StardewControlTool(TriggerTool):
             return "行，我先把星露谷放一边休息会儿。"
         if action == "recall":
             latest = plugin.memory.diaries[0]["content"] if plugin.memory.diaries else "还没写新日记"
-            mems = [m["content"] for m in plugin.memory.active_long_term(limit=3)]
-            return f"最新星露谷日记：{latest}\n当前未完结念头：{'；'.join(mems) or '暂无'}"
+            mems = [m["content"] for m in plugin.memory.active_summaries(limit=3)]
+            todos = [t["text"] for t in plugin.memory.notebook_pending(limit=3)]
+            return (f"最新星露谷日记：{latest}\n当前重要记忆：{'；'.join(mems) or '暂无'}"
+                    f"\n待办：{'；'.join(todos) or '暂无'}")
         if action == "status":
             return plugin.controller.live_context.render_prompt_hint(mode="focused") or "现在没有在玩星露谷。"
         if suggestion:
@@ -159,13 +161,22 @@ class Plugin(ToolboxPlugin):
         self.executor = StardewExecutorV2(self.rest, self.world)
         # MoveDecision v3（11 通道 ONNX）：配置了才启用，否则执行器走 Mod 的 A*
         onnx_path = str(cfg.get("movedecision_onnx_path") or "").strip()
+        if onnx_path:
+            # 允许写相对插件目录的路径（GUI 里默认展示的也是相对路径）
+            candidate = Path(onnx_path)
+            if not candidate.is_absolute():
+                candidate = Path(__file__).resolve().parent / onnx_path
+            if candidate.is_file():
+                onnx_path = str(candidate)
+            else:
+                onnx_path = ""
         mode = str(cfg.get("movedecision_mode") or "astar").lower()
         if onnx_path and mode != "astar":
             try:
                 from .agent.move_decision_v3 import MoveDecisionRunnerV3, MoveDecisionV3Service
                 move_service = MoveDecisionV3Service(self.world, onnx_path, mode=mode)
                 if move_service.available:
-                    self.executor.move_v3 = MoveDecisionRunnerV3(self.rest, self.world, move_service)
+                    self.executor.bind_move(MoveDecisionRunnerV3(self.rest, self.world, move_service))
             except Exception:  # noqa: BLE001 - 模型坏了不能让整个插件起不来
                 self.executor.move_v3 = None
         llm_fn = self._make_llm_fn()
@@ -179,6 +190,7 @@ class Plugin(ToolboxPlugin):
             poll_interval=float(cfg.get("poll_interval") or 2.0),
             config={
                 "share_cooldown_sec": float(cfg.get("share_cooldown_sec") or 1800),
+                "max_llm_calls_per_day": int(cfg.get("max_llm_calls_per_day") or 20),
             },
         )
         self.controller.on_proactive_share = self._on_proactive_share

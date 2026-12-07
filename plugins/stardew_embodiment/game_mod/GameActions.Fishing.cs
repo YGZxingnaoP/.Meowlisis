@@ -205,12 +205,24 @@ namespace StardewEmbodiment
                 }
             }
 
-            foreach (var s in GoToAny(new[] { spot.Stand }, o, "钓鱼点"))
-                yield return s;
-            if (!o.Ok)
+            // 已经站在钓位上（Python 侧的 MoveDecision 走过来的）就不许再动一次：
+            // GoToAny 走的是模组内部寻路，已被禁用。只需转身朝向水面。
+            if (Player.TilePoint.X != spot.Stand.X || Player.TilePoint.Y != spot.Stand.Y)
             {
-                yield return ActionResult.Fail(o.Message);
-                yield break;
+                foreach (var s in GoToAny(new[] { spot.Stand }, o, "钓鱼点"))
+                    yield return s;
+                if (!o.Ok)
+                {
+                    yield return ActionResult.Fail(o.Message);
+                    yield break;
+                }
+            }
+            else
+            {
+                Player.Halt();
+                Player.faceDirection(spot.Dir);
+                foreach (var s in WaitTicks(6))
+                    yield return s;
             }
 
             var caught = new List<string>();

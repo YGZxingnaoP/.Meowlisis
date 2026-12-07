@@ -58,7 +58,7 @@ modelscope download --model Qwen/Qwen3-4B-Instruct-2507 --local_dir /root/autodl
 ## 2. WorldTranslator v2（1.7B QLoRA）
 
 ```bash
-python train/train_wt_v2_lora.py \
+python train/wt/cloud/train_wt_v2_lora.py \
   --base-model /root/autodl-tmp/models/Qwen3-1.7B \
   --data datasets/wt_v2_sft/train.jsonl \
   --val-data datasets/wt_v2_sft/val.jsonl \
@@ -74,13 +74,13 @@ python train/train_wt_v2_lora.py \
 **门禁（必须用模型真实输出，不许自评）**：
 
 ```bash
-python train/train_wt_v2_lora.py --eval-only \
+python train/wt/cloud/train_wt_v2_lora.py --eval-only \
   --base-model /root/autodl-tmp/models/Qwen3-1.7B \
   --adapter checkpoints/wt_v2_lora \
   --data datasets/wt_v2_sft/test.jsonl \
   --predictions outputs/wt_v2_test_preds.jsonl
 
-python train/eval_wt_v2_gates.py --predictions outputs/wt_v2_test_preds.jsonl \
+python train/wt/common/eval_wt_v2_gates.py --predictions outputs/wt_v2_test_preds.jsonl \
   --data datasets/wt_v2_sft/test.jsonl --out outputs/wt_v2_test_gate.json
 ```
 
@@ -98,13 +98,13 @@ python train/eval_wt_v2_gates.py --predictions outputs/wt_v2_test_preds.jsonl \
 采集（本地或云端 CPU 都行，真实地图碰撞，不依赖游戏在线）：
 
 ```bash
-python train/collect_movedecision_v3.py --episodes-per-scenario 400 --out datasets/movedecision_v3
+python train/md/local/collect_movedecision_v3.py --episodes-per-scenario 400 --out datasets/movedecision_v3
 ```
 
 训练：
 
 ```bash
-python train/train_movedecision_v3.py \
+python train/md/cloud/train_movedecision_v3.py \
   --data datasets/movedecision_v3 \
   --epochs 12 --dagger-rounds 2 \
   --export-onnx checkpoints/movedecision_v3/movedecision_2d.onnx
@@ -117,7 +117,7 @@ python train/train_movedecision_v3.py \
 分层验收（必须给真实数字）：
 
 ```bash
-python train/train_movedecision_v3.py --eval-only \
+python train/md/cloud/train_movedecision_v3.py --eval-only \
   --export-onnx checkpoints/movedecision_v3/movedecision_2d.onnx --eval-episodes 70
 ```
 
