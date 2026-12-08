@@ -1,12 +1,4 @@
-# -*- coding: utf-8 -*-
-"""插件独立记忆：短期流水 / 日记 / 重要事件摘要 / 记事本。
-
-严格隔离：只写插件自己的 data/，不 import、不读写主项目记忆库。
-- 短期：当天事件流水（跨天清零，进当天决策 prompt）。
-- 日记：每天睡前一条，存档但不自动召回（只有用户明确问日记才读）。
-- 记忆摘要：只收 NPC 相关 / 存档发展 / 风险 / 里程碑，少量，可被召回。
-- 记事本：LLM 认为“以后要办但现在不急”的事，带优先级/截止日，完成即删。
-"""
+"""插件独立记忆：短期流水 / 日记 / 重要事件摘要 / 记事本。"""
 from __future__ import annotations
 
 import json
@@ -26,8 +18,8 @@ DEFAULT_STORAGE = PLUGIN_ROOT / "data"
 PRIORITY_ORDER = {"high": 0, "medium": 1, "low": 2}
 SUMMARY_CATEGORIES = ("npc", "save", "risk", "milestone", "experience")
 
-
 def _atomic_write_json(path: Path, payload: Any) -> None:
+    """原子写入 JSON 文件。"""
     path.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp = tempfile.mkstemp(prefix=path.name + ".", suffix=".tmp", dir=str(path.parent))
     try:
@@ -41,21 +33,22 @@ def _atomic_write_json(path: Path, payload: Any) -> None:
         except OSError:
             pass
 
-
 def _atomic_append_jsonl(path: Path, item: Dict[str, Any]) -> None:
+    """追加一行 JSONL。"""
     path.parent.mkdir(parents=True, exist_ok=True)
     with path.open("a", encoding="utf-8") as f:
         f.write(json.dumps(item, ensure_ascii=False) + "\n")
 
-
 def _safe_read_json(path: Path, default: Any) -> Any:
-    try:
-        if not path.exists():
-            return default
-        return json.loads(path.read_text(encoding="utf-8"))
-    except Exception:  # noqa: BLE001
+    """读 JSON：文件缺失才返回默认值；内容损坏必须报错并备份，禁止当成空库继续写。"""
+    if not path.exists():
         return default
-
+    try:
+        return json.loads(path.read_text(encoding="utf-8"))
+    except Exception as exc:
+        backup = path.with_suffix(path.suffix + f".corrupt.{int(time.time())}")
+        path.replace(backup)
+        raise RuntimeError(f"记忆文件损坏已备份到 {backup}: {type(exc).__name__}: {exc}") from exc
 
 class PluginMemoryManager:
     def __init__(self, storage_dir: Optional[str] = None) -> None:
@@ -63,8 +56,8 @@ class PluginMemoryManager:
         self.root.mkdir(parents=True, exist_ok=True)
         self._lock = threading.RLock()
         self.traits = PersonalityTraits()
-        self.long_term: List[Dict[str, Any]] = []   # 兼容旧字段，等同 summaries
-        self.short_term: List[Dict[str, Any]] = []   # 兼容旧字段，只保留最近错误/建议
+        self.long_term: List[Dict[str, Any]] = []
+        self.short_term: List[Dict[str, Any]] = []
         self.game_state: Dict[str, Any] = {}
         self.diaries: List[Dict[str, Any]] = []
         self.summaries: List[Dict[str, Any]] = []
@@ -73,22 +66,25 @@ class PluginMemoryManager:
         self._day_stamp = ""
         self._today_events: List[Dict[str, Any]] = []
         self._night_done_day = ""
+        self.diary_written_days: List[str] = []
         self._load()
 
-    # ---------------- 路径 ----------------
     def _path(self, name: str) -> Path:
+        """拼接记忆目录下的文件路径。"""
         return self.root / name
 
     def _day_path(self, day_stamp: str) -> Path:
+        """当天事件流水文件路径。"""
         safe = "".join(ch if ch not in '\\/:*?"<>|' else "_" for ch in day_stamp) or "unknown-day"
         return self.root / "days" / f"{safe}.jsonl"
 
     def _notes_path(self, day_stamp: str) -> Path:
+        """当天笔记文件路径。"""
         safe = "".join(ch if ch not in '\\/:*?"<>|' else "_" for ch in day_stamp) or "unknown-day"
         return self.root / "notes" / f"{safe}.json"
 
-    # ---------------- 载入 / 保存 ----------------
     def _load(self) -> None:
+        """从磁盘载入记忆与日记幂等戳。"""
         with self._lock:
             legacy = _safe_read_json(self._path("memory.json"), {})
             self.traits = PersonalityTraits(**legacy.get("traits", {}))
@@ -101,30 +97,31 @@ class PluginMemoryManager:
             self._legacy_notes = str(_safe_read_json(self._path("notes.json"), "") or "")
             diary_rows = _safe_read_json(self._path("diaries.json"), [])
             self.diaries = list(diary_rows) if isinstance(diary_rows, list) else []
+            days = legacy.get("diary_written_days")
+            self.diary_written_days = [str(d) for d in days] if isinstance(days, list) else []
 
     def save(self) -> None:
+        """原子保存记忆、日记与幂等戳。"""
         with self._lock:
             _atomic_write_json(self._path("memory.json"), {
                 "traits": self.traits.to_dict(),
                 "short_term": self.short_term[-20:],
                 "summaries": self.summaries[-80:],
                 "game_state": self.game_state,
+                "diary_written_days": list(self.diary_written_days)[-120:],
             })
             _atomic_write_json(self._path("diaries.json"), self.diaries[-180:])
 
-    # ---------------- 当天流水 ----------------
     def start_day(self, day_stamp: str, clock: str = "", location: str = "") -> None:
+        """切换到新的一天并载入当天笔记。"""
         with self._lock:
             if day_stamp == self._day_stamp:
                 return
             self._day_stamp = str(day_stamp or "")
             self._today_events = []
             self._night_done_day = ""
-            try:
-                d = _safe_read_json(self._notes_path(self._day_stamp), {})
-                self.notes = str((d or {}).get("notes") or "")
-            except Exception:  # noqa: BLE001
-                self.notes = ""
+            d = _safe_read_json(self._notes_path(self._day_stamp), {})
+            self.notes = str((d or {}).get("notes") or "")
             if not self.notes and getattr(self, "_legacy_notes", ""):
                 self.notes = str(self._legacy_notes)
                 self._legacy_notes = ""
@@ -136,12 +133,13 @@ class PluginMemoryManager:
 
     def add_event(self, kind: str, text: str, importance: int = 1,
                   clock: str = "", location: str = "", refs: Optional[Dict[str, Any]] = None) -> None:
+        """写入一条当天事件流水。"""
         text = str(text or "").strip()
         if not text:
             return
         with self._lock:
             if not self._day_stamp:
-                self._day_stamp = time.strftime("Y?-Unknown-%d")
+                raise RuntimeError("add_event 前没有有效 day_stamp：拒绝写入无日期事件")
             row = {"ts": round(time.time(), 3), "day": self._day_stamp, "clock": str(clock or ""),
                    "kind": str(kind or "event"), "text": text[:120],
                    "importance": int(importance or 1), "location": str(location or "")}
@@ -152,25 +150,34 @@ class PluginMemoryManager:
             _atomic_append_jsonl(self._day_path(self._day_stamp), row)
 
     def today_events(self, limit: int = 12) -> List[Dict[str, Any]]:
+        """返回今天的事件列表。"""
         with self._lock:
             return [dict(e) for e in self._today_events[-int(limit or 12):]]
 
-    # ---------------- 日记 / 摘要 ----------------
-    def add_diary(self, day_stamp: str, weather: str, content: str) -> Dict[str, Any]:
-        entry = {"day_stamp": str(day_stamp), "weather": str(weather or ""),
-                 "content": str(content or "").strip()[:400], "author": "llm_or_template"}
+    def add_diary(self, day_stamp: str, weather: str, content: str, author: str = "llm") -> Dict[str, Any]:
+        """按天幂等写入一篇日记。"""
+        day = str(day_stamp or "").strip()
+        body = str(content or "").strip()[:400]
+        if not day or not body:
+            raise ValueError("add_diary 需要非空 day_stamp 与 content")
         with self._lock:
-            # 同一天只保留一条
-            self.diaries = [d for d in self.diaries if d.get("day_stamp") != entry["day_stamp"]]
+            if day in self.diary_written_days:
+                return {"skipped": True, "reason": "day_already_written", "day_stamp": day}
+            entry = {"day_stamp": day, "weather": str(weather or ""),
+                     "content": body, "author": str(author or "llm")}
+            self.diaries = [d for d in self.diaries if d.get("day_stamp") != day]
             self.diaries.insert(0, entry)
             self.diaries = self.diaries[:180]
+            self.diary_written_days = (list(self.diary_written_days) + [day])[-120:]
             _atomic_append_jsonl(self._path("diary.jsonl"), entry)
             self.save()
+            return entry
         return entry
 
     def add_summary(self, day_stamp: str, content: str, category: str = "milestone",
                     importance: int = 2, tags: Optional[List[str]] = None,
                     mem_id: Optional[str] = None) -> str:
+        """写入一条长期摘要。"""
         mid = mem_id or f"sm_{uuid.uuid4().hex[:8]}"
         row = {
             "id": mid, "day_stamp": str(day_stamp), "category": str(category or "milestone"),
@@ -186,6 +193,7 @@ class PluginMemoryManager:
         return mid
 
     def active_summaries(self, limit: int = 6) -> List[Dict[str, Any]]:
+        """返回仍有效的长期摘要。"""
         with self._lock:
             rows = [m for m in self.summaries if m.get("status", "active") == "active"]
             rows.sort(key=lambda m: (-int(m.get("importance") or 0), m.get("day_stamp", "")), reverse=False)
@@ -218,7 +226,6 @@ class PluginMemoryManager:
             return [dict(m) for _, m in scored[:int(limit or 6)]]
         return self.active_summaries(limit=limit)
 
-    # 兼容旧接口
     def active_long_term(self, limit: int = 6) -> List[Dict[str, Any]]:
         return self.active_summaries(limit=limit)
 
@@ -242,7 +249,6 @@ class PluginMemoryManager:
             self.short_term = self.short_term[-20:]
             self.save()
 
-    # ---------------- 记事本 / 当天 notes ----------------
     def _write_notes(self) -> None:
         day = self._day_stamp or "unknown-day"
         path = self._notes_path(day)
@@ -255,17 +261,9 @@ class PluginMemoryManager:
             self.notes = str(text or "")[:2000]
             self._write_notes()
 
-    def notebook_pending(self, limit: int = 6) -> List[Dict[str, Any]]:
-        # notebook 已删除；待办不再机械保存。
-        return []
-
-    def apply_todo_ops(self, ops: Optional[List[Dict[str, Any]]]) -> List[Dict[str, Any]]:
-        # notebook 已删除；LLM 的 todos 不再落盘，避免重复无意义内容。
-        return []
-
-    # ---------------- 睡前一次调用 ----------------
     def build_night_prompt(self, day_stamp: str, weather: str, location: str,
                            clock: str = "") -> List[Dict[str, str]]:
+        """构造睡前总结提示词。"""
         events = [e.get("text") for e in self._today_events[-20:] if e.get("kind") != "day_start"]
         summaries = [m.get("content") for m in self.active_summaries(limit=5)]
         system = (
@@ -287,37 +285,35 @@ class PluginMemoryManager:
 
     def write_night_summary(self, day_stamp: str, weather: str, location: str,
                             clock: str, llm_chat_fn: Optional[Callable[[List[Dict[str, str]]], str]]) -> Dict[str, Any]:
-        """睡前一次 LLM：日记 + 少量重要摘要 + 可选待办；失败用模板，绝不重试。"""
-        if day_stamp == self._night_done_day:
+        """睡前一次 LLM 写日记 + 少量重要摘要；失败必须暴露，禁止用模板伪造角色日记。"""
+        if day_stamp in self.diary_written_days or day_stamp == self._night_done_day:
             return {"skipped": True, "reason": "today_done"}
-        result: Dict[str, Any] = {"diary": "", "memory": [], "source": "template"}
-        if llm_chat_fn is not None:
-            try:
-                raw = llm_chat_fn(self.build_night_prompt(day_stamp, weather, location, clock))
-                data = json.loads(str(raw or "").strip())
-                if isinstance(data, dict):
-                    diary = str(data.get("diary") or "").strip()
-                    if diary:
-                        result["diary"] = diary[:400]
-                    mem = data.get("memory")
-                    if isinstance(mem, list):
-                        result["memory"] = [m for m in mem if isinstance(m, dict) and m.get("content")][:3]
-                    result["source"] = "llm"
-            except Exception as exc:  # noqa: BLE001
-                result["error"] = f"{type(exc).__name__}: {exc}"
-        if not result["diary"]:
-            done = [e.get("text") for e in self._today_events[-6:] if e.get("kind") != "day_start"]
-            tail = "；".join(t for t in done[-3:] if t) or "没什么特别的事"
-            result["diary"] = f"今天在{location or '星露谷'}忙了一天：{tail}。"[:400]
-        self.add_diary(day_stamp, weather, result["diary"])
-        for m in result["memory"]:
-            self.add_summary(day_stamp, str(m.get("content")), category=str(m.get("category") or "milestone"),
-                             importance=3)
+        if llm_chat_fn is None:
+            raise RuntimeError("write_night_summary 需要主 LLM，但未装配")
+        raw = llm_chat_fn(self.build_night_prompt(day_stamp, weather, location, clock))
+        if not str(raw or "").strip():
+            raise RuntimeError("睡前总结 LLM 返回空 content（疑似 reasoning 耗尽）")
+        try:
+            data = json.loads(str(raw).strip())
+        except Exception as exc:
+            raise RuntimeError(f"睡前总结不是合法 JSON：{type(exc).__name__}: {exc}") from exc
+        if not isinstance(data, dict):
+            raise RuntimeError(f"睡前总结顶层不是对象：{type(data).__name__}")
+        diary = str(data.get("diary") or "").strip()
+        if not diary:
+            raise RuntimeError("睡前总结缺少 diary 内容")
+        mem = data.get("memory")
+        if mem is not None and not isinstance(mem, list):
+            raise RuntimeError("睡前总结 memory 必须是数组")
+        entry = self.add_diary(day_stamp, weather, diary[:400], author="llm")
+        for m in (mem or []):
+            if isinstance(m, dict) and m.get("content"):
+                self.add_summary(day_stamp, str(m.get("content")), category=str(m.get("category") or "milestone"),
+                                 importance=3)
         self._night_done_day = day_stamp
         self.save()
-        return result
+        return {"diary": diary[:400], "memory": mem or [], "source": "llm", "entry": entry}
 
-    # ---------------- 兼容旧接口 ----------------
     def write_daily_diary_with_llm(self, day_stamp: str, weather: str, day_events: List[str],
                                    llm_chat_fn: Callable[[List[Dict[str, str]]], str]) -> Dict[str, Any]:
         with self._lock:

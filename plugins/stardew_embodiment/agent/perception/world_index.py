@@ -1,4 +1,3 @@
-# -*- coding: utf-8 -*-
 """真实世界索引：载入、地图/传送门、岸边、跨图图与基础语义辅助（WorldData mixin）。"""
 from __future__ import annotations
 
@@ -57,7 +56,6 @@ SHOP_MAPS: Tuple[str, ...] = (
 )
 MINE_MAPS: Tuple[str, ...] = ("Mine", "SkullCave", "Caldera")
 
-
 def _resolve_clock(clock: Any) -> int:
     if isinstance(clock, int):
         return clock
@@ -73,7 +71,6 @@ def _resolve_clock(clock: Any) -> int:
     except (TypeError, ValueError):
         return 600
 
-
 @dataclass
 class MapInfo:
     name: str
@@ -83,9 +80,7 @@ class MapInfo:
     width: int = 0
     height: int = 0
 
-
 class WorldIndexMixin:
-    # ---------------- 载入 ----------------
     def load(self, data_dir: Optional[Path | str] = None) -> "WorldData":
         with self._lock:
             if data_dir is not None:
@@ -130,14 +125,13 @@ class WorldIndexMixin:
             if fest.is_file():
                 try:
                     self.festival_truth = dict(json.loads(fest.read_text(encoding="utf-8")))
-                except Exception:  # noqa: BLE001
+                except Exception:
                     self.festival_truth = {}
             self._load_observations(root / "npc_snapshots")
             self._build_adjacency()
             self.loaded = True
             return self
 
-    # ---------------- 地图 ----------------
     def map_names(self) -> List[str]:
         return sorted(set(self.locations) | set(self._map_index))
 
@@ -256,7 +250,6 @@ class WorldIndexMixin:
                 continue
             adj.setdefault(src, []).append(e)
             adj.setdefault(dst, [])
-        # 真实门：地图里的 TouchAction/Action "Warp/TouchAction LockedDoorWarp x y Map open close"
         for name in self.map_names():
             for door in self.tile_warps(name):
                 edge = {
@@ -268,7 +261,6 @@ class WorldIndexMixin:
                 adj.setdefault(str(door["to"]), [])
         self._adj = adj
 
-    # ---------------- 跨图 ----------------
     def hops(self, src: str, dst: str) -> int:
         if src == dst:
             return 0
@@ -330,7 +322,6 @@ class WorldIndexMixin:
             frontier = nxt_frontier
         return out
 
-    # ---------------- 语义辅助 ----------------
     def area_type(self, map_name: str) -> str:
         return AREA_BY_MAP.get(map_name, "generic_location")
 

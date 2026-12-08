@@ -1,32 +1,26 @@
-# -*- coding: utf-8 -*-
-"""星露谷数字人 v2 插件入口（plugins/stardew_embodiment/plugin.py）。
-
-链路：Meowlisis 主 LLM（宏计划） -> WorldTranslator v2（四态接地） -> 真实执行器（52 原语）
-    -> StardewEmbodiment Mod（REST 127.0.0.1:8766） -> 真实游戏。
-
-对接边界：
-- 游戏日记/记忆完全写在插件独立目录，不写主链路记忆库；
-- prompt_hint / qq_knowledge 只读内存快照（O(1)、零轮询、零阻塞）；
-- 连不上游戏时只说“未连接”，绝不输出假进度。
-"""
+"""星露谷数字人 v2 插件入口（plugins/stardew_embodiment/plugin.py）。"""
 from __future__ import annotations
 
 import os
+import concurrent.futures
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
+MAIN_LLM_TIMEOUT_SEC = 45.0
+UI_DECISION_TIMEOUT_SEC = 15.0
+
 try:
-    from plugins.base import CHANNEL_MAIN, CHANNEL_QQ, ToolboxPlugin, TriggerTool  # type: ignore
+    from plugins.base import CHANNEL_MAIN, CHANNEL_QQ, ToolboxPlugin, TriggerTool
 except ImportError:
     try:
-        from func.toolbox.plugins.sdk import CHANNEL_MAIN, CHANNEL_QQ, ToolboxPlugin, TriggerTool  # type: ignore
+        from func.toolbox.plugins.sdk import CHANNEL_MAIN, CHANNEL_QQ, ToolboxPlugin, TriggerTool
     except ImportError:
         CHANNEL_MAIN, CHANNEL_QQ = "main", "qq"
 
-        class ToolboxPlugin:  # 单测/独立运行时的兼容基类
+        class ToolboxPlugin:
             pass
 
-        class TriggerTool:  # type: ignore
+        class TriggerTool:
             pass
 
 from .agent.agent_controller import StardewAgentController
@@ -43,7 +37,6 @@ GAME_OR_STATUS_KEYWORDS = (
 )
 GREETING_KEYWORDS = ("在吗", "早安", "早呀", "晚上好", "哈喽", "回来了", "hi", "hello")
 
-
 def _classify_chat_relevance(text: str) -> str:
     """零 Token 成本的本地话题门控：区分明确聊游戏/近况 vs 闲聊打招呼 vs 完全无关话题。"""
     t = (text or "").strip().lower()
@@ -52,7 +45,6 @@ def _classify_chat_relevance(text: str) -> str:
     if len(t) <= 12 and any(k in t for k in GREETING_KEYWORDS):
         return "greeting"
     return "unrelated"
-
 
 class StardewControlTool(TriggerTool):
     name = "stardew_embodiment_control"
@@ -98,16 +90,13 @@ class StardewControlTool(TriggerTool):
         if action == "recall":
             latest = plugin.memory.diaries[0]["content"] if plugin.memory.diaries else "还没写新日记"
             mems = [m["content"] for m in plugin.memory.active_summaries(limit=3)]
-            todos = [t["text"] for t in plugin.memory.notebook_pending(limit=3)]
-            return (f"最新星露谷日记：{latest}\n当前重要记忆：{'；'.join(mems) or '暂无'}"
-                    f"\n待办：{'；'.join(todos) or '暂无'}")
+            return f"最新星露谷日记：{latest}\n当前重要记忆：{'；'.join(mems) or '暂无'}"
         if action == "status":
             return plugin.controller.live_context.render_prompt_hint(mode="focused") or "现在没有在玩星露谷。"
         if suggestion:
             plugin.push_user_suggestion(suggestion)
             return f"收到啦，我把「{suggestion}」记进当前打算里，忙完手头这步就安排。"
         return plugin.controller.live_context.render_prompt_hint(mode="focused")
-
 
 class Plugin(ToolboxPlugin):
     id = "stardew_embodiment"
@@ -126,7 +115,6 @@ class Plugin(ToolboxPlugin):
         self.controller = StardewAgentController(memory=self.memory)
         self._started = False
 
-    # ---------------- SDK ----------------
     def trigger_tools(self) -> List[TriggerTool]:
         return [StardewControlTool()]
 
@@ -134,24 +122,24 @@ class Plugin(ToolboxPlugin):
         return []
 
     def setup(self, ctx: Any) -> None:
+        """插件装配与自动启动。"""
         self.ctx = ctx
         cfg = dict(getattr(ctx, "config", None) or {})
         self.config = cfg
+        self.startup_error = ""
         self._build_runtime(cfg)
         if cfg.get("auto_start"):
             try:
                 self.start_playing()
-            except Exception:  # noqa: BLE001
-                pass
+            except Exception as exc:
+                self.startup_error = f"auto_start 失败：{type(exc).__name__}: {exc}"
 
     def _build_runtime(self, cfg: Dict[str, Any]) -> None:
+        """重建世界索引、WT、执行器与控制器。"""
         base_url = str(cfg.get("game_rest_url") or "http://127.0.0.1:8766")
         self.rest = StardewRestClient(base_url=base_url)
         data_dir = str(cfg.get("world_data_dir") or "").strip()
-        try:
-            self.world = get_world_data(data_dir or None)
-        except Exception:  # noqa: BLE001
-            self.world = WorldData().load()
+        self.world = get_world_data(data_dir or None)
         index = GroundedWorldIndex(self.world)
         self.wt_service = WorldTranslatorV2Service(
             index,
@@ -159,26 +147,21 @@ class Plugin(ToolboxPlugin):
             model_name=str(cfg.get("world_translator_model") or "world-translator-v2"),
         )
         self.executor = StardewExecutorV2(self.rest, self.world)
-        # MoveDecision v3（11 通道 ONNX）：配置了才启用，否则执行器走 Mod 的 A*
         onnx_path = str(cfg.get("movedecision_onnx_path") or "").strip()
         if onnx_path:
-            # 允许写相对插件目录的路径（GUI 里默认展示的也是相对路径）
             candidate = Path(onnx_path)
             if not candidate.is_absolute():
                 candidate = Path(__file__).resolve().parent / onnx_path
-            if candidate.is_file():
-                onnx_path = str(candidate)
-            else:
-                onnx_path = ""
+            if not candidate.is_file():
+                raise FileNotFoundError(f"movedecision_onnx_path 指向的模型不存在: {candidate}")
+            onnx_path = str(candidate)
         mode = str(cfg.get("movedecision_mode") or "astar").lower()
         if onnx_path and mode != "astar":
-            try:
-                from .agent.move_decision_v3 import MoveDecisionRunnerV3, MoveDecisionV3Service
-                move_service = MoveDecisionV3Service(self.world, onnx_path, mode=mode)
-                if move_service.available:
-                    self.executor.bind_move(MoveDecisionRunnerV3(self.rest, self.world, move_service))
-            except Exception:  # noqa: BLE001 - 模型坏了不能让整个插件起不来
-                self.executor.move_v3 = None
+            from .agent.move_decision_v3 import MoveDecisionRunnerV3, MoveDecisionV3Service
+            move_service = MoveDecisionV3Service(self.world, onnx_path, mode=mode)
+            if not move_service.available:
+                raise RuntimeError(f"MoveDecision v3 模型加载失败（{onnx_path}）：{move_service.load_error}")
+            self.executor.bind_move(MoveDecisionRunnerV3(self.rest, self.world, move_service))
         llm_fn = self._make_llm_fn()
         self.controller = StardewAgentController(
             rest=self.rest,
@@ -196,18 +179,18 @@ class Plugin(ToolboxPlugin):
         self.controller.on_proactive_share = self._on_proactive_share
 
     def _make_llm_fn(self):
+        """封装主 LLM 调用（45s 硬超时 + 空 content 检测）。"""
         ctx = self.ctx
         if ctx is None:
             return None
         if callable(getattr(ctx, "llm_chat", None)):
-            return lambda messages: ctx.llm_chat(messages)
-        try:
+            raw_chat = ctx.llm_chat
+        else:
             llm = ctx.llm()
-        except Exception:  # noqa: BLE001
-            return None
-        chat = getattr(llm, "chat", None)
-        if not callable(chat):
-            return None
+            chat = getattr(llm, "chat", None)
+            if not callable(chat):
+                raise RuntimeError("主 LLM 对象没有可调用的 chat()")
+            raw_chat = chat
 
         def _content_of(resp: Any) -> Optional[str]:
             """兼容字符串 / OpenAI ChatCompletion 对象 / dict 三种返回形态。"""
@@ -234,10 +217,18 @@ class Plugin(ToolboxPlugin):
             return None
 
         def _fn(messages):
-            resp = chat(messages)
+            with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
+                future = pool.submit(raw_chat, messages)
+                try:
+                    resp = future.result(timeout=MAIN_LLM_TIMEOUT_SEC)
+                except concurrent.futures.TimeoutError as exc:
+                    raise TimeoutError(f"主 LLM 调用超过 {MAIN_LLM_TIMEOUT_SEC:.0f}s 硬超时") from exc
             content = _content_of(resp)
             if content is None:
                 raise RuntimeError(f"主 LLM 返回无法解析的内容：{type(resp).__name__}")
+            if not content.strip():
+                finish = getattr(resp, "finish_reason", None)
+                raise RuntimeError(f"主 LLM 返回空 content（疑似 reasoning 耗尽，finish_reason={finish!r}）")
             return content
 
         return _fn
@@ -246,73 +237,48 @@ class Plugin(ToolboxPlugin):
         ctx = self.ctx
         fn = getattr(ctx, "proactive_say", None) if ctx is not None else None
         if callable(fn):
-            try:
-                fn(message)
-            except Exception:  # noqa: BLE001
-                pass
+            fn(message)
 
     def teardown(self) -> None:
-        try:
-            self.controller.stop_thread()
-        except Exception:  # noqa: BLE001
-            pass
+        self.controller.stop_thread()
         self.memory.save()
         self._started = False
 
-    # ---------------- 状态 ----------------
     def start_playing(self) -> Dict[str, Any]:
+        """连接游戏、加载存档并启动控制线程。"""
         if self.wt_service is None or self.executor is None:
             self._build_runtime(self.config)
         try:
             self.rest.ping()
         except StardewRestError as exc:
             return {"ok": False, "reason": str(exc)}
-        # 重建运行时前先停掉旧线程，避免两条线程同时下发动作
-        try:
-            self.controller.stop_thread()
-        except Exception:  # noqa: BLE001
-            pass
+        self.controller.stop_thread()
         self._build_runtime(self.config)
         self.world.update_live(self._fetch_live())
         save = str(self.config.get("save_name") or "").strip()
-        need_load = False
-        try:
-            state = self.rest.state()
-            need_load = not bool(state.get("ready")) or (save and str(state.get("save") or "") != save)
-        except StardewRestError:
-            need_load = bool(save)
+        state = self.rest.state()
+        need_load = not bool(state.get("ready")) or (save and str(state.get("save") or "") != save)
         info = self.controller.start_playing(save=save if need_load else None)
         self._started = bool(info.get("ok"))
         if self._started and self.ctx is not None and hasattr(self.ctx, "state"):
-            try:
-                self.ctx.state().enter()
-            except Exception:  # noqa: BLE001
-                pass
+            self.ctx.state().enter()
         return info
 
     def stop_playing(self) -> None:
+        """停止游玩并退出状态。"""
         self.controller.stop_playing()
-        try:
-            if self.ctx is not None and hasattr(self.ctx, "state"):
-                self.ctx.state().exit()
-        except Exception:  # noqa: BLE001
-            pass
+        if self.ctx is not None and hasattr(self.ctx, "state"):
+            self.ctx.state().exit()
         self._started = False
 
-    def _fetch_live(self) -> Optional[Dict[str, Any]]:
-        try:
-            return self.rest.npcs_and_pets()
-        except StardewRestError:
-            return None
+    def _fetch_live(self) -> Dict[str, Any]:
+        return self.rest.npcs_and_pets()
 
     def push_user_suggestion(self, text: str) -> None:
-        try:
-            self.controller.push_user_suggestion(text)
-        except Exception:  # noqa: BLE001
-            self.memory.add_short_term(f"主人建议：{text}", source="meowlisis_chat")
+        self.controller.push_user_suggestion(text)
 
-    # ---------------- 主链路注入 ----------------
     def prompt_hint(self) -> str:
+        """向主链路注入游戏状态提示。"""
         if not self.controller.playing:
             return (
                 "- 星露谷插件（当前未在玩）：仅在用户要求开始玩星露谷，或主动聊起你之前星露谷经历/日记时，"
@@ -322,19 +288,13 @@ class Plugin(ToolboxPlugin):
             "- 星露谷插件（后台游玩中）：仅在用户要求暂停或提游玩建议时调用 stardew_embodiment_control；"
             "用户问在干嘛/心情/游戏时参考下方后台状态，聊无关日常话题时请完全忽略下方游戏状态。"
         )
-        try:
-            hint = self.controller.live_context.render_prompt_hint(mode="background")
-        except Exception:  # noqa: BLE001
-            hint = ""
-        plan = ""
-        try:
-            plan = self.controller.plan_summary()
-        except Exception:  # noqa: BLE001
-            plan = ""
+        hint = self.controller.live_context.render_prompt_hint(mode="background")
+        plan = self.controller.plan_summary()
         tail = f"\n· 宏计划队列：{plan}" if plan else ""
         return base + "\n\n" + hint + tail
 
     def qq_knowledge(self, text: str, qq_context: Dict[str, Any], stage: str = "") -> str:
+        """按话题相关性返回星露谷知识片段。"""
         relevance = _classify_chat_relevance(text)
         if relevance == "focused":
             if self.controller.playing:
@@ -360,8 +320,9 @@ class Plugin(ToolboxPlugin):
                 "activity": live.get("activity") or "",
                 "goal": live.get("goal") or "",
                 "queue": [s.get("intent_text") for s in snap.get("queue") or []],
+                "last_error": snap.get("last_error") or "",
+                "startup_error": getattr(self, "startup_error", ""),
             },
         }
-
 
 PLUGIN = Plugin()

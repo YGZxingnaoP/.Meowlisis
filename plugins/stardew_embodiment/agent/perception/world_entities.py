@@ -1,4 +1,3 @@
-# -*- coding: utf-8 -*-
 """真实世界索引：NPC / 宠物 / 日程 / 多时段观测 / 实时快照（WorldData mixin）。"""
 from __future__ import annotations
 
@@ -7,7 +6,6 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 from .world_index import AREA_BY_MAP, _resolve_clock
-
 
 class WorldEntitiesMixin:
     def update_live(self, npc_payload: Optional[Dict[str, Any]] = None, special: Optional[Dict[str, Any]] = None) -> None:
@@ -36,7 +34,7 @@ class WorldEntitiesMixin:
         for path in sorted(folder.glob("*.json")):
             try:
                 data = json.loads(path.read_text(encoding="utf-8"))
-            except Exception:  # noqa: BLE001
+            except Exception:
                 continue
             clock = int(data.get("time") or 0)
             day = int(data.get("day") or 0)
@@ -73,7 +71,6 @@ class WorldEntitiesMixin:
         out.sort(key=lambda x: -x["count"])
         return out
 
-    # ---------------- 实体 ----------------
     def npc(self, name: str) -> Optional[Dict[str, Any]]:
         key = (name or "").strip().lower()
         for n in self.npcs:
@@ -124,7 +121,6 @@ class WorldEntitiesMixin:
         order = [current_idx, current_idx + 1, current_idx - 1, 0]
         out: List[Dict[str, Any]] = []
         seen = set()
-        # 真实多时段观测：比"下一站/上一站"更贴近"这个钟点通常在哪"
         for obs in self.npc_observations(name, now):
             m = str(obs["map"])
             if m in seen or not self.has_map(m) or m == str((n.get("map") or "")):

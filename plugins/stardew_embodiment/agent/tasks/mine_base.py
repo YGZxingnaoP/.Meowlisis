@@ -1,8 +1,4 @@
-# -*- coding: utf-8 -*-
-"""MineTask 基础层：数据类字段、状态/地图读取、停止条件、到达与离开。
-
-从 `agent/mine_task.py` 拆出，行为不变；组合类见 `agent/tasks/mine_task.py`。
-"""
+"""MineTask 基础层：数据类字段、状态/地图读取、停止条件、到达与离开。"""
 from __future__ import annotations
 
 import re
@@ -17,10 +13,8 @@ from ..world_data import WorldData
 
 MINE_NAME_RE = re.compile(r"(?:UndergroundMine|MineShaft)(\d+)", re.IGNORECASE)
 LADDER, SHAFT, EXIT, ELEVATOR = 173, 174, 115, 112
-# 铜/铁/金/铱/煤/晶球/矿石类
 ORE_IDS = {"378", "380", "382", "384", "386", "535", "536", "537", "538", "749", "750", "751", "764", "765"}
 ROCK_NAMES = ("Stone", "Copper Node", "Iron Node", "Gold Node", "Iridium Node", "Coal", "Geode Node")
-
 
 @dataclass
 class MineTaskBase:
@@ -49,7 +43,6 @@ class MineTaskBase:
     _ore_baseline: int = 0
     _reviewed: bool = False
 
-    # ---------------- 状态 ----------------
     def _meta(self) -> Dict[str, Any]:
         try:
             return dict((self.rest.state().get("meta") or {}))
@@ -108,7 +101,7 @@ class MineTaskBase:
         if callable(self.progress):
             try:
                 self.progress(str(text)[:160])
-            except Exception:  # noqa: BLE001
+            except Exception:
                 pass
 
     def _session_over(self, clock: int) -> bool:
@@ -119,11 +112,9 @@ class MineTaskBase:
             elapsed += 24 * 60
         if elapsed >= int(self.game_hours * 60):
             return True
-        # 兜底：游戏刻停住（界面/过场）时，现实时间也别无限跑
         max_real = game_minutes_to_real_seconds(self.game_hours * 60) * 2.0 + 60
         return (time.time() - self.started_ts) > max_real
 
-    # ---------------- 地图读取 ----------------
     def _payload(self, map_name: str) -> Dict[str, Any]:
         try:
             payload = self.rest.location(map_name)
@@ -133,7 +124,7 @@ class MineTaskBase:
             pass
         try:
             return self.world.map_payload(map_name) or {}
-        except Exception:  # noqa: BLE001
+        except Exception:
             return {}
 
     @staticmethod
@@ -197,13 +188,12 @@ class MineTaskBase:
                    max_check: int = 30) -> List[Tuple[int, Tuple[int, int], int]]:
         """返回 [(距离, 目标格, 站格)]，只保留真实可站且可达的目标。"""
         me = self._pos()
-        # 先按曼哈顿距离截断，别对整层几十块石头都跑一次 A*（这是挖矿慢的主因之一）
         targets = sorted(targets, key=lambda t: abs(t[0] - me[0]) + abs(t[1] - me[1]))[:16]
         map_obj = None
         if getattr(self.executor, "move_v3", None) is not None:
             try:
                 map_obj = self.executor.move_v3.service.load_map(payload, map_name)
-            except Exception:  # noqa: BLE001
+            except Exception:
                 map_obj = None
         scored = []
         for tile in targets:
@@ -221,7 +211,7 @@ class MineTaskBase:
                         dist = len(path)
                     else:
                         continue
-                except Exception:  # noqa: BLE001
+                except Exception:
                     pass
             scored.append((dist, tile, stand))
             if len(scored) >= max_check:
@@ -229,7 +219,6 @@ class MineTaskBase:
         scored.sort(key=lambda x: x[0])
         return scored
 
-    # ---------------- 原子动作 ----------------
     def _walk_adjacent(self, map_name: str, tile: Tuple[int, int], result: ExecResult) -> bool:
         if tile in self.blocked_tiles:
             return False
@@ -264,7 +253,6 @@ class MineTaskBase:
             return False
         self._say("进入矿洞")
         before = self._map()
-        # 用 interact 点 Action=Mine 的入口格；不要用 explore_mine（它可能进战斗循环 900s）
         entry = None
         try:
             if self.world is not None:
@@ -273,7 +261,7 @@ class MineTaskBase:
                     if val.startswith("Mine") and not val.startswith(("MineElevator", "Minecart")):
                         entry = (int(a["x"]), int(a["y"]))
                         break
-        except Exception:  # noqa: BLE001
+        except Exception:
             entry = None
         if entry is not None:
             self._walk_adjacent("Mine", entry, result)
@@ -306,7 +294,6 @@ class MineTaskBase:
     def _leave(self, result: ExecResult) -> bool:
         meta = self._meta()
         map_name = self._map(meta)
-        # 先把已经打开的“离开矿井？”确认框选掉，否则 _command 会因界面卡住。
         try:
             menu = (meta.get("menu") or {})
             if str(menu.get("type") or "") == "Dialogue" and menu.get("options"):
@@ -326,10 +313,8 @@ class MineTaskBase:
             me = self._pos(meta)
             exits.sort(key=lambda t: abs(t[0] - me[0]) + abs(t[1] - me[1]))
             self._walk_adjacent(map_name, exits[0], result)
-        # LeaveMine 自己会选“离开矿井”选项；先贴近再调用，避免它内部寻路被禁。
         resp = self.executor._command("leave_mine", {}, timeout=180.0)
         result.message = str(resp.get("result") or result.message)[:200]
-        # LeaveMine 可能只把确认框打开；替它选“离开矿井”。
         try:
             menu = (self.rest.state().get("meta") or {}).get("menu") or {}
             if str(menu.get("type") or "") == "Dialogue" and menu.get("options"):

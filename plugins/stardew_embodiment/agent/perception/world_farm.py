@@ -1,11 +1,9 @@
-# -*- coding: utf-8 -*-
 """真实世界索引：作物/可开垦田/采集物（WorldData mixin）。"""
 from __future__ import annotations
 
 import json
 from pathlib import Path
 from typing import Any, Dict, List
-
 
 class WorldFarmMixin:
     def crops(self, name: str) -> List[Dict[str, Any]]:
@@ -43,7 +41,7 @@ class WorldFarmMixin:
                 return {}
             try:
                 data = json.loads(path.read_text(encoding="utf-8")).get("data") or {}
-            except Exception:  # noqa: BLE001
+            except Exception:
                 data = {}
             self._game_data[filename] = data if isinstance(data, dict) else {}
             return self._game_data[filename]
@@ -83,10 +81,7 @@ class WorldFarmMixin:
         return out
 
     def farm_plots(self, name: str = "Farm", max_plots: int = 8) -> List[Dict[str, Any]]:
-        """真实可开垦的候选矩形：全部 Diggable + 可站，按面积/离农舍距离排序。
-
-        田可以很大；这里给出 10x10/8x8/6x6/5x6/4x5 的候选，LLM 自己选大小。
-        """
+        """真实可开垦的候选矩形：全部 Diggable + 可站，按面积/离农舍距离排序。"""
         with self._lock:
             cache_key = f"{name}:{int(max_plots)}"
             if cache_key in self._farm_plots_cache:
@@ -118,7 +113,6 @@ class WorldFarmMixin:
                         return True
                 return True
 
-            # 前缀和：valid = diggable & passable
             pref = [[0] * (width + 1) for _ in range(height + 1)]
             for y in range(height):
                 row_sum = 0
@@ -155,7 +149,6 @@ class WorldFarmMixin:
                         dist = abs(x + w // 2 - farmhouse[0]) + abs(y + h // 2 - farmhouse[1])
                         cands.append({"x": x, "y": y, "width": w, "height": h,
                                       "area": w * h, "obstacles": obs, "distance": dist})
-            # 去重：重叠超过一半的只留分数更好的
             cands.sort(key=lambda c: (-c["area"], c["obstacles"], c["distance"]))
             picked: List[Dict[str, Any]] = []
             for c in cands:
@@ -188,7 +181,6 @@ class WorldFarmMixin:
             out.append({"x": int(o.get("x") or 0), "y": int(o.get("y") or 0), "id": str(o.get("qualified_id") or o.get("item_id") or ""), "name": nm})
         return out
 
-    # ---- 全图索引（只扫一次，避免每个样本都遍历 238 张图）----
     def crop_index(self) -> Dict[str, List[Dict[str, Any]]]:
         with self._lock:
             if self._crop_index is not None:
@@ -197,7 +189,7 @@ class WorldFarmMixin:
             for m in self.map_names():
                 try:
                     crops = self.crops(m)
-                except Exception:  # noqa: BLE001
+                except Exception:
                     continue
                 if crops:
                     idx[m] = crops
@@ -212,7 +204,7 @@ class WorldFarmMixin:
             for m in self.map_names():
                 try:
                     items = self.forage(m)
-                except Exception:  # noqa: BLE001
+                except Exception:
                     continue
                 if items:
                     idx[m] = items

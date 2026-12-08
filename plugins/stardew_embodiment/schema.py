@@ -1,4 +1,3 @@
-# -*- coding: utf-8 -*-
 """星露谷数字人 v2：GUI 配置面板 schema（纯数据，不 import 包内模块）。"""
 
 PLUGIN = {

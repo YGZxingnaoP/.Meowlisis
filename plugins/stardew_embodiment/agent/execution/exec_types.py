@@ -1,4 +1,3 @@
-# -*- coding: utf-8 -*-
 """执行器共享类型与常量（由 executor_v2 拆出）。"""
 from __future__ import annotations
 
@@ -9,12 +8,9 @@ ProgressFn = Callable[[str], None]
 
 DIR_NAME = {0: "up", 1: "right", 2: "down", 3: "left"}
 
-# WT 的本地原语 -> 真实 Mod 工具
 PRIMITIVE_TO_TOOL = {
-    # —— 移动/探索类（移动本身由 MD 负责，这里只用于"进入"类动作）——
     "leave_mine": "leave_mine",
     "travel": "travel_to",
-    # —— 农业 ——
     "fish": "fish",
     "water_crops": "water_crops",
     "refill_can": "refill_can",
@@ -27,7 +23,6 @@ PRIMITIVE_TO_TOOL = {
     "use_tool": "use_tool",
     "collect_forage": "interact",
     "pickup": "interact",
-    # —— 交互/社交/商店 ——
     "interact": "interact",
     "dialogue": "dialogue",
     "give_gift": "give_gift",
@@ -35,7 +30,6 @@ PRIMITIVE_TO_TOOL = {
     "buy": "buy",
     "sell": "sell",
     "pet_animal": "interact",
-    # —— 生活/背包 ——
     "sleep": "sleep",
     "store_items": "store_items",
     "take_items": "take_items",
@@ -45,7 +39,6 @@ PRIMITIVE_TO_TOOL = {
     "eat": "eat",
     "craft": "craft",
     "cook": "cook",
-    # —— 动物/建筑 ——
     "care_animals": "care_animals",
     "buy_animal": "buy_animal",
     "build": "build",
@@ -55,7 +48,6 @@ PRIMITIVE_TO_TOOL = {
     "upgrade_tool": "upgrade_tool",
     "upgrade_house": "upgrade_house",
     "check_crab_pots": "check_crab_pots",
-    # —— 其它真实工具 ——
     "festival": "festival",
     "fight": "fight",
     "watch_tv": "watch_tv",
@@ -70,7 +62,6 @@ COMPLEX_MENU_HINTS = ("Dialogue", "ShopMenu", "NamingMenu", "CarpenterMenu", "Fe
 
 BUSY_HINTS = ("还在执行", "正在执行", "请稍后")
 PRECONDITION_HINTS = ("背包满", "没有鱼竿", "体力", "打烊", "商店", "没有可以交互", "背包里没有", "拿不下")
-
 
 @dataclass
 class ExecResult:

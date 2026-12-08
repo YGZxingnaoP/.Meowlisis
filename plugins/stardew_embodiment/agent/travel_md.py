@@ -1,14 +1,4 @@
-# -*- coding: utf-8 -*-
-"""MD 驱动的跨图与贴身导航（彻底不用模组内部寻路）。
-
-- `TravelMD.travel(dest)`：world_graph 选路 → 每段用 MD 走到该段真实入口的相邻/入口格 →
-  `cross_warp` 触发换图（入口常在图外，无法用 /step 踩）→ 每段都用
-  `/state` 的 `render_location` 校验 Game1 渲染地图真的换了。
-- `TravelMD.stand_adjacent(target)`：用 MD 走到目标四邻格，供 use_tool/interact 使用。
-
-失败不装成功：走不到贴边格会退到“最近且 A* 可达”的内侧格，并在结果里标 `degraded=True`；
-检测到 player.location != render_location 的脏状态会先自愈，自愈不了就明确报错。
-"""
+"""MD 驱动的跨图与贴身导航（彻底不用模组内部寻路）。"""
 from __future__ import annotations
 
 import time
@@ -18,7 +8,6 @@ from .move_decision_v3 import DIR_VEC, MoveDecisionRunnerV3, MoveDecisionV3Servi
 from .rest_client import StardewRestClient, StardewRestError
 from .world_data import WorldData
 
-
 class TravelMD:
     def __init__(self, rest: StardewRestClient, world: WorldData,
                  service: MoveDecisionV3Service, runner: MoveDecisionRunnerV3) -> None:
@@ -27,7 +16,6 @@ class TravelMD:
         self.service = service
         self.runner = runner
 
-    # ---------- 基础 ----------
     @staticmethod
     def _where(meta: Dict[str, Any]) -> Tuple[str, Tuple[int, int]]:
         pl = meta.get("player") or {}
@@ -123,7 +111,6 @@ class TravelMD:
         menu = meta.get("menu") or {}
         return not p.get("event_up") and not (menu.get("type"))
 
-    # ---------- 单图内：走到目标旁 ----------
     def stand_adjacent(self, target: Tuple[int, int], map_name: str = "") -> Dict[str, Any]:
         loc, pos = self._where(self._meta())
         name = map_name or loc
@@ -146,23 +133,20 @@ class TravelMD:
                 return {"ok": True, "reason": "arrived", "pos": stand, "result": res}
         return {"ok": False, "reason": "md_walk_failed"}
 
-    # ---------- 跨图 ----------
     def travel(self, dest_map: str, max_legs: int = 10) -> Dict[str, Any]:
         if not dest_map:
             return {"ok": False, "reason": "缺少目标地图"}
         legs: List[str] = []
         healed: List[str] = []
         degraded = False
-        # 一次性锁定路线（避免每轮重算、在两条同价入口之间来回切，实测原地徘徊）
-        # 矿洞是动态地图：静态路线图里没有出口，必须先走梯子回到地面
         try:
             cur_map0 = str(self._scene()[0])
-        except Exception:  # noqa: BLE001
+        except Exception:
             cur_map0 = ""
         if cur_map0.startswith(("UndergroundMine", "MineShaft")) and not str(dest_map).startswith(("UndergroundMine", "MineShaft")):
             try:
                 leave = self.rest.command("leave_mine", {}, timeout=300.0)
-            except Exception as exc:  # noqa: BLE001
+            except Exception as exc:
                 return {"ok": False, "reason": f"离开矿洞调用失败：{exc}", "legs": legs,
                         "degraded": degraded, "healed": healed}
             if not leave.get("ok"):
@@ -173,7 +157,7 @@ class TravelMD:
         locked_route: List[Dict[str, Any]] = []
         try:
             locked_route = list(self.world.route(str(self._scene()[0]), dest_map) or [])
-        except Exception:  # noqa: BLE001
+        except Exception:
             locked_route = []
         hop_idx = 0
         for _ in range(max_legs):
@@ -196,13 +180,12 @@ class TravelMD:
                         "render": render, "degraded": degraded, "healed": healed}
 
             while locked_route and hop_idx < len(locked_route) and str(locked_route[hop_idx].get("from")) != loc:
-                # 当前地图像不在锁定路线里：往后找一段匹配的，找不到就重算一次
                 nxt = next((i for i in range(hop_idx, len(locked_route))
                             if str(locked_route[i].get("from")) == loc), None)
                 if nxt is None:
                     try:
                         locked_route = list(self.world.route(loc, dest_map) or [])
-                    except Exception:  # noqa: BLE001
+                    except Exception:
                         locked_route = []
                     hop_idx = 0
                     break
@@ -222,13 +205,9 @@ class TravelMD:
             if entry_info is None:
                 return {"ok": False, "reason": f"{loc} 找不到通往 {hop['to']} 的真实入口",
                         "legs": legs, "degraded": degraded, "healed": healed}
-            # 建筑门现在由 Mod 的 cross_warp 走"门动作"（checkAction）支持，
-            # 这里只需要正常走到门口再触发，不再提前拒绝。
             entry = (int(entry_info["x"]), int(entry_info["y"]))
             is_door = str(entry_info.get("kind") or "") == "building_door"
             if is_door:
-                # 数据里存的是"相对建筑原点的门偏移"，必须换算成绝对坐标，
-                # 否则会去 (5,2) 这种房子内部的格子找门（实测就卡在这）。
                 fixed = self._absolute_door(loc, str(hop["to"]))
                 if fixed is not None:
                     entry = fixed
@@ -236,7 +215,6 @@ class TravelMD:
                     entry_info["x"], entry_info["y"] = fixed
 
             if is_door:
-                # 门格本身通常在建筑占地里、不可站；要站到门"旁边"再触发 door action。
                 stand = None
                 for cand in self._door_stands(map_obj, entry, pos):
                     if self.service.plan_astar(map_obj, pos, cand, allow_destroy=True, max_break_cost=14):
@@ -264,8 +242,6 @@ class TravelMD:
                 return {"ok": False, "reason": res.get("reason"), "legs": legs,
                         "degraded": degraded, "healed": healed, "dirty": res.get("dirty", False)}
             if not res.get("ok"):
-                # 贴边格/入口格模型走不到：退到“离入口最近且 A* 可达”的内侧格再触发（明确标 degraded）。
-                # 先取离入口 >=2 格的内侧格（地图边界贴边格是模型弱项），不行再放宽。
                 alt = self._reachable_near(map_obj, entry, pos, radius=9, min_dist=2)
                 if alt is None or alt == walk_target:
                     alt = self._reachable_near(map_obj, entry, pos, radius=12)
@@ -286,7 +262,6 @@ class TravelMD:
                             "reason": f"MD 退到内侧格 {alt} 仍走不到：{res.get('reason')}",
                             "legs": legs, "degraded": degraded, "healed": healed}
 
-            # 走到了入口（或贴边格）但游戏没自动换图：显式触发同一个真实入口
             args: Dict[str, Any] = {"x": entry[0], "y": entry[1], "target": str(hop["to"])}
             if int(entry_info.get("to_x") or -1) >= 0:
                 args["target_x"] = int(entry_info["to_x"])
@@ -325,7 +300,6 @@ class TravelMD:
             handled["auto"] = True
             return handled
         if not res.get("ok"):
-            # 走一半被剧情/界面打断：清掉后原目标重试一次（否则会被当成模型走不到）
             meta = self._meta()
             p = meta.get("player") or {}
             menu = meta.get("menu") or {}
@@ -346,7 +320,6 @@ class TravelMD:
         if warping:
             loc, render, pos, warping = self._wait_scene(15.0)
         if render and render != loc:
-            # 脏状态：让 Mod 自愈一次
             try:
                 ack = self.rest.command("cross_warp", {"x": 0, "y": 0, "heal": True}, timeout=180.0)
             except StardewRestError as exc:
@@ -365,18 +338,14 @@ class TravelMD:
     def _next_hop(self, src: str, dst: str) -> Optional[Dict[str, Any]]:
         try:
             route = self.world.route(src, dst)
-        except Exception:  # noqa: BLE001
+        except Exception:
             route = None
         if not route:
             return None
         return route[0]
 
     def _entry_info(self, src: str, dst: str, map_obj: Any = None) -> Optional[Dict[str, Any]]:
-        """src 地图上通往 dst 的真实入口。
-
-        优先用 /world/location 的实时 warps（坐标和游戏里完全一致；旧缓存里 BusStop→Town
-        的 target_x 还是 -1，直接用会踩坑），再退回落盘的 portal_tiles（含建筑门）。
-        """
+        """src 地图上通往 dst 的真实入口。"""
         payload = getattr(map_obj, "source_payload", None) or {}
         for w in payload.get("warps") or []:
             try:
@@ -395,7 +364,7 @@ class TravelMD:
                 continue
         try:
             portals = self.world.portal_tiles(src) or {}
-        except Exception:  # noqa: BLE001
+        except Exception:
             return None
         for tile, info in portals.items():
             if str(info.get("to") or "") == dst:
@@ -475,7 +444,6 @@ class TravelMD:
         """入口若在图外/不可站，就取朝入口方向、贴边的可站格。"""
         if 0 <= entry[0] < map_obj.width and 0 <= entry[1] < map_obj.height and bool(map_obj.passable[entry[1], entry[0]]):
             return entry
-        # 图外入口：取最近的可站格，优先与入口同轴
         best = None
         for d, (dx, dy) in DIR_VEC.items():
             t = (entry[0] + dx, entry[1] + dy)

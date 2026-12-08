@@ -1,9 +1,4 @@
-# -*- coding: utf-8 -*-
-"""真实游戏 REST 客户端（StardewEmbodiment Mod · 127.0.0.1:8766）。
-
-Python 侧唯一的执行/读取入口：状态、动作、单步、逐格世界、可钓岸边、NPC/宠物、跨图图。
-不做任何"假装成功"的兜底：连不上就抛 StardewRestError，由上层决定是否提示未连接。
-"""
+"""真实游戏 REST 客户端（StardewEmbodiment Mod · 127.0.0.1:8766）。"""
 from __future__ import annotations
 
 import json
@@ -14,10 +9,8 @@ import urllib.parse
 import urllib.request
 from typing import Any, Dict, Iterable, List, Optional, Sequence
 
-
 class StardewRestError(RuntimeError):
     """REST 调用失败（连接失败 / HTTP 错误 / 返回 ok=false）。"""
-
 
 class StardewRestClient:
     def __init__(self, base_url: str = "http://127.0.0.1:8766", timeout: float = 20.0) -> None:
@@ -28,7 +21,6 @@ class StardewRestClient:
         self._last_error = ""
         self._loc_cache: Dict[str, Any] = {}
 
-    # ---------- 基础 ----------
     def _request(self, method: str, path: str, payload: Optional[Dict[str, Any]] = None, timeout: Optional[float] = None,
                  raise_on_error: bool = True) -> Dict[str, Any]:
         url = self.base_url + path
@@ -44,12 +36,12 @@ class StardewRestClient:
         except urllib.error.HTTPError as exc:
             body = exc.read().decode("utf-8", errors="replace") if exc.fp else ""
             raise StardewRestError(f"{method} {path} HTTP {exc.code}: {body[:300]}") from exc
-        except Exception as exc:  # noqa: BLE001
+        except Exception as exc:
             self._last_error = str(exc)
             raise StardewRestError(f"游戏 REST 不可达（{url}）：{exc}") from exc
         try:
             obj = json.loads(body) if body else {}
-        except Exception as exc:  # noqa: BLE001
+        except Exception as exc:
             raise StardewRestError(f"{method} {path} 返回非 JSON：{body[:200]}") from exc
         if isinstance(obj, dict) and obj.get("ok") is False and raise_on_error:
             raise StardewRestError(f"{method} {path} 失败：{obj.get('reason') or obj.get('result') or obj}")
@@ -66,7 +58,6 @@ class StardewRestClient:
              raise_on_error: bool = True) -> Dict[str, Any]:
         return self._request("POST", path, payload or {}, timeout, raise_on_error)
 
-    # ---------- 可用性 ----------
     def is_available(self, max_age_sec: float = 2.0) -> bool:
         if time.time() - self._last_ok_ts < max_age_sec:
             return True
@@ -79,7 +70,6 @@ class StardewRestClient:
     def ping(self) -> Dict[str, Any]:
         return self.get("/ping", timeout=3.0)
 
-    # ---------- 状态 / 事件 ----------
     def state(self) -> Dict[str, Any]:
         return self.get("/state", timeout=10.0)
 
@@ -90,12 +80,10 @@ class StardewRestClient:
             return items
         return raw.get("events") or []
 
-    # ---------- 动作 ----------
     def command(self, tool: str, args: Optional[Dict[str, Any]] = None, timeout: Optional[float] = None,
                 raise_on_error: bool = False) -> Dict[str, Any]:
         resp = self.post("/command", {"tool": tool, "args": args or {}}, timeout=timeout or 180.0,
                          raise_on_error=raise_on_error)
-        # 这些命令会改变地图对象/机器/作物/背包可见状态；只清地图缓存，不缓存玩家/菜单状态。
         if str(tool) in {
             "interact", "use_tool", "clear_area", "till_area", "plant_seeds", "water_crops",
             "harvest_crops", "place_item", "ship_items", "store_items", "take_items",
@@ -120,7 +108,6 @@ class StardewRestClient:
     def load(self, save: str) -> Dict[str, Any]:
         return self.post("/load", {"save": save}, timeout=30.0)
 
-    # ---------- 世界 ----------
     def locations(self) -> List[Dict[str, Any]]:
         return list(self.get("/world/locations", timeout=30.0).get("items") or [])
 

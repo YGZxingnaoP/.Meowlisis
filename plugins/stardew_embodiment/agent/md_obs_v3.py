@@ -1,10 +1,4 @@
-# -*- coding: utf-8 -*-
-"""运行时与训练环境的观测适配层（单一实现来源）。
-
-训练侧 `train/real_env_2d_v3.py` 是 11 通道 / 8 flags / 动作掩码的唯一权威实现；
-运行时**复用同一份代码**，避免两套实现口径漂移（历史上就因为运行时自建 11 通道
-缺 Ch4/Ch5/Ch7、把连接点当墙，导致真机原地徘徊）。
-"""
+"""运行时与训练环境的观测适配层（单一实现来源）。"""
 from __future__ import annotations
 
 import importlib.util
@@ -16,7 +10,6 @@ import numpy as np
 
 _TRAIN_ENV = Path(__file__).resolve().parents[1] / "train" / "md" / "common" / "real_env_2d_v3.py"
 _MOD_NAME = "stardew_md_env_v3_shared"
-
 
 def _load_train_env():
     mod = sys.modules.get(_MOD_NAME)
@@ -30,7 +23,6 @@ def _load_train_env():
     spec.loader.exec_module(mod)
     return mod
 
-
 _ENV = _load_train_env()
 
 RealMapV3 = _ENV.RealMapV3
@@ -43,7 +35,6 @@ project_lookahead_waypoint = _ENV.project_lookahead_waypoint
 astar_path = _ENV.astar_path
 DIRS = _ENV.DIRS
 WINDOW_SIZE = 21
-
 
 def crop_window(full: np.ndarray, x: int, y: int, size: int = WINDOW_SIZE) -> np.ndarray:
     """与训练环境完全一致的 21×21 自我中心裁剪（越界补 0）。"""
@@ -61,7 +52,6 @@ def crop_window(full: np.ndarray, x: int, y: int, size: int = WINDOW_SIZE) -> np
         oy0 = y0 - (y - half)
         out[:, oy0:oy0 + (y1 - y0), ox0:ox0 + (x1 - x0)] = full[:, y0:y1, x0:x1]
     return out
-
 
 def observe(map_obj: "RealMapV3", player: Tuple[int, int], goal: Tuple[int, int],
             waypoint: Optional[Tuple[int, int]], intended_portals, hazard_portals,

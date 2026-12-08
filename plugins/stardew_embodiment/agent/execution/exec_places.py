@@ -1,4 +1,3 @@
-# -*- coding: utf-8 -*-
 """执行器地点/实体 mixin：箱子、发货箱、矿洞入口、宠物实时位置。"""
 from __future__ import annotations
 
@@ -10,11 +9,7 @@ from .exec_types import ExecResult, ProgressFn
 class ExecutorPlacesMixin:
     def interact_at(self, tile: Tuple[int, int], result: "ExecResult",
                     progress: Optional[ProgressFn] = None) -> bool:
-        """通用地图 Action 落地：走到真实邻格，再让 Mod 调游戏自己的 checkAction。
-
-        商店/邮件/电视/矿车/垃圾桶/背包升级等 136 个 Action 前缀都走这一个入口；
-        打开菜单后由 controller 的 UI 层处理，不在 executor 里猜界面。
-        """
+        """通用地图 Action 落地：走到真实邻格，再让 Mod 调游戏自己的 checkAction。"""
         map_name = self._map(self._meta())
         stand = self._adjacent_stand(map_name, tile)
         if stand is None:
@@ -54,7 +49,6 @@ class ExecutorPlacesMixin:
                     bin_tile = None
                 break
         if bin_tile is None:
-            # 发货箱在 Mod 眼里是 Building；实时数据没有就退回对象名里找
             for obj in payload.get("objects") or []:
                 if "shipping" in str(obj.get("name") or "").lower():
                     bin_tile = (int(obj.get("x")), int(obj.get("y")))
@@ -76,15 +70,11 @@ class ExecutorPlacesMixin:
 
     def _ensure_at_mine_entrance(self, result: "ExecResult", progress: Optional[ProgressFn] = None,
                                  start_level: Any = None) -> bool:
-        """确保人已经在矿洞入口（Mine）的真实动作格旁边；全程 MD 驱动。
-
-        真实入口不是回 Mountain 的 Warp（那是出口），而是 tile_properties 里
-        Action=Mine / Mine <id> 的动作格；电梯是 Action=MineElevator。
-        """
+        """确保人已经在矿洞入口（Mine）的真实动作格旁边；全程 MD 驱动。"""
         meta = self._meta()
         cur = self._map(meta)
         if cur.startswith(("UndergroundMine", "MineShaft")):
-            return True  # 已经在矿洞里
+            return True
         if cur != "Mine":
             if progress:
                 progress("先去矿洞入口（Mine）")
@@ -100,10 +90,9 @@ class ExecutorPlacesMixin:
         if self.world is not None:
             try:
                 actions = self.world.tile_properties("Mine", "Action")
-            except Exception:  # noqa: BLE001
+            except Exception:
                 actions = []
         if not actions:
-            # 静态数据缺失时退回实时地图
             try:
                 payload = self.rest.location("Mine") or {}
             except StardewRestError:
@@ -174,7 +163,10 @@ class ExecutorPlacesMixin:
                 if str(p.get("name") or "") == name or str(p.get("display") or "") == name:
                     chosen = p
                     break
-        chosen = chosen or pets[0]
+            if chosen is None:
+                return None
+        else:
+            chosen = pets[0]
         pos = chosen.get("position") or chosen.get("pos") or []
         if len(pos) != 2:
             return None

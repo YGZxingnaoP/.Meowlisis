@@ -1,13 +1,14 @@
-# -*- coding: utf-8 -*-
 """规划 mixin：状态简报、主 LLM 宏计划请求/校验/兜底、时间窗、接地描述与升级。"""
 from __future__ import annotations
 
+import concurrent.futures
 import json
 import time
 from typing import Any, Dict, List, Optional
 
 from ..executor_v2 import ExecResult
 from ..game_clock import clock_minutes, parse_window, time_brief
+from ..grounding.wt_taxonomy import VALID_TARGET_KINDS
 from ..rest_client import StardewRestError
 from ..schemas_v2 import (
     MacroPlanResponse,
@@ -19,13 +20,17 @@ from ..schemas_v2 import (
 from .affordances import build_capabilities, build_opportunities
 from .ctl_base import MINE_INTERIOR_RE
 
+MAIN_LLM_TIMEOUT_SEC = 45.0
+TARGET_KIND_ENUM = "|".join(sorted(VALID_TARGET_KINDS))
 
 class ControlPlanningMixin:
     def _state_brief(self) -> Dict[str, Any]:
+        """构建主 LLM 的状态简报（含真实错误清单）。"""
         try:
             state = self.rest.state()
         except StardewRestError as exc:
-            return {"connected": False, "reason": str(exc)}
+            return {"connected": False, "reason": str(exc), "errors": [f"读取游戏状态失败：{exc}"]}
+        errors: List[str] = []
         meta = state.get("meta") or {}
         game = meta.get("game") or {}
         player = meta.get("player") or {}
@@ -49,8 +54,8 @@ class ControlPlanningMixin:
                         s["seed_price"] = info.get("seed_price")
                         s["sell_price"] = info.get("sell_price")
                 farm_brief["plots"] = self.world.farm_plots("Farm")[:6]
-            except Exception:  # noqa: BLE001
-                pass
+            except Exception as exc:
+                errors.append(f"farm_brief 读取失败：{type(exc).__name__}: {exc}")
         machines: List[Dict[str, Any]] = []
         action_tiles: List[Dict[str, Any]] = []
         furniture: List[Dict[str, Any]] = []
@@ -58,8 +63,6 @@ class ControlPlanningMixin:
             from ..tasks.machine_task import MACHINE_NAMES
 
             cur_loc = str(player.get("location") or "")
-            # 这里只用导出的静态地图数据，绝不为了 brief 去读 /world/location：
-            # 那个接口会让游戏主线程序列化整张 Town（13k tile_properties），周期性卡死。
             payload = (self.world.map_payload(cur_loc) if self.world is not None else {}) or {}
             for o in payload.get("objects") or []:
                 if str(o.get("name") or "") in MACHINE_NAMES:
@@ -77,7 +80,6 @@ class ControlPlanningMixin:
                                          "action": val[:80], "key": key})
                 if len(action_tiles) >= 64:
                     break
-            # 商店/信箱/电视/任务板/矿车/门优先，避免被一屏 Message 挤掉
             hot = ("Buy", "Shop", "Mailbox", "TV", "Quest", "Garbage", "Door", "Warp",
                    "Minecart", "Sleep", "Arcade", "Jukebox", "Backpack")
             action_tiles.sort(key=lambda a: (0 if any(k in a["action"] for k in hot) else 1,
@@ -90,8 +92,8 @@ class ControlPlanningMixin:
                 if not any(k.lower() in name.lower() for k in furniture_names):
                     continue
                 furniture.append({"name": name, "x": f.get("x"), "y": f.get("y")})
-        except Exception:  # noqa: BLE001
-            pass
+        except Exception as exc:
+            errors.append(f"machines/action_tiles 读取失败：{type(exc).__name__}: {exc}")
         npcs = [
             {"name": n.get("name"), "map": n.get("location") or n.get("map"),
              "pos": [n.get("x"), n.get("y")]}
@@ -112,8 +114,8 @@ class ControlPlanningMixin:
         if self.world is not None:
             try:
                 reach = dict(list(self.world.reachable_maps(cur, 2).items())[:10])
-            except Exception:  # noqa: BLE001
-                reach = {}
+            except Exception as exc:
+                errors.append(f"reachable_maps 读取失败：{type(exc).__name__}: {exc}")
         menu = meta.get("menu") or {}
         memory_block: Dict[str, Any] = {}
         if self.memory is not None:
@@ -122,25 +124,25 @@ class ControlPlanningMixin:
                 if callable(fn):
                     try:
                         memory_block[key] = fn(limit=12 if key == "today" else 6)
-                    except Exception:  # noqa: BLE001
+                    except Exception as exc:
+                        errors.append(f"memory.{fn_name} 失败：{type(exc).__name__}: {exc}")
                         memory_block[key] = []
             recall_fn = getattr(self.memory, "recall", None)
             if callable(recall_fn):
+                query = self.live_context.current_goal or self.live_context.current_activity
+                if not query:
+                    query = " ".join(self._recent_activities[-3:]) if getattr(self, "_recent_activities", None) else ""
                 try:
-                    query = self.live_context.current_goal or self.live_context.current_activity
-                    if not query:
-                        query = " ".join(self._recent_activities[-3:]) if getattr(self, "_recent_activities", None) else ""
                     memory_block["summaries"] = recall_fn(query, limit=6)
-                except Exception:  # noqa: BLE001
-                    pass
+                except Exception as exc:
+                    errors.append(f"memory.recall 失败：{type(exc).__name__}: {exc}")
         return {
             "game_day": f"Y{game.get('year')}-{game.get('season')}-{int(game.get('day') or 0):02d} "
                         f"{game.get('day_of_week') or ''}".strip(),
             "game_clock": tb["game_clock"],
-            # 现实时间只用于动作超时/估算；计划一律按游戏刻。
             "real_time_note": tb["real_time_note"],
             "minutes_left_today": tb["minutes_left_today"],
-            "clock": clock_int,  # 兼容面板/旧接口
+            "clock": clock_int,
             "weather": "rain" if game.get("raining") else ("snow" if game.get("snowing") else "sun"),
             "festival": game.get("festival"),
             "location": cur,
@@ -187,26 +189,26 @@ class ControlPlanningMixin:
             "active_step": self.active_step.intent_text if self.active_step else "",
             "interrupted_task": self.interrupted_task,
             "task": self._task_brief(),
+            "last_error": str(getattr(self, "last_error", "") or ""),
+            "errors": errors,
         }
 
     def _build_capabilities(self, inventory, player, machines, action_tiles=None, festival=False,
                             furniture=None, event_up=False):
+        """生成高层能力表。"""
         return build_capabilities(inventory, player, machines, action_tiles, festival, furniture, event_up)
 
     def _build_opportunities(self, brief):
+        """生成可选机会列表。"""
         return build_opportunities(brief)
 
     def _request_macro_plan(self, user_intent: Optional[str] = None, reason: str = "") -> None:
+        """请求主 LLM 宏计划并严格解析。"""
         if not user_intent and self._sticky_user_goal and time.time() - self._sticky_user_ts < 1800:
             user_intent = self._sticky_user_goal
         brief = self._state_brief()
         self.ledger.start_day(str(brief.get("game_day") or self.live_context.day_stamp or ""))
-        # 只有用户明确说“种/播种/开地”才走强制农活；仅仅提到“农场”不触发。
-        if user_intent and any(k in user_intent for k in ("种地", "播种", "种下", "开地", "开一块", "种一")):
-            if self._apply_farm_intent_plan(brief, user_intent):
-                return
         if not self._can_main_llm():
-            # 预算耗尽：不生成静态兜底计划，不替角色做决定；保留现场。
             self.live_context.current_activity = "主 LLM 预算耗尽，保留当前界面/状态"
             self.active_step = None
             return
@@ -215,10 +217,16 @@ class ControlPlanningMixin:
             '{"mode":"macro_plan|wait","thought":"一句心里话","mood":"2-4字",'
             '"plan_steps":[{"step_id":"s1","intent_text":"要做什么","goal_type":'
             '"location_activity|entity_interaction|area_exploration|return_and_rest|capability",'
-            '"target_hint":{"kind":"pet|npc|animal|water_shore|mine|shop|crop|forage|festival|home|exploration|machine",'
+            '"target_hint":{"kind":"' + TARGET_KIND_ENUM + '",'
             '"name":null,"location_hint":"unknown"},"priority":1,"stop_condition":"action_completed","params":null}],'
             '"notes":null}\n'
             "分工：你只决定做什么、做到什么程度；不选工具、不写网格坐标。目的地与动作由本地 WT 解析。\n"
+            "target_hint.kind 必须按意图精确填写，它决定动作族：\n"
+            "  砍树/采木=tree，敲石头=rock，清理杂草树枝=debris，纯逛逛=exploration，采野果=forage，\n"
+            "  钓鱼=water_shore，给水壶灌水=water_source，种地/浇水/收获=crop，摸宠物=pet/animal，\n"
+            "  找 NPC 说话=npc，下矿=mine，卖货出货=shipping_bin，存箱子/整理背包=chest，\n"
+            "  收机器/用机器=machine，看电视=tv，去商店=shop，参加节日=festival，回家睡觉=home。\n"
+            "严禁把砍树写成 exploration，严禁把灌水写成 water_shore（那是钓鱼）。\n"
             "决策顺序：1) 有 user_intent 只做它，缺前提最多补 1 步前置；2) 没有就自己决定此刻最值得做的一件事；"
             "3) 确实无事才 wait。\n"
             "从 state 里真实存在的人/宠物/地点/物品自己决定；不要按固定的活动顺序，也不要默认某一种活动。\n"
@@ -226,12 +234,13 @@ class ControlPlanningMixin:
             "recent_activities 里如果同一类活动已经连续多次，考虑换一件不同的事；只是提示，不强制。\n"
             "state.passed_out / knocked_out_notice / survival_notice 非空时，说明上一天被打晕、晕倒或保命跑回家；"
             "系统只给事实，感受和记忆由你自己写进 notes/日记；先确认钱/背包损失，不要当成正常睡醒。\n"
+            "state.errors 非空表示上一轮出现真实错误（WT 拒收/执行失败/LLM 失败），必须针对它调整计划，"
+            "不要假装没发生。\n"
             "capabilities 是高层能力及其前置条件；选能力时输出 goal_type=\"capability\"、"
-            "params={\"capability\":\"upgrade_backpack|upgrade_house|upgrade_tool|buy_animal|sell_items|ship_all|place_item|machine_collect|facility_batch|furniture_interact|festival_join|event_skip|tool_call\"}。"
+            "params={\"capability\":\"upgrade_backpack|upgrade_house|upgrade_tool|buy_animal|sell_items|ship_all|"
+            "place_item|machine_collect|facility_batch|furniture_interact|festival_join|event_skip\"}。"
             "available=false 时先按 blocked_reason 补前置，不要硬做。\n"
             "价格/材料没有现成数据时自己估、自己记在 notes；猜错就按游戏失败结果自己承担、自己改。\n"
-            "tool_call 是通用逃生口：params={\"capability\":\"tool_call\",\"tool\":\"buy_animal\",\"args\":{...}}，"
-            "只在没有专门 capability 时用，args 必须符合该工具参数。\n"
             "时间：state.game_clock 是游戏刻 HH:MM；现实换算见 real_time_note。要限时就把 stop_condition 写成 "
             "'by 17:00'（游戏刻），本地会做可行性检查。\n"
             "params 只在需要时写：\n"
@@ -241,8 +250,6 @@ class ControlPlanningMixin:
             "\"ops\":[\"clear\",\"till\",\"plant\"]}}；地块从 state.farm.plots 选，宽高按种子数决定，别把田开小。\n"
             "- 机器：{\"machine\":{}} 收产物；{\"machine\":{\"item\":\"铜矿石\"}} 给空机器放料。"
             "按 state.machines 的数量决定值不值得去。\n"
-            "- 任意地图交互：{\"interact_tile\":{\"x\":7,\"y\":18}}；从 state.action_tiles 里选，"
-            "用于信箱/电视/任务板/矿车/垃圾桶/背包升级柜台等。\n"
             "notes：你自己记的短记（价格猜测、升级结论等），可错；按之后的对话框/失败结果自己改，≤200字。\n"
             "界面：Dialogue 的每一页原文/选项都必须先看 state.last_dialogue 和 dialogue_transcript；"
             "无选项剧情也要由你决定继续，不许把对话当背景跳过。\n"
@@ -255,27 +262,23 @@ class ControlPlanningMixin:
             "user_intent": user_intent or "",
             "interrupt_reason": reason,
             "recent_results": [r for r in [self.last_result.to_dict() if self.last_result else None] if r],
-            # 最近做过的事（供模型判断别重复）
             "recent_activities": list(getattr(self, "_recent_activities", []))[-8:],
         }
         messages = [{"role": "system", "content": system},
                     {"role": "user", "content": json.dumps(user, ensure_ascii=False)}]
+        approx_prompt = (len(str(system)) + len(json.dumps(user, ensure_ascii=False))) // 2
         try:
-            raw = self.llm_chat_fn(messages)
-            # 空返回（偶发：completion=1 token、raw 长度 0）→ 立刻重试一次，别直接掉进兜底计划
-            if not str(raw or "").strip():
-                self._set_progress("主 LLM 返回空内容，重试一次")
-                raw = self.llm_chat_fn(messages)
-        except Exception as exc:  # noqa: BLE001
-            self.last_error = f"主 LLM 调用失败：{exc}"
+            raw = self._call_main_llm(messages)
+        except Exception as exc:
+            self.last_error = f"主 LLM 调用失败：{type(exc).__name__}: {exc}"
             self.live_context.current_activity = "主 LLM 调用失败，保留现场，不本地兜底"
+            self._idle_until = time.time() + 60.0
+            self.ledger.record_main_llm(approx_prompt, 0)
             self.active_step = None
             return
-        resp, errors = parse_strict_macro_response(str(raw), audit=self.audit, context_tag="macro_plan")
-        approx_prompt = (len(str(system)) + len(json.dumps(user, ensure_ascii=False))) // 2
         self.ledger.record_main_llm(approx_prompt, len(str(raw)) // 2)
-        if resp is None and self.llm_chat_fn is not None:
-            # 把不合规原因回传，要求它按 schema 重写一次（这是校验反馈，不是猜动作）
+        resp, errors = parse_strict_macro_response(str(raw), audit=self.audit, context_tag="macro_plan")
+        if resp is None:
             fix_msgs = messages + [
                 {"role": "assistant", "content": str(raw)[:1200]},
                 {"role": "user", "content": "上面这份 JSON 不合规："
@@ -283,17 +286,20 @@ class ControlPlanningMixin:
                                             + "。请严格按 schema 重新输出完整 JSON（不要解释）。"},
             ]
             try:
-                raw2 = self.llm_chat_fn(fix_msgs)
-            except Exception:  # noqa: BLE001
-                raw2 = ""
-            if str(raw2 or "").strip():
-                resp2, errors2 = parse_strict_macro_response(str(raw2), audit=self.audit,
-                                                             context_tag="macro_plan_retry")
-                self.ledger.record_main_llm(approx_prompt, len(str(raw2)) // 2)
-                if resp2 is not None:
-                    self._apply_macro(resp2)
-                    return
-                errors = errors2 or errors
+                raw2 = self._call_main_llm(fix_msgs)
+            except Exception as exc:
+                self.last_error = f"主 LLM 重写调用失败：{type(exc).__name__}: {exc}"
+                self.live_context.current_activity = "主 LLM 重写失败，保留现场"
+                self._idle_until = time.time() + 60.0
+                self.active_step = None
+                return
+            self.ledger.record_main_llm(approx_prompt, len(str(raw2)) // 2)
+            resp2, errors2 = parse_strict_macro_response(str(raw2), audit=self.audit,
+                                                         context_tag="macro_plan_retry")
+            if resp2 is not None:
+                self._apply_macro(resp2)
+                return
+            errors = errors2 or errors
         if resp is None:
             self.last_error = f"主 LLM 输出不合规：{errors[:2]}"
             self.live_context.current_activity = "主 LLM 输出不合规，保留现场，不本地兜底"
@@ -301,66 +307,42 @@ class ControlPlanningMixin:
             return
         self._apply_macro(resp)
 
+    def _call_main_llm(self, messages: List[Dict[str, str]]) -> str:
+        """唯一主 LLM 出口：45s 硬超时 + 空 content 显式报错（禁止静默重试掩盖）。"""
+        if self.llm_chat_fn is None:
+            raise RuntimeError("主 LLM 未装配")
+        with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
+            future = pool.submit(self.llm_chat_fn, messages)
+            try:
+                raw = future.result(timeout=MAIN_LLM_TIMEOUT_SEC)
+            except concurrent.futures.TimeoutError as exc:
+                raise TimeoutError(f"主 LLM 调用超过 {MAIN_LLM_TIMEOUT_SEC:.0f}s 硬超时") from exc
+        text = str(raw or "")
+        if not text.strip():
+            raise RuntimeError("主 LLM 返回空 content（疑似 reasoning 耗尽）")
+        return text
+
     def _apply_macro(self, resp: MacroPlanResponse) -> None:
-        try:
-            hist = getattr(self, "_recent_activities", [])
-            for st in (resp.plan_steps or []):
-                hist.append(f"{(st.target_hint.kind if st.target_hint else '')}:{st.intent_text}"[:80])
-            self._recent_activities = hist[-20:]
-        except Exception:  # noqa: BLE001
-            pass
+        """应用合法宏计划到队列与记忆。"""
+        hist = list(getattr(self, "_recent_activities", []))
+        for st in (resp.plan_steps or []):
+            hist.append(f"{(st.target_hint.kind if st.target_hint else '')}:{st.intent_text}"[:80])
+        self._recent_activities = hist[-20:]
         self.macro = resp
         self.plan_epoch += 1
         self.macro_queue = [s for s in resp.plan_steps if s.status == "pending"]
         self.active_step = None
         self._last_task_brief = {}
         self._window_miss_count = 0
-        if resp.todos and self.memory is not None:
-            try:
-                self.memory.apply_todo_ops(resp.todos)
-            except Exception:  # noqa: BLE001
-                pass
         if getattr(resp, "notes", None) and self.memory is not None:
-            try:
-                self.memory.set_note(str(resp.notes))
-            except Exception:  # noqa: BLE001
-                pass
-        self.live_context.current_thought = resp.thought or self.live_context.current_thought
-        self.live_context.current_mood = resp.mood or self.live_context.current_mood
+            self.memory.set_note(str(resp.notes))
+        self.live_context.current_thought = resp.thought
+        self.live_context.current_mood = resp.mood
         if resp.mode == "wait" or not self.macro_queue:
             self.live_context.current_activity = "暂时没有新计划，先发会儿呆"
 
-    def _apply_farm_intent_plan(self, brief: Dict[str, Any], intent: str) -> bool:
-        import re as _re
-        m = _re.search(r"(\d{1,2})\s*[x×]\s*(\d{1,2})", intent)
-        width, height = (int(m.group(1)), int(m.group(2))) if m else (5, 6)
-        width, height = max(1, min(10, width)), max(1, min(10, height))
-        seeds = list(brief.get("seeds") or [])
-        steps: List[MacroPlanStep] = []
-        if not seeds:
-            steps.append(MacroPlanStep(
-                step_id="farm_shop", intent_text="去杂货店买当季种子",
-                goal_type="location_activity",
-                target_hint=TargetHint(kind="shop", name=None, location_hint="SeedShop"),
-                priority=1, stop_condition="action_completed",
-            ))
-        steps.append(MacroPlanStep(
-            step_id="farm_plant", intent_text=f"在农场开 {width}x{height} 地并播种",
-            goal_type="location_activity",
-            target_hint=TargetHint(kind="crop", name=None, location_hint="Farm"),
-            priority=2, stop_condition="by 20:00",
-            params={"farm": {"width": width, "height": height, "seed": "",
-                            "ops": ["clear", "till", "plant"]}},
-        ))
-        resp = MacroPlanResponse(
-            mode="macro_plan",
-            thought=f"主人要种 {width}x{height}；{'先买种子，' if not seeds else ''}再开地播种",
-            mood="务实", plan_steps=steps,
-        )
-        self._apply_macro(resp)
-        return True
-
     def _replan(self, reason: str = "", user_intent: Optional[str] = None) -> None:
+        """清空当前计划并重新请求。"""
         self._cancel_task()
         self.plan_epoch += 1
         self.macro = None
@@ -374,7 +356,7 @@ class ControlPlanningMixin:
         if not win:
             return True
         if str(getattr(step, "goal_type", "")) == "return_and_rest":
-            return True  # 回家/睡觉是保命动作，晚到也要做
+            return True
         now = self._current_clock_int()
         left = clock_minutes(win[1]) - clock_minutes(now)
         if left < 10:
@@ -389,6 +371,7 @@ class ControlPlanningMixin:
         return True
 
     def _describe_grounding(self, wt_out: Any) -> str:
+        """把 WT 四态结果翻译成一句活动描述。"""
         mode = str(wt_out.destination_resolution_mode)
         dest = wt_out.destination.map_name
         prim = wt_out.arrival_action.primitive_cmd
@@ -400,11 +383,11 @@ class ControlPlanningMixin:
         }.get(mode, f"{mode} -> {dest} {prim}")
 
     def _escalate(self, result: ExecResult) -> None:
+        """把失败交回主 LLM 重规划。"""
         key = f"{result.mode}:{result.escalation_reason or result.message}"[:200]
         now = time.time()
         self.live_context.current_activity = f"需要主 LLM 接管：{result.escalation_reason or result.message}"
         if self.llm_chat_fn is None:
-            # 没有主 LLM 时不能把同一步无限重跑：清空当前步并冷却，等人工/下次有 LLM 再规划
             self.active_step = None
             self.macro_queue.clear()
             self._escalate_until = now + 30.0
@@ -412,7 +395,7 @@ class ControlPlanningMixin:
             if self.memory is not None:
                 try:
                     self.memory.add_short_term(f"执行受阻：{key}"[:200], source="stardew_v2")
-                except Exception:  # noqa: BLE001
+                except Exception:
                     pass
             return
         if key == self._last_escalation and now < self._escalate_until:
@@ -423,9 +406,8 @@ class ControlPlanningMixin:
         if self.memory is not None:
             try:
                 self.memory.add_short_term(f"执行受阻：{key}"[:200], source="stardew_v2")
-            except Exception:  # noqa: BLE001
+            except Exception:
                 pass
         detail = str(getattr(result, "message", "") or "").strip()
         reason = f"escalate:{key}" + (f"；具体失败：{detail[:160]}" if detail else "")
-        # 升级时必须保留当前任务意图，否则 LLM 会把“去找潘妮”丢掉、改回下矿。
         self._request_macro_plan(user_intent=self._sticky_user_goal or self._current_step_intent or None, reason=reason)

@@ -1,4 +1,3 @@
-# -*- coding: utf-8 -*-
 """旧路径兼容 shim：真实世界索引已拆分到 agent/perception/，此处仅 re-export。"""
 from __future__ import annotations
 

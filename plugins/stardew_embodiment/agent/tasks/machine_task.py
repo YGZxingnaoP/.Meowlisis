@@ -1,8 +1,4 @@
-# -*- coding: utf-8 -*-
-"""机器批处理：扫描当前地图的机器，逐个 MD 走过去交互收产物。
-
-不在 Python 里猜配方；机器放料/取产物由游戏自己的 checkAction 决定。
-"""
+"""机器批处理：扫描当前地图的机器，逐个 MD 走过去交互收产物。"""
 from __future__ import annotations
 
 import time
@@ -14,7 +10,6 @@ from ..executor_v2 import StardewExecutorV2
 from ..rest_client import StardewRestClient, StardewRestError
 from ..world_data import WorldData
 
-# Data/Machines 的 39 个机器（英文名，和 /world/location 的 objects.name 对齐）
 MACHINE_NAMES = {
     "Bone Mill", "Cask", "Charcoal Kiln", "Loom", "Furnace", "Deconstructor", "Keg",
     "Preserves Jar", "Cheese Press", "Recycling Machine", "Mayonnaise Machine",
@@ -25,7 +20,6 @@ MACHINE_NAMES = {
     "Auto-Grabber", "Auto-Petter", "Mushroom Box", "Mini-Shipping Bin", "Coffee Maker",
     "Fish Smoker", "Bait And Tackle", "Heavy Furnace", "Anvil",
 }
-
 
 @dataclass
 class MachineTask:
@@ -42,7 +36,7 @@ class MachineTask:
         if callable(self.progress):
             try:
                 self.progress(str(text)[:160])
-            except Exception:  # noqa: BLE001
+            except Exception:
                 pass
 
     def _machines(self) -> List[Dict[str, Any]]:

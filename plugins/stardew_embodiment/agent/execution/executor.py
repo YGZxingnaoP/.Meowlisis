@@ -1,12 +1,4 @@
-# -*- coding: utf-8 -*-
-"""v2 执行器：把 WorldTranslator v2 的四态接地结果落到真实的 52 个 Mod 原语上。
-
-职责边界：
-- 只做"去 → 走到 → 到达后简单原语"，不擅自处理对话/商店/节日菜单；
-- 遇到复杂界面、缺前提、全部候选落空 -> 立即返回 needs_escalation，交主 LLM；
-- 单图移动优先用 MD v3（若注入），否则用 Mod 自带 A*（move_to / travel_to）；
-- 所有坐标/地点名都来自 WT 输出（本身已过真实索引校验），不在这里造坐标。
-"""
+"""v2 执行器：把 WorldTranslator v2 的四态接地结果落到真实的 52 个 Mod 原语上。"""
 from __future__ import annotations
 
 import time
@@ -55,7 +47,6 @@ class StardewExecutorV2(ExecutorBaseMixin, ExecutorPrimitivesMixin, ExecutorPlac
             result.ok = True
             return finish()
 
-        # 节日现场不是普通地图：必须走 festival enter，进去后立刻交主 LLM 选活动
         if str(wt.destination.area_type) == "festival_grounds":
             if progress:
                 progress("进入节日现场")
@@ -79,7 +70,6 @@ class StardewExecutorV2(ExecutorBaseMixin, ExecutorPrimitivesMixin, ExecutorPlac
         entity_name = entity_name or str(wt.arrival_action.primitive_args.get("target_name") or "")
         kind = "pet" if str(wt.arrival_action.primitive_cmd) == "pet_animal" else "npc"
 
-        # 搜索巡检：按真实候选顺序逐图找，命中即追踪 + 原语
         if wt.destination_resolution_mode == "search_candidates_unknown_location":
             cands: List[Dict[str, Any]] = [{"map_name": dest_map, "target_tile": tile}]
             cands += [{"map_name": c.map_name, "target_tile": c.target_tile} for c in wt.destination.search_candidates]
@@ -107,7 +97,6 @@ class StardewExecutorV2(ExecutorBaseMixin, ExecutorPrimitivesMixin, ExecutorPlac
             result.ok = True
             return finish()
 
-        # 纯到达步骤（WT 没给动作，但目的地是另一张图）：执行器负责走过去即可
         if (str(wt.arrival_action.primitive_cmd) in ("none", "")
                 and dest_map and dest_map != self._map(self._meta())):
             if progress:
@@ -132,9 +121,6 @@ class StardewExecutorV2(ExecutorBaseMixin, ExecutorPrimitivesMixin, ExecutorPlac
             self._apply_owner(wt, result)
             return finish()
 
-        # 宠物/动物：WT 常常只给"摸摸它"而不给坐标 → 用实时宠物索引补上坐标，
-        # 由 MoveDecision 走到它旁边，再发 interact（否则 Mod 会因缺 x,y 直接拒绝）。
-        # 宠物/动物会走动：滚动重读实时位置，贴近到相邻格再交互（最多 3 轮）
         if kind in ("pet", "animal") and wt.arrival_action.primitive_cmd in ("pet_animal", "interact", "collect_forage"):
             for round_i in range(3):
                 pet = self._live_pet(entity_name)
@@ -151,7 +137,6 @@ class StardewExecutorV2(ExecutorBaseMixin, ExecutorPrimitivesMixin, ExecutorPlac
                     progress(f"宠物实时位置 {pet_map}{ptile}（第 {round_i+1} 轮）")
                 me0 = self._pos(self._meta())
                 if abs(ptile[0] - me0[0]) + abs(ptile[1] - me0[1]) > 1:
-                    # 走到"它旁边可站的一格"，不要往宠物身上走（宠物占格，MD 会走不过去）
                     stand = self._adjacent_stand(self._map(self._meta()), ptile)
                     if not stand:
                         if progress:
@@ -189,10 +174,8 @@ class StardewExecutorV2(ExecutorBaseMixin, ExecutorPrimitivesMixin, ExecutorPlac
                     progress(f"宠物实时位置 {pet_map}{tile}")
 
         if wt.arrival_action.primitive_cmd == "fish" and not tile:
-            # WT 只给“水边”没给站位：先问游戏实时 fishing_spots，MD 走到真实岸点再抛竿。
             tile = self._repair_fish_tile(dest_map or self._map(meta), self._pos(meta), progress)
         if tile and wt.move_strategy in ("move_to_tile", "cross_map_then_act", "move_to_area"):
-            # 钓点来自数据导出，实时地图上可能不可站：先按「实时可站 + 可达」重选
             if wt.arrival_action.primitive_cmd == "fish":
                 tile = self._repair_fish_tile(dest_map or self._map(meta), tile, progress) or tile
             if not self._walk_to(tile, result, progress):

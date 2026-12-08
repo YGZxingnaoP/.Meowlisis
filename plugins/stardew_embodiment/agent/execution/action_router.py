@@ -1,10 +1,4 @@
-# -*- coding: utf-8 -*-
-"""地图 Action/TouchAction 的本地路由。
-
-不按 136 个前缀写 136 个分支：只把前缀分成 4 类，真正落地统一走
-`interact`（由 Mod 调游戏自己的 checkAction）或 travel/UI 后处理。
-未知前缀也走 generic_interact，不会静默丢弃。
-"""
+"""地图 Action/TouchAction 的本地路由。"""
 from __future__ import annotations
 
 TRAVEL_PREFIXES = {
@@ -33,7 +27,6 @@ UI_PREFIXES = {
     "ElliottPiano", "ElliottBook", "Bobbers", "EmilyRoomObject", "MayorFridge",
     "LedgerBook", "DivorceBook", "LostAndFound", "Theater_Poster", "QiCat",
 }
-
 
 def classify_action(prefix: str) -> str:
     """返回 travel|shop|ui|generic_interact。"""

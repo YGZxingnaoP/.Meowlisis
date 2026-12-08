@@ -1,7 +1,7 @@
-# -*- coding: utf-8 -*-
 """界面 mixin：对白批量推进、复杂界面决策、卡死强清与上下文留档。"""
 from __future__ import annotations
 
+import concurrent.futures
 import json
 import time
 from typing import Any, Dict, List
@@ -10,9 +10,12 @@ from ..rest_client import StardewRestError
 
 from .ctl_base import COMPLEX_UI_TOOLS, UI_TOOL_ALIASES
 
+UI_LLM_TIMEOUT_SEC = 45.0
+UI_DECISION_TIMEOUT_SEC = 15.0
 
 class ControlUIMixin:
     def _handle_ui(self, menu: Dict[str, Any], meta: Dict[str, Any]) -> Dict[str, Any]:
+        """处理当前游戏界面：优先交主 LLM 决策。"""
         ui_type = str(menu.get("type") or "")
         seq = int(menu.get("menu_seq") or 0)
         self.live_context.current_activity = f"正在处理界面：{ui_type}"
@@ -23,7 +26,6 @@ class ControlUIMixin:
                 if not self._dialogue_transcript or self._dialogue_transcript[-1] != text:
                     self._dialogue_transcript.append(text)
                 self._last_dialogue = text
-        # 每个界面先留全文：菜单关闭后 last_ui 仍能让 LLM 看到交易/信件/新内容原文。
         self._last_ui = {
             "type": ui_type,
             "text": str(menu.get("text") or "")[:8000],
@@ -39,9 +41,8 @@ class ControlUIMixin:
             return {"ui": ui_type, "waiting": True, "reason": "same_menu_seq"}
         self._ui_wait_count = 0
         if self.llm_chat_fn is None:
-            return {"ui": ui_type, "escalated": False, "reason": "无主 LLM，界面挂起"}
+            raise RuntimeError("界面需要主 LLM 决策但没有主 LLM：禁止本地代选/代关")
 
-        # 无选项剧情：本地只“翻页收集全文”，不做选择、不关闭；有选项立即交 LLM。
         if ui_type == "Dialogue" and not menu.get("is_question") and not menu.get("options"):
             menu, transcript = self._collect_dialogue(menu)
             self._dialogue_transcript = list(transcript)[-80:]
@@ -58,15 +59,7 @@ class ControlUIMixin:
 
         actions = self._decide_ui(menu, ui_type)
         if not actions:
-            # ShippingMenu 只有确认（没有选择），LLM 超时/空输出时允许安全确认；
-            # 其它菜单仍保留现场，不自动选 0/关闭。
-            if ui_type == "ShippingMenu":
-                try:
-                    ack = self.rest.command("close_menu", {}, timeout=60.0)
-                except StardewRestError as exc:
-                    return {"ui": ui_type, "error": str(exc)}
-                return {"ui": ui_type, "action": "close_menu", "ack": ack,
-                        "menu_text": str(menu.get("text") or "")[:4000]}
+            self.last_error = f"界面 {ui_type} 未能从主 LLM 得到可执行动作，保留现场"
             return {"ui": ui_type, "error": "LLM 没有给出可执行动作，界面保持原样",
                     "menu_text": str(menu.get("text") or "")[:4000],
                     "options": list(menu.get("options") or [])[:12]}
@@ -146,13 +139,9 @@ class ControlUIMixin:
                     f"界面 {ui_type} 卡住：{str(menu.get('text') or '')[:80]}；选项 {'/'.join(map(str, (menu.get('options') or [])[:4]))}",
                     importance=2, clock=self.live_context.clock, location=self.live_context.location,
                 )
-            except Exception:  # noqa: BLE001
-                pass
-        # 最后一次：把失败动作和完整内容一起给 LLM，要求 close_menu 或可执行动作
-        try:
-            actions = self._decide_ui(menu, ui_type, last_chance=True)
-        except Exception:  # noqa: BLE001
-            actions = []
+            except Exception as exc:
+                self.last_error = f"记录 ui_stuck 失败：{type(exc).__name__}: {exc}"
+        actions = self._decide_ui(menu, ui_type, last_chance=True)
         for act in actions[:3]:
             cmd = str(act.get("cmd") or "").strip()
             args = dict(act.get("args") or {})
@@ -169,12 +158,12 @@ class ControlUIMixin:
                 self._ui_last_text = str(menu.get("text") or "")
                 self._ui_wait_count = 0
                 return {"ui": ui_type, "actions": [{"cmd": cmd, "args": args, "ok": True, "last_chance": True}]}
-        # 不再 force_clear：界面卡住就保留现场，把完整内容/失败动作交给上层。
         self._ui_wait_count = 0
         return {"ui": ui_type, "stuck": True, "reason": "menu_stuck_no_safe_action",
                 "last_ui": self._last_ui}
 
     def _decide_ui(self, menu: Dict[str, Any], ui_type: str, last_chance: bool = False) -> List[Dict[str, Any]]:
+        """调用主 LLM 决定界面动作，失败返回空并由上层保留现场。"""
         if self.llm_chat_fn is None or not self._can_main_llm():
             return []
         state = self._state_brief()
@@ -220,16 +209,31 @@ class ControlUIMixin:
                 "transcript": list(getattr(self, "_dialogue_transcript", []))[-80:]}
         messages = [{"role": "system", "content": system},
                     {"role": "user", "content": json.dumps(user, ensure_ascii=False)}]
+        timeout = UI_DECISION_TIMEOUT_SEC if menu.get("type") == "ShippingMenu" else UI_LLM_TIMEOUT_SEC
         try:
-            raw = self.llm_chat_fn(messages)
-        except Exception as exc:  # noqa: BLE001
-            self.last_error = f"界面决策 LLM 失败：{exc}"
+            with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
+                future = pool.submit(self.llm_chat_fn, messages)
+                raw = future.result(timeout=timeout)
+        except concurrent.futures.TimeoutError:
+            self.last_error = f"界面决策 LLM 超过 {timeout:.0f}s 硬超时"
+            self.audit.record("ui_decision", f"<timeout {timeout}s>", False, ["timeout"], str(menu.get("menu_seq") or ""))
+            return []
+        except Exception as exc:
+            self.last_error = f"界面决策 LLM 失败：{type(exc).__name__}: {exc}"
+            self.audit.record("ui_decision", f"<error {exc}>", False, [str(exc)], str(menu.get("menu_seq") or ""))
             return []
         approx = (len(system) + len(json.dumps(user, ensure_ascii=False))) // 2
-        self.ledger.record_main_llm(approx, max(1, len(str(raw or "")) // 2))
+        if not str(raw or "").strip():
+            self.last_error = "界面决策 LLM 返回空 content（疑似 reasoning 耗尽）"
+            self.audit.record("ui_decision", "", False, ["empty content"], str(menu.get("menu_seq") or ""))
+            self.ledger.record_main_llm(approx, 0)
+            return []
+        self.ledger.record_main_llm(approx, len(str(raw)) // 2)
         try:
-            data = json.loads(str(raw or "").strip())
-        except Exception:
+            data = json.loads(str(raw).strip())
+        except Exception as exc:
+            self.last_error = f"界面决策输出不是合法 JSON：{type(exc).__name__}: {exc}"
+            self.audit.record("ui_decision", str(raw), False, [str(exc)], str(menu.get("menu_seq") or ""))
             return []
         if not isinstance(data, dict):
             return []
@@ -241,19 +245,32 @@ class ControlUIMixin:
         if not isinstance(raw_actions, list):
             return []
         out: List[Dict[str, Any]] = []
+        invalid: List[str] = []
         for act in raw_actions:
             if not isinstance(act, dict):
                 continue
             cmd = UI_TOOL_ALIASES.get(str(act.get("cmd") or "").strip(), str(act.get("cmd") or "").strip())
             if cmd not in COMPLEX_UI_TOOLS and cmd != "open_shop":
+                invalid.append(cmd)
                 continue
             args = dict(act.get("args") or {})
             if cmd == "dialogue" and menu.get("options"):
-                try:
-                    choice = int(args.get("choice") or 0)
-                except (TypeError, ValueError):
-                    choice = 0
                 n = len(menu.get("options") or [])
-                args["choice"] = max(0, min(choice, max(0, n - 1)))
+                if "choice" not in args:
+                    self.last_error = "界面选择题缺少 choice：拒绝用 0 代选"
+                    self.audit.record("ui_decision", str(raw), False, ["missing choice"], str(menu.get("menu_seq") or ""))
+                    return []
+                try:
+                    choice = int(args["choice"])
+                except (TypeError, ValueError):
+                    self.last_error = f"界面 choice 非法：{args.get('choice')!r}"
+                    return []
+                if not (0 <= choice < n):
+                    self.last_error = f"界面 choice 越界：{choice}（共 {n} 项）"
+                    return []
+                args["choice"] = choice
             out.append({"cmd": cmd, "args": args})
+        if invalid:
+            self.last_error = f"主 LLM 给出了未知界面指令，已拒绝执行：{invalid}"
+            self.audit.record("ui_decision", str(raw), False, [f"invalid cmd: {invalid}"], str(menu.get("menu_seq") or ""))
         return out

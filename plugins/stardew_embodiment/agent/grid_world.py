@@ -1,8 +1,4 @@
-# -*- coding: utf-8 -*-
-"""真实地图网格：碰撞 / 可交互 / 可破坏代价 / 真实连接点，以及 MD v3 的 11 通道整图与自我中心窗口。
-
-所有格数据来自 Mod 导出的 /world/location（或 datasets/real_world/maps/*.json），不在这里造地图。
-"""
+"""真实地图网格：碰撞 / 可交互 / 可破坏代价 / 真实连接点，以及 MD v3 的 11 通道整图与自我中心窗口。"""
 from __future__ import annotations
 
 import heapq
@@ -13,7 +9,6 @@ import numpy as np
 
 Cell = Tuple[int, int]
 
-# 真实游戏的破坏代价（工具挥动次数近似）：来自物体/地形类型，而不是猜测坐标。
 BREAK_COST: Dict[str, float] = {
     "stone": 1.0,
     "weeds": 1.0,
@@ -24,23 +19,21 @@ BREAK_COST: Dict[str, float] = {
     "boulder": 4.0,
 }
 
-
 def _norm(name: str) -> str:
     return "".join(ch for ch in (name or "").lower() if ch.isalnum())
-
 
 @dataclass
 class MapGrid:
     name: str
     width: int
     height: int
-    passable: np.ndarray            # (H,W) bool 真实可站
-    touch_warp: np.ndarray          # (H,W) bool 踩上去会切图
-    closed_door: np.ndarray         # (H,W) bool
-    interactable: np.ndarray        # (H,W) float32 0/1
-    destructible: np.ndarray        # (H,W) float32 0/1
-    break_cost: np.ndarray          # (H,W) float32 原始代价（未归一）
-    dynamic: np.ndarray             # (H,W) float32 动态实体
+    passable: np.ndarray
+    touch_warp: np.ndarray
+    closed_door: np.ndarray
+    interactable: np.ndarray
+    destructible: np.ndarray
+    break_cost: np.ndarray
+    dynamic: np.ndarray
     portals: Dict[Cell, Dict[str, Any]] = field(default_factory=dict)
 
     def in_bounds(self, x: int, y: int) -> bool:
@@ -63,7 +56,6 @@ class MapGrid:
                 return 1.0 + bc
         return None
 
-    # ---------- 11 通道 ----------
     def build_11ch(self, intended_portals: Iterable[Cell] = (), hazard_portals: Iterable[Cell] = (),
                    visit_heatmap: Optional[np.ndarray] = None) -> np.ndarray:
         ch = np.zeros((11, self.height, self.width), dtype=np.float32)
@@ -101,7 +93,7 @@ class MapGrid:
         if isinstance(goals, tuple) and len(goals) == 2 and isinstance(goals[0], (int, float)):
             goal_list: Sequence[Sequence[int]] = [goals]
         else:
-            goal_list = list(goals)  # type: ignore[arg-type]
+            goal_list = list(goals)
         goal_set: Set[Cell] = {(int(g[0]), int(g[1])) for g in goal_list}
         if not goal_set:
             return None
@@ -168,7 +160,6 @@ class MapGrid:
             if best:
                 return best
         return None
-
 
 def build_grid(payload: Dict[str, Any], name: Optional[str] = None) -> Optional[MapGrid]:
     loc = payload.get("location") if isinstance(payload, dict) and "location" in payload else payload

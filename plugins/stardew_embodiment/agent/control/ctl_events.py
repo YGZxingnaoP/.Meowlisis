@@ -1,4 +1,3 @@
-# -*- coding: utf-8 -*-
 """事件/记忆 mixin：快照刷新、新的一天、事件轮询、睡前总结、主动分享、动作记忆。"""
 from __future__ import annotations
 
@@ -11,9 +10,9 @@ from ..executor_v2 import ExecResult
 from ..rest_client import StardewRestError
 from ..schemas_v2 import MacroPlanStep
 
-
 class ControlEventsMixin:
     def _refresh_snapshot(self, meta: Dict[str, Any]) -> None:
+        """刷新实时快照并在跨天时补写日记。"""
         game = meta.get("game") or {}
         player = meta.get("player") or {}
         c = self.live_context
@@ -37,8 +36,6 @@ class ControlEventsMixin:
             prev_health > 0 and prev_max_health > 0 and prev_health < prev_max_health * 0.4
             and "FarmHouse" in c.location and prev_day and c.day_stamp != prev_day)
         if prev_day and c.day_stamp != prev_day:
-            # 只给事实，不替角色写记忆/日记；由主 LLM 自己决定怎么写。
-            # 睡觉跨天后 time 已经是 06:00，不能再等 >=2400；这里补写“上一天”的日记。
             self._night_summary(day_stamp=prev_day, weather=prev_weather,
                                 location=prev_location, clock=prev_clock)
             self._on_new_day()
@@ -47,10 +44,7 @@ class ControlEventsMixin:
             self._diary_backfill_done = True
             self._backfill_last_diary()
         if self.memory is not None:
-            try:
-                self.memory.start_day(c.day_stamp, c.clock, c.location)
-            except Exception:  # noqa: BLE001
-                pass
+            self.memory.start_day(c.day_stamp, c.clock, c.location)
             if knocked:
                 text = (f"上一天结束时异常：醒来在{c.location}，前一天最后生命 {prev_health}/{prev_max_health}，"
                         "可能被打晕/晕倒后回到农舍；钱和物品可能已损失。")
@@ -79,7 +73,7 @@ class ControlEventsMixin:
             for line in path.read_text(encoding="utf-8").splitlines()[-40:]:
                 try:
                     row = json.loads(line)
-                except Exception:  # noqa: BLE001
+                except Exception:
                     continue
                 text = str(row.get("text") or "").strip()
                 if text:
@@ -90,10 +84,11 @@ class ControlEventsMixin:
             self.memory._today_events = events
             self._night_summary(day_stamp=day, weather="", location="重启前最后一天", clock="")
             self.memory._today_events = old
-        except Exception as exc:  # noqa: BLE001
+        except Exception as exc:
             self.last_error = f"补写日记失败：{exc}"
 
     def _on_new_day(self) -> None:
+        """跨天清理计划与任务状态。"""
         self._cancel_task()
         self.macro = None
         self.macro_queue.clear()
@@ -101,9 +96,11 @@ class ControlEventsMixin:
         self.maybe_emit_proactive_share("day_started", f"新的一天开始了（{self._day_stamp}）")
 
     def _poll_events(self) -> None:
+        """轮询游戏事件并写入记忆。"""
         try:
             events = self.rest.events()
-        except StardewRestError:
+        except StardewRestError as exc:
+            self.last_error = f"事件轮询失败：{exc}"
             return
         for ev in events[-20:]:
             key = (ev.get("seq"), ev.get("ts"), ev.get("event"))
@@ -119,53 +116,57 @@ class ControlEventsMixin:
             elif name in ("LevelUp", "Achievement"):
                 text = f"{name}: {str(data)[:100]}"
                 self.maybe_emit_proactive_share(name, str(data)[:120])
-                if self.memory is not None:
-                    try:
-                        self.memory.add_event(name, text, importance=3,
-                                              clock=self.live_context.clock, location=self.live_context.location)
-                    except Exception:  # noqa: BLE001
-                        pass
+                self.memory.add_event(name, text, importance=3,
+                                      clock=self.live_context.clock, location=self.live_context.location)
         self._seen_event_keys = set(list(self._seen_event_keys)[-200:])
         self._recent_events = self._recent_events[-50:]
 
     def _night_summary(self, day_stamp: Optional[str] = None, weather: Optional[str] = None,
                        location: Optional[str] = None, clock: Optional[str] = None) -> None:
+        """睡前调用主 LLM 写日记与摘要。"""
         if self.memory is None:
             return
-        if not self._can_main_llm():
+        if self.llm_chat_fn is None:
+            self.last_error = "睡前总结需要主 LLM，但当前未装配"
             return
         day = str(day_stamp or self.live_context.day_stamp)
         w = str(weather if weather is not None else self.live_context.weather)
         loc = str(location if location is not None else self.live_context.location)
         clk = str(clock if clock is not None else self.live_context.clock)
-        try:
-            prompt = self.memory.build_night_prompt(day, w, loc, clk)
-            approx = (len(prompt[0].get("content") or "") + len(prompt[1].get("content") or "")) // 2
-            before = self.ledger.main_llm_calls
-            out = self.memory.write_night_summary(day, w, loc, clk, self.llm_chat_fn)
-            if self.llm_chat_fn is not None and self.ledger.main_llm_calls == before:
-                self.ledger.record_main_llm(approx, max(1, len(str(out.get("diary") or "")) // 2))
-            self.live_context.recent_memory_brief = str(out.get("diary") or "")[:200]
-        except Exception as exc:  # noqa: BLE001
-            self.last_error = f"睡前总结失败：{exc}"
+        if day in self.memory.diary_written_days:
+            return
+        if not self._can_main_llm():
+            self._pending_diary_days.append(day)
+            return
+        prompt = self.memory.build_night_prompt(day, w, loc, clk)
+        approx = (len(prompt[0].get("content") or "") + len(prompt[1].get("content") or "")) // 2
+        before = self.ledger.main_llm_calls
+        out = self.memory.write_night_summary(day, w, loc, clk, self.llm_chat_fn)
+        if self.ledger.main_llm_calls == before:
+            self.ledger.record_main_llm(approx, len(str(out.get("diary") or "")) // 2)
+        self.live_context.recent_memory_brief = str(out.get("diary") or "")[:200]
+        if day in self._pending_diary_days:
+            self._pending_diary_days.remove(day)
 
     def maybe_emit_proactive_share(self, kind: str, message: str, force: bool = False) -> bool:
+        """按冷却发送主动分享，送出后才计时。"""
         now = time.time()
         cooldown = float(self.config.get("share_cooldown_sec") or 1800)
         if not force and (now - self._last_share_ts < cooldown or kind == self._last_share_kind):
             return False
-        self._last_share_ts = now
-        self._last_share_kind = kind
         self.live_context.pending_share = message
         self.live_context.pending_share_reason = kind
         if callable(self.on_proactive_share):
-            try:
-                self.on_proactive_share(kind, message)
-            except Exception:  # noqa: BLE001
-                pass
+            self.on_proactive_share(kind, message)
+        else:
+            self.last_error = f"主动分享回调未装配（kind={kind}），消息未送出"
+            return False
+        self._last_share_ts = now
+        self._last_share_kind = kind
         return True
 
     def consume_pending_share(self) -> Optional[str]:
+        """取走一次可分享的小事。"""
         return self.live_context.consume_pending_share()
 
     @property
@@ -173,6 +174,7 @@ class ControlEventsMixin:
         return self.live_context.recent_memory_brief
 
     def _record_action_event(self, step: MacroPlanStep, result: ExecResult) -> None:
+        """把完成的动作写入当日流水。"""
         if self.memory is None:
             return
         kind = str(getattr(step.target_hint, "kind", "") or "")
@@ -192,5 +194,5 @@ class ControlEventsMixin:
                 clock=self.live_context.clock,
                 location=self.live_context.location,
             )
-        except Exception:  # noqa: BLE001
+        except Exception:
             pass

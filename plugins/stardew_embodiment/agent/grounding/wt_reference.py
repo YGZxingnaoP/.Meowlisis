@@ -1,4 +1,3 @@
-# -*- coding: utf-8 -*-
 """确定性四态接地 resolve_reference（训练 gold 与运行时兜底共用同一套真值口径）。"""
 from __future__ import annotations
 
@@ -7,7 +6,6 @@ from typing import Any, Dict, List, Optional
 from ..schemas_v2 import ArrivalActionSpec, DestinationSpec, SearchCandidate, WTOutputV2
 from .wt_schema import _clock_int
 
-
 def _tool_set(ctx: Dict[str, Any]) -> set:
     raw = ctx.get("inventory_tools") or []
     tools = {str(t).lower() for t in raw}
@@ -15,16 +13,11 @@ def _tool_set(ctx: Dict[str, Any]) -> set:
         tools.add("fishing_rod")
     return tools
 
-
 def _has_rod(ctx: Dict[str, Any]) -> bool:
     if ctx.get("has_rod") is not None:
         return bool(ctx.get("has_rod"))
     return any("rod" in t or "鱼竿" in t for t in _tool_set(ctx))
 
-
-# =====================================================================================
-# 确定性四态接地（训练 gold 与运行时兜底共用同一套真值口径）
-# =====================================================================================
 def _out(
     cur_map: str,
     mode: str,
@@ -47,12 +40,12 @@ def _out(
     return WTOutputV2(
         schema_version=2,
         map=cur_map,
-        destination_resolution_mode=mode,  # type: ignore[arg-type]
+        destination_resolution_mode=mode,
         semantic_intent={"intent_type": intent_type, "target": target, "summary": summary},
         destination=dest,
-        move_strategy=strategy,  # type: ignore[arg-type]
+        move_strategy=strategy,
         arrival_action=ArrivalActionSpec(
-            execution_owner=owner,  # type: ignore[arg-type]
+            execution_owner=owner,
             primitive_cmd=primitive,
             primitive_args=dict(args or {}),
             repeat_budget=repeat,
@@ -67,7 +60,6 @@ def _out(
         },
         needs_escalation={"required": bool(needs_escalation), "reason": escalation_reason if needs_escalation else ""},
     )
-
 
 def resolve_reference(wt_input: Dict[str, Any]) -> WTOutputV2:
     """完全确定性的四态接地：只读 wt_input 里的真实索引，不访问网络/文件。"""
@@ -89,8 +81,6 @@ def resolve_reference(wt_input: Dict[str, Any]) -> WTOutputV2:
     location_hint = str(hint.get("location_hint") or "unknown")
     reachable_now = set(brief.get("reachable_maps") or {}) | {cur}
 
-    # ---- 0. 硬前提：编造地点 / 宵禁 / 背包满 / 危险 / 复杂界面 ----
-    # 回家/睡觉是保命动作：location_hint 写 Farm/FarmHouse 都允许，由 home 分支统一接地。
     if (location_hint not in ("", "unknown")
             and location_hint not in reachable_now
             and kind != "home"
@@ -126,7 +116,6 @@ def resolve_reference(wt_input: Dict[str, Any]) -> WTOutputV2:
                     "escalate_main_llm", "none",
                     escalation_reason=f"当前处于复杂界面 {menu_type}，必须由主 LLM 用交互工具决策",
                     needs_escalation=True, notes=[f"menu:{menu_type}"], obstacles=obstacles)
-    # 取名/命名必然走 NamingMenu，本地层绝不擅自填名字
     if any(k in intent for k in ("取名", "起名", "命名", "名字")):
         return _out(cur, "escalate_to_main_llm", "naming", name or kind, intent,
                     DestinationSpec(map_name=cur, area_type="naming_menu"), "none",
@@ -137,7 +126,6 @@ def resolve_reference(wt_input: Dict[str, Any]) -> WTOutputV2:
     def reached_owner_is_complex(cmd: str) -> str:
         return "local_primitive"
 
-    # ---- 1. 灌水壶 / 岸边 ----
     if kind == "water_shore" and any(k in intent for k in (
             "灌水", "灌满", "装水", "补水", "水壶", "喷壶", "refill", "watering can", "water can")):
         return _out(cur, "exact_local_entity", "refill_can", "water_shore", intent,
@@ -145,7 +133,6 @@ def resolve_reference(wt_input: Dict[str, Any]) -> WTOutputV2:
                     "none", "local_primitive", "refill_can", {},
                     notes=["refill_watering_can_not_fishing"], obstacles=obstacles)
 
-    # ---- 1. 钓鱼 / 岸边 ----
     if kind == "water_shore":
         if not _has_rod(ctx):
             return _out(cur, "escalate_to_main_llm", "fishing", "fishable_shore", intent,
@@ -187,9 +174,7 @@ def resolve_reference(wt_input: Dict[str, Any]) -> WTOutputV2:
             notes=[f"钓点来自真实导出：{chosen} 开阔度 {s.get('clear', 1)}" if s else ""], obstacles=obstacles,
         )
 
-    # ---- 2. 实体（NPC / 宠物 / 动物）----
     if kind in ("npc", "pet", "animal"):
-        # 2a. 当前图直接命中
         live_hint = brief.get("entity_live_location") or {}
         if live_hint.get("map_name") and str(live_hint.get("map_name")) == cur:
             if kind in ("pet", "animal"):
@@ -244,7 +229,6 @@ def resolve_reference(wt_input: Dict[str, Any]) -> WTOutputV2:
                 obstacles=obstacles,
             )
 
-        # 2b. 跨图实时命中
         live = brief.get("entity_live_location") or {}
         live_map = str(live.get("map_name") or "")
         reachable = set(brief.get("reachable_maps") or {}) | {cur}
@@ -271,7 +255,6 @@ def resolve_reference(wt_input: Dict[str, Any]) -> WTOutputV2:
                 needs_escalation=complex_ui, obstacles=obstacles,
             )
 
-        # 2c. 去向不明：真实日程/习性候选巡检
         key = "pet_candidates" if kind in ("pet", "animal") else "npc_schedule_candidates"
         raw_cands = [c for c in (brief.get(key) or []) if c.get("map_name") in reachable]
         if not raw_cands:
@@ -301,9 +284,7 @@ def resolve_reference(wt_input: Dict[str, Any]) -> WTOutputV2:
             notes=[f"候选 {len(cands)} 个，第一站 {first.map_name}"], obstacles=obstacles,
         )
 
-    # ---- 3. 矿洞 ----
     if kind == "mine":
-        # 真实图层名是 UndergroundMine1..120 / MineShaft*；Mine 是入口地图，不是矿层。
         in_mine = bool(ctx.get("in_mine")) or str(cur).startswith(("UndergroundMine", "MineShaft"))
         if in_mine:
             return _out(cur, "exact_local_entity", "mine_descent", "mine_ladder", intent,
@@ -328,7 +309,6 @@ def resolve_reference(wt_input: Dict[str, Any]) -> WTOutputV2:
                                     ]),
                     "cross_map_then_act", "local_primitive", "enter_mine", {}, obstacles=obstacles)
 
-    # ---- 4. 商店（到达后是复杂界面 -> 主 LLM）----
     if kind == "shop":
         shops = brief.get("shops") or []
         if not shops:
@@ -362,7 +342,6 @@ def resolve_reference(wt_input: Dict[str, Any]) -> WTOutputV2:
                     escalation_reason="到达柜台（店主旁）后是 ShopMenu 复杂界面，买卖决策由主 LLM 用交互工具完成",
                     needs_escalation=True, obstacles=obstacles)
 
-    # ---- 5. 作物 / 采集 ----
     if kind == "crop":
         maps = brief.get("crop_maps") or []
         ready = [m for m in maps if m.get("target_tile")]
@@ -423,7 +402,6 @@ def resolve_reference(wt_input: Dict[str, Any]) -> WTOutputV2:
                     "cross_map_then_act", "local_primitive", "collect_forage", {},
                     notes=[f"按真实采集物分布巡检 {len(cands)} 个地点"], obstacles=obstacles)
 
-    # ---- 6. 回家睡觉 ----
     if kind == "home" or str(step.get("goal_type")) == "return_and_rest":
         home = (brief.get("home") or {}).get("map_name") or "FarmHouse"
         return _out(cur, "exact_local_entity" if home == cur else "cross_map_known_entity",
@@ -432,7 +410,6 @@ def resolve_reference(wt_input: Dict[str, Any]) -> WTOutputV2:
                     "move_to_tile" if home == cur else "cross_map_then_act",
                     "local_primitive", "sleep", {}, obstacles=obstacles)
 
-    # ---- 7. 节日 ----
     if kind == "festival":
         fest = brief.get("festival") or {}
         if not fest.get("is_festival"):
@@ -451,7 +428,6 @@ def resolve_reference(wt_input: Dict[str, Any]) -> WTOutputV2:
                     escalation_reason="节日现场会弹出节日菜单/活动选项，由主 LLM 决策",
                     needs_escalation=True, obstacles=obstacles)
 
-    # ---- 8. 探索 / 兜底 ----
     if kind in ("exploration", "area") or str(step.get("goal_type")) == "area_exploration":
         reach = brief.get("reachable_maps") or {}
         picks = [m for m, h in sorted(reach.items(), key=lambda kv: kv[1]) if m != cur][:4]

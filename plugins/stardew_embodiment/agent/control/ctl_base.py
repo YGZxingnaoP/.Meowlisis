@@ -1,4 +1,3 @@
-# -*- coding: utf-8 -*-
 """控制核基础 mixin：TokenLedger、构造与生命周期、位置/进度辅助、对外快照。"""
 from __future__ import annotations
 
@@ -15,7 +14,6 @@ from ..schemas_v2 import MacroPlanResponse, MacroPlanStep, RawAuditLogger
 from ..world_data import WorldData
 from ..world_translator_v2 import WorldTranslatorV2Service
 
-
 MINE_INTERIOR_RE = re.compile(r"(?:UndergroundMine|MineShaft)(\d+)", re.IGNORECASE)
 
 COMPLEX_UI_TOOLS = (
@@ -23,7 +21,6 @@ COMPLEX_UI_TOOLS = (
     "choose_profession", "set_name", "say", "buy", "sell", "ship_items", "festival", "fight", "eat",
 )
 
-# 主 LLM 常凭直觉编出的"听起来对"的工具名 → 真实工具名
 UI_TOOL_ALIASES = {
     "advance_dialogue": "dialogue",
     "continue_dialogue": "dialogue",
@@ -37,7 +34,6 @@ UI_TOOL_ALIASES = {
     "cancel": "close_menu",
     "exit_dialogue": "dialogue",
 }
-
 
 class TokenLedger:
     def __init__(self) -> None:
@@ -71,7 +67,6 @@ class TokenLedger:
             "local_primitives": self.local_primitives,
             "candidate_retries": self.candidate_retries,
         }
-
 
 class ControlBaseMixin:
     def __init__(
@@ -128,7 +123,10 @@ class ControlBaseMixin:
         self._task_stall = 0
         self._tick_count = 0
         self.last_error = ""
-        # P0 边沿触发 / 界面去重 / 升级冷却（防止每 tick 重复规划、重复点界面）
+        self._recent_errors: List[str] = []
+        self._error_streak = 0
+        self._p0_deferred = False
+        self._pending_diary_days: List[str] = []
         self._p0_reason = ""
         self._p0_ts = 0.0
         self._p0_action = ""
@@ -154,6 +152,8 @@ class ControlBaseMixin:
             info = {"ok": bool(state.get("ready")), "save": state.get("save")}
         except StardewRestError as exc:
             return {"ok": False, "reason": str(exc)}
+        if not info["ok"]:
+            return {"ok": False, "reason": "游戏状态未 ready（存档未加载完成）", "save": info.get("save")}
         self.playing = True
         self.live_context = LiveContextSnapshot()
         self.live_context.current_activity = "刚进游戏，先看看状态"
@@ -161,12 +161,8 @@ class ControlBaseMixin:
         self.live_context.current_thought = ""
         self.live_context.current_mood = ""
         self.live_context.recent_memory_brief = ""
-        if self.memory is not None:
-            try:
-                if self.memory.diaries:
-                    self.live_context.recent_memory_brief = str(self.memory.diaries[0].get("content") or "")[:200]
-            except Exception:  # noqa: BLE001
-                pass
+        if self.memory is not None and self.memory.diaries:
+            self.live_context.recent_memory_brief = str(self.memory.diaries[0].get("content") or "")[:200]
         self.ensure_thread()
         return info
 
@@ -174,8 +170,8 @@ class ControlBaseMixin:
         self.playing = False
         try:
             self.rest.get("/cancel", timeout=5.0)
-        except StardewRestError:
-            pass
+        except StardewRestError as exc:
+            self.last_error = f"停止游玩时 /cancel 失败：{exc}"
 
     def ensure_thread(self) -> None:
         with self._lock:
@@ -189,30 +185,40 @@ class ControlBaseMixin:
         self._stop.set()
         try:
             self.rest.get("/cancel", timeout=5.0)
-        except StardewRestError:
-            pass
+        except StardewRestError as exc:
+            self.last_error = f"停止线程时 /cancel 失败：{exc}"
         t = self._thread
         if t and t.is_alive():
             t.join(timeout=5.0)
+            if t.is_alive():
+                raise RuntimeError("控制线程 5s 内未退出：拒绝在旧线程仍在跑时重建运行时")
 
     def _loop(self) -> None:
         while not self._stop.is_set():
             try:
                 if self.playing:
                     self.tick()
-            except Exception as exc:  # noqa: BLE001
+                    self._error_streak = 0
+            except Exception as exc:
                 self.last_error = f"{type(exc).__name__}: {exc}"
-            # 任务内 0.5s；空闲至少 1s，避免高频 /state + /world/location 卡主线程。
+                self._error_streak = int(getattr(self, "_error_streak", 0)) + 1
+                self._recent_errors.append(self.last_error)
+                del self._recent_errors[:-10]
+                if self._error_streak >= 3:
+                    self.active_step = None
+                    self.macro_queue.clear()
+                    self._error_streak = 0
             interval = 0.5 if self.task is not None else max(1.0, self.poll_interval)
             self._stop.wait(interval)
 
     def _pos_str(self) -> str:
         try:
             p = (self.rest.state().get("meta") or {}).get("player") or {}
-        except Exception:  # noqa: BLE001
-            return "?"
+        except Exception as exc:
+            self.last_error = f"读取位置失败：{type(exc).__name__}: {exc}"
+            return "(位置未知)"
         if not p:
-            return "?"
+            return "(位置未知)"
         return f"{(p.get('location') or '?')}({p.get('tile_x')},{p.get('tile_y')})"
 
     def _can_main_llm(self) -> bool:
@@ -221,20 +227,19 @@ class ControlBaseMixin:
         return self.ledger.calls_today < self.max_llm_calls_day
 
     def _current_clock_int(self) -> int:
-        try:
-            return parse_clock((self.rest.state().get("meta", {}).get("game") or {}).get("time") or 600)
-        except StardewRestError:
-            return 600
+        """读不到游戏刻时抛错：用默认 06:00 去估算时间窗会直接导致通宵晕倒。"""
+        time_raw = (self.rest.state().get("meta", {}).get("game") or {}).get("time")
+        if time_raw is None:
+            raise RuntimeError("游戏状态缺少 game.time，无法判断时间")
+        return parse_clock(time_raw)
 
     def push_user_suggestion(self, text: str) -> None:
         text = str(text or "").strip()
         self.pending_user_intent = text
-        # 用户目标要跨“先离开矿洞/先走到地面”这类前置步保留，不能被一次规划吃掉。
         if text:
             self._sticky_user_goal = text
             self._sticky_user_ts = time.time()
         self._idle_until = 0.0
-        # 用户干涉要立刻打断当前长任务，不要等它再走完一分钟。
         self._cancel_task()
 
     def _matches_sticky_goal(self, text: str) -> bool:

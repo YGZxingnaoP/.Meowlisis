@@ -1,4 +1,3 @@
-# -*- coding: utf-8 -*-
 """兼容 shim：实现已拆分到 `agent/motion/`，旧路径继续导出原有公开名。"""
 from __future__ import annotations
 

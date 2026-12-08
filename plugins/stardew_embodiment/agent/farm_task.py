@@ -1,11 +1,4 @@
-# -*- coding: utf-8 -*-
-"""FarmTask：执行 LLM 选定的农田矩形（清草/开垦/播种/浇水/收获）。
-
-原则（用户确认）：
-- LLM 决定“种什么、种多大、在哪块地”；本地只按它给的 plot/rect 执行。
-- 不预设每日种田脚本，不默认小块；10x10、8x8 都可以，按 limits 分批。
-- 割草→开垦→播种用同一矩形，边缘整齐；不可挖格由 Mod 跳过并回报。
-"""
+"""FarmTask：执行 LLM 选定的农田矩形（清草/开垦/播种/浇水/收获）。"""
 from __future__ import annotations
 
 import time
@@ -19,7 +12,6 @@ from .world_data import WorldData
 
 DEFAULT_OPS = ("clear", "till", "plant")
 LIMITS = {"clear": 60, "till": 80, "plant": 200, "water": 300, "harvest": 300}
-
 
 @dataclass
 class FarmTask:
@@ -48,7 +40,6 @@ class FarmTask:
     def __post_init__(self) -> None:
         self._resolve()
 
-    # ---------------- 解析 ----------------
     def _resolve(self) -> None:
         plan = dict(self.plan or {})
         self.seed = str(plan.get("seed") or "").strip()
@@ -74,7 +65,7 @@ class FarmTask:
             plots = []
             try:
                 plots = self.world.farm_plots("Farm")
-            except Exception:  # noqa: BLE001
+            except Exception:
                 plots = []
             if self.plan.get("plot_id"):
                 for p in plots:
@@ -82,7 +73,6 @@ class FarmTask:
                         plot = p
                         break
             if plot is None and plots:
-                # 没有 plot_id 就选离农舍最近的够大的地；宽高默认取整块（LLM 会显式给）
                 want = int(self.plan.get("width") or 0) * int(self.plan.get("height") or 0)
                 for p in plots:
                     if not want or int(p.get("area") or 0) >= want:
@@ -136,10 +126,9 @@ class FarmTask:
         if callable(self.progress):
             try:
                 self.progress(str(text)[:160])
-            except Exception:  # noqa: BLE001
+            except Exception:
                 pass
 
-    # ---------------- 分批 ----------------
     def _split(self, op: str) -> List[Tuple[int, int, int, int]]:
         cap = LIMITS.get(op, 60)
         width = self.x2 - self.x1 + 1
@@ -165,7 +154,6 @@ class FarmTask:
             self.batch_index = 0
             self._batches_op = op
 
-    # ---------------- 执行 ----------------
     def step(self) -> ExecResult:
         result = ExecResult(mode="farm_task")
         if self.done:
@@ -189,7 +177,6 @@ class FarmTask:
             result.ok = True
             result.message = self.stop_reason
             return result
-        # 农活坐标只在 Farm；人不在 Farm 时先真实走过去，绝不在 Town/矿洞按 Farm 坐标乱清。
         try:
             meta_now = (self.rest.state().get("meta") or {})
             loc_now = str(((meta_now.get("player") or {}).get("location") or ""))
@@ -228,7 +215,6 @@ class FarmTask:
             before = dict((self.rest.state().get("meta") or {}).get("farm") or {})
         except StardewRestError:
             pass
-        # 没草可割就跳过 clear，别把“本来就很干净”判成失败
         if op == "clear" and int(before.get("debris") or 0) <= 0:
             self.op_index += 1
             self.batches = []
@@ -256,7 +242,6 @@ class FarmTask:
             cmd, args = "harvest_crops", {"max": LIMITS["harvest"]}
         elif op == "ship":
             item = str(self.plan.get("ship_item") or "")
-            # ship 用 plan.ship_item；没给就发第一件非工具物品
             if not item:
                 try:
                     meta = self.rest.state().get("meta") or {}
@@ -286,7 +271,6 @@ class FarmTask:
             self.stop_reason = f"{op} 失败：{result.message}"
             result.ok = False
             return result
-        # 这块地本来就没草/石：不是失败，直接进入下一步
         if op == "clear" and ("没有可以清理" in result.message or "清理了 0" in result.message):
             self.op_index += 1
             self.batches = []
@@ -294,7 +278,6 @@ class FarmTask:
             result.ok = True
             result.message = result.message or "这块地没有可清理物，跳过 clear"
             return result
-        # 哑成功：农场计数没变就不算完成
         try:
             after = dict((self.rest.state().get("meta") or {}).get("farm") or {})
         except StardewRestError:

@@ -1,4 +1,3 @@
-# -*- coding: utf-8 -*-
 """放置物品/家具：先找一个真实空的可站格，再发 Mod place_item。"""
 from __future__ import annotations
 
@@ -6,7 +5,6 @@ from typing import Any, Dict, Optional, Tuple
 
 from ..rest_client import StardewRestClient, StardewRestError
 from .exec_types import ExecResult, ProgressFn
-
 
 def _free_tile(executor, rest: StardewRestClient, map_name: str) -> Optional[Tuple[int, int]]:
     try:
@@ -37,7 +35,6 @@ def _free_tile(executor, rest: StardewRestClient, map_name: str) -> Optional[Tup
                 continue
         return x, y
     return None
-
 
 def place_item(executor, rest: StardewRestClient, item: str,
                tile: Optional[Tuple[int, int]] = None,

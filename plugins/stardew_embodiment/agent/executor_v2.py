@@ -1,4 +1,3 @@
-# -*- coding: utf-8 -*-
 """兼容 shim：executor_v2 的实现已拆分到 agent/execution/，这里只 re-export 旧公开名。"""
 from __future__ import annotations
 

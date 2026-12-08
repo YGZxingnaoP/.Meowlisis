@@ -1,9 +1,4 @@
-# -*- coding: utf-8 -*-
-"""设施批处理：信箱、任务板、电视、矿车、垃圾桶等地图 Action。
-
-按 label 从真实 tile_properties 里找目标，逐个 MD 走过去 interact；
-一旦打开界面就停下，把界面交给 controller 的 UI 层，不在 task 里猜选项。
-"""
+"""设施批处理：信箱、任务板、电视、矿车、垃圾桶等地图 Action。"""
 from __future__ import annotations
 
 from dataclasses import dataclass, field
@@ -13,7 +8,6 @@ from ..execution.exec_types import ExecResult
 from ..executor_v2 import StardewExecutorV2
 from ..rest_client import StardewRestClient, StardewRestError
 from ..world_data import WorldData
-
 
 @dataclass
 class FacilityTask:
@@ -30,7 +24,7 @@ class FacilityTask:
         if callable(self.progress):
             try:
                 self.progress(str(text)[:160])
-            except Exception:  # noqa: BLE001
+            except Exception:
                 pass
 
     def _targets(self) -> List[Dict[str, Any]]:

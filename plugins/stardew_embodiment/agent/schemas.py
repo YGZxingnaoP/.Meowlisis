@@ -1,18 +1,8 @@
-# -*- coding: utf-8 -*-
-"""插件运行期共享的轻量数据类（v3）。
-
-只保留主链路/面板真正用到的两个：
-- PersonalityTraits：人格参数（插件独立存储，可成长）；
-- LiveContextSnapshot：给 Meowlisis 主链路 prompt_hint / qq_knowledge 的 O(1) 只读快照。
-
-旧的 WorldObject/TileCell/WorldTranslatorInput/MoveDecisionTask 等 v1 结构已随
-WorldTranslator v1 一起下线，避免“看起来还在用”的死代码误导。
-"""
+"""插件运行期共享的轻量数据类（v3）。"""
 from __future__ import annotations
 
 from dataclasses import asdict, dataclass
 from typing import Dict, Optional
-
 
 @dataclass
 class PersonalityTraits:
@@ -24,7 +14,6 @@ class PersonalityTraits:
 
     def to_dict(self) -> Dict[str, float]:
         return asdict(self)
-
 
 @dataclass
 class LiveContextSnapshot:
@@ -58,10 +47,7 @@ class LiveContextSnapshot:
         mode: str = "background",
         max_chars: int = 336,
     ) -> str:
-        """
-        mode='background': 后台静默参考，带严格防抢戏规则（无关聊天严禁硬扯星露谷）。
-        mode='focused': 用户明确问到近况/心情/星露谷时，提供完整时空、想法与近期日记记忆。
-        """
+        """mode='background': 后台静默参考，带严格防抢戏规则（无关聊天严禁硬扯星露谷）。"""
         if mode == "background":
             lines = [
                 "[星露谷后台静默状态 · 非相关话题严禁主动提及]",

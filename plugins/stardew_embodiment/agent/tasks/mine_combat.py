@@ -1,8 +1,4 @@
-# -*- coding: utf-8 -*-
-"""MineTask 动作层：攻击/进食/找目标/敲石/下梯。
-
-从 `agent/mine_task.py` 拆出，行为不变；依赖 `MineTaskBase` 提供的状态与寻路辅助。
-"""
+"""MineTask 动作层：攻击/进食/找目标/敲石/下梯。"""
 from __future__ import annotations
 
 import time
@@ -11,7 +7,6 @@ from typing import Tuple
 from ..executor_v2 import ExecResult
 from .mine_base import ROCK_NAMES
 
-
 class MineCombatMixin:
     def _descend(self, tile: Tuple[int, int], result: ExecResult) -> bool:
         map_name = self._map()
@@ -19,7 +14,6 @@ class MineCombatMixin:
             return False
         self._say(f"下梯子 {tile}")
         before = map_name
-        # 用 interact 踩梯子/竖井；不要用 explore_mine（它可能进战斗循环）
         resp = self.executor._command("interact", {"x": tile[0], "y": tile[1]}, timeout=60.0)
         result.steps += 1
         dead = time.time() + 15
@@ -71,7 +65,6 @@ class MineCombatMixin:
             else:
                 self.rocks += 1
                 self._floor_rocks += 1
-            # 掉落物不必每块都绕一圈捡；每 3 块捡一次近处的，避免把挖矿拖慢。
             if self.rocks % 3 == 0:
                 self.executor._pickup_debris(radius=4, progress=self.progress)
             now = self._ore_count()
@@ -160,6 +153,5 @@ class MineCombatMixin:
         if not any_monster:
             return False
         self._say(f"附近有怪，交给 fight（半径 {radius}）")
-        # 只要附近有活怪，这一 tick 就不允许继续挖矿：fight 成功或失败都先回到步骤开头重新判断。
         self._fight_nearby(result, radius)
         return True

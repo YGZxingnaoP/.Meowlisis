@@ -1,9 +1,7 @@
-# -*- coding: utf-8 -*-
 """把 state 变成 LLM 可比较的机会/能力；不生成计划。"""
 from __future__ import annotations
 
 from typing import Any, Dict, List
-
 
 def build_capabilities(inventory: List[Dict[str, Any]], player: Dict[str, Any],
                        machines: List[Dict[str, Any]],
@@ -20,7 +18,6 @@ def build_capabilities(inventory: List[Dict[str, Any]], player: Dict[str, Any],
                      "requires": requires, "blocked_reason": "" if ok else blocked,
                      "params_schema": {"capability": cid}, "time_hint": time_hint})
 
-    # 价格/材料不写死：LLM 自己猜、自己写 notes，猜错按游戏结果自己承担。
     target_slots = 24 if slots < 24 else (36 if slots < 36 else None)
     if target_slots is None:
         add("upgrade_backpack", "SeedShop", {"target_slots": 36}, False, "背包已最大")
@@ -75,8 +72,6 @@ def build_capabilities(inventory: List[Dict[str, Any]], player: Dict[str, Any],
             "params_schema": {"capability": "furniture_interact", "name": "TV|Bed|Chest|..."},
             "furniture": names,
         })
-    # 通用工具逃生口：57 个 Mod 工具里没有专门 capability 的，可由 LLM 显式发起；
-    # 仍然本地执行、不逐次调 LLM。参数由工具自己的 schema 约束。
     caps.append({
         "id": "tool_call", "where": str(player.get("location") or ""),
         "available": True, "requires": {"tool": "Mod 工具名", "args": "dict"},
@@ -84,7 +79,6 @@ def build_capabilities(inventory: List[Dict[str, Any]], player: Dict[str, Any],
         "params_schema": {"capability": "tool_call", "tool": "buy_animal|sell|cook|craft|watch_tv|quest_board|...", "args": {}},
     })
     return caps
-
 
 def build_opportunities(brief: Dict[str, Any]) -> List[Dict[str, Any]]:
     opps: List[Dict[str, Any]] = []

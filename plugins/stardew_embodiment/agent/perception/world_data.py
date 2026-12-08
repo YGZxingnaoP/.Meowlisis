@@ -1,15 +1,4 @@
-# -*- coding: utf-8 -*-
-"""真实世界索引：把 Mod 只读导出的 datasets/real_world 变成运行时/训练共用的查询层。
-
-数据来源（全部真实导出，零手工坐标）：
-- locations.json / maps/*.json / mines/level_*.json  逐格地图、碰撞、物体、建筑、warps
-- fishing_spots.json      真实可抛竿站立格（/world/fishing_spots）
-- npcs_and_pets.json      全部 NPC 与宠物实时归属 + 当日真实 Schedule
-- world_graph.json        真实跨图连通边（warps + 建筑门）
-- special_maps.json       节日 / 危险矿洞 / 当前矿层
-
-运行时可注入实时快照（update_live），训练时直接用落盘快照。
-"""
+"""真实世界索引：把 Mod 只读导出的 datasets/real_world 变成运行时/训练共用的查询层。"""
 from __future__ import annotations
 
 import threading
@@ -40,7 +29,6 @@ __all__ = [
     "MINE_MAPS",
 ]
 
-
 @dataclass
 class WorldData(WorldIndexMixin, WorldFarmMixin, WorldEntitiesMixin):
     data_dir: Path = DEFAULT_DATA_DIR
@@ -67,9 +55,7 @@ class WorldData(WorldIndexMixin, WorldFarmMixin, WorldEntitiesMixin):
     _lock: threading.RLock = field(default_factory=threading.RLock)
     loaded: bool = False
 
-
 _GLOBAL: Optional[WorldData] = None
-
 
 def get_world_data(data_dir: Optional[Path | str] = None, reload: bool = False) -> WorldData:
     global _GLOBAL

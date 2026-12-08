@@ -1,14 +1,4 @@
-# -*- coding: utf-8 -*-
-"""
-Stardew Embodiment v2 严格数据契约（Schemas v2）
-核心原则：
-1. 禁止用静默 normalization 掩盖主 LLM 或 WT 的畸形字段；
-   所有非法输出必须写入 raw_audit_jsonl 诊断日志并拒绝放行。
-2. 主 LLM 必须输出带明确行动指向的 MacroPlanStep（如「去找到小猫并摸摸它」），
-   允许 location_hint="unknown"，严禁主 LLM 编造具体网格坐标。
-3. WorldTranslator v2 显式输出四态 destination_resolution_mode，
-   彻底覆盖“去向明确”与“去向不明动态实体追踪（宠物/NPC）”。
-"""
+"""Stardew Embodiment 数据契约（v3）。"""
 from __future__ import annotations
 
 import json
@@ -18,12 +8,21 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any, Dict, List, Literal, Optional, Tuple
 
+from .grounding.wt_taxonomy import LOCAL_PRIMITIVES, VALID_TARGET_KINDS
+
 ResolutionMode = Literal[
     "exact_local_entity",
     "cross_map_known_entity",
     "search_candidates_unknown_location",
     "escalate_to_main_llm",
 ]
+
+VALID_RESOLUTION_MODES = frozenset({
+    "exact_local_entity",
+    "cross_map_known_entity",
+    "search_candidates_unknown_location",
+    "escalate_to_main_llm",
+})
 
 GoalType = Literal[
     "location_activity",
@@ -32,6 +31,14 @@ GoalType = Literal[
     "return_and_rest",
     "capability",
 ]
+
+VALID_GOAL_TYPES = frozenset({
+    "location_activity",
+    "entity_interaction",
+    "area_exploration",
+    "return_and_rest",
+    "capability",
+})
 
 MoveStrategy = Literal[
     "move_to_tile",
@@ -42,72 +49,50 @@ MoveStrategy = Literal[
     "none",
 ]
 
-ExecutionOwner = Literal["local_primitive", "escalate_main_llm"]
-
-# 到达目标点后允许本地执行器自动调用的简单原语（仍属于既有 52 个 Mod 原语）
-LOCAL_SIMPLE_PRIMITIVES = frozenset({
-    "fish",
-    "refill_can",
-    "water_crops",
-    "harvest",
-    "interact",
-    "pet_animal",
-    "collect_forage",
-    "use_tool",
-    "chop_tree",
-    "mine_rock",
-    "enter_mine",
-    "descend_mine",
-    "explore_mine",
-    "explore",
-    "ship_item",
-    "ship_items",
-    "pickup",
-    "sleep",
-    # "none" 保留为合法标记：由 _repair_output 的终局规则负责把它转成 escalate，
-    # 这样纯到达步骤（exploration + move_strategy）不会被误判成非法。
+VALID_MOVE_STRATEGIES = frozenset({
+    "move_to_tile",
+    "move_to_area",
+    "track_entity",
+    "cross_map_then_track",
+    "cross_map_then_act",
     "none",
-    "store_items",
-    "tidy_backpack",
-    "sell",
-    "clear_area",
-    "till_area",
-    "plant_seeds",
-    "take_items",
-    "watch_tv",
-    "tidy",
 })
 
+ExecutionOwner = Literal["local_primitive", "escalate_main_llm"]
+
+VALID_EXECUTION_OWNERS = frozenset({"local_primitive", "escalate_main_llm"})
+
+LOCAL_SIMPLE_PRIMITIVES = LOCAL_PRIMITIVES
+
+class ContractError(ValueError):
+    """契约破坏：缺字段、类型错误、枚举越界。禁止调用方吞掉后继续执行。"""
 
 @dataclass
 class TargetHint:
-    kind: str  # pet | npc | animal | water_shore | mine | shop | crop | forage | festival | home
+    kind: str
     name: Optional[str] = None
-    location_hint: str = "unknown"  # 主 LLM 允许诚实填 "unknown"，严禁瞎编坐标
+    location_hint: str = "unknown"
 
+    def __post_init__(self) -> None:
+        """构造期校验契约字段，非法即抛 ContractError。"""
+        if self.kind not in VALID_TARGET_KINDS:
+            raise ContractError(f"target_hint.kind 非法: {self.kind!r}")
+        if not isinstance(self.location_hint, str) or not self.location_hint.strip():
+            raise ContractError("target_hint.location_hint 必须是非空字符串（未知请写 'unknown'）")
 
 @dataclass
 class MacroPlanStep:
     step_id: str
-    intent_text: str  # 必须带清晰动词+对象，如「去找到小猫并摸摸它」
+    intent_text: str
     goal_type: GoalType
     target_hint: TargetHint
     priority: int = 1
     stop_condition: str = "action_completed"
-    status: str = "pending"  # pending | active | completed | escalated | skipped
-    # 运行时扩展参数（农田矩形/矿洞 session/时间窗等），绝不喂给 WT。
-    # WT 只认它训练时见过的 7 个字段，见 to_dict()。
+    status: str = "pending"
     params: Optional[Dict[str, Any]] = None
-    # 旧版契约字段，仅为兼容旧脚本保留；运行时不再读取，也不进 WT 输入。
-    arrive_primitive: Optional[str] = None
-    arrive_args: Optional[Dict[str, Any]] = None
 
     def to_dict(self, include_runtime: bool = False) -> Dict[str, Any]:
-        """返回 WT 训练输入同构的 macro_step。
-
-        训练样本的字段固定为 step_id/intent_text/goal_type/target_hint/
-        priority/stop_condition/status；params 与旧 arrive_* 只在面板/调试时输出。
-        """
+        """序列化为纯 dict。"""
         data: Dict[str, Any] = {
             "step_id": self.step_id,
             "intent_text": self.intent_text,
@@ -119,10 +104,7 @@ class MacroPlanStep:
         }
         if include_runtime:
             data["params"] = dict(self.params or {})
-            data["arrive_primitive"] = self.arrive_primitive
-            data["arrive_args"] = self.arrive_args
         return data
-
 
 @dataclass
 class MacroPlanResponse:
@@ -130,22 +112,20 @@ class MacroPlanResponse:
     thought: str
     mood: str
     plan_steps: List[MacroPlanStep] = field(default_factory=list)
-    complex_action: Optional[Dict[str, Any]] = None  # 旧版界面契约，保留兼容
-    todos: Optional[List[Dict[str, Any]]] = None  # 记事本增量（可选）
-    notes: Optional[str] = None  # LLM 自己写的记事本短记（价格猜测、结论等）
+    complex_action: Optional[Dict[str, Any]] = None
+    notes: Optional[str] = None
 
     def to_dict(self) -> Dict[str, Any]:
+        """序列化为纯 dict。"""
         return asdict(self)
-
 
 @dataclass
 class SearchCandidate:
     map_name: str
-    area_type: str  # pet_courtyard | farmhouse_interior | npc_schedule_spot | fishable_shore | mine_entrance ...
+    area_type: str
     target_tile: Optional[Tuple[int, int]] = None
     reason: str = ""
     confidence: float = 0.5
-
 
 @dataclass
 class DestinationSpec:
@@ -153,9 +133,8 @@ class DestinationSpec:
     area_type: str
     target_tile: Optional[Tuple[int, int]] = None
     target_entity_id: Optional[str] = None
-    entry_portal_id: Optional[str] = None  # 跨图需要穿过的门/Warp ID
+    entry_portal_id: Optional[str] = None
     search_candidates: List[SearchCandidate] = field(default_factory=list)
-
 
 @dataclass
 class ArrivalActionSpec:
@@ -165,10 +144,17 @@ class ArrivalActionSpec:
     repeat_budget: int = 1
     escalation_reason: str = ""
 
+    def __post_init__(self) -> None:
+        """构造期校验契约字段，非法即抛 ContractError。"""
+        if self.execution_owner not in VALID_EXECUTION_OWNERS:
+            raise ContractError(f"execution_owner 非法: {self.execution_owner!r}")
+        if self.primitive_cmd not in LOCAL_SIMPLE_PRIMITIVES:
+            raise ContractError(f"primitive_cmd 不在本地原语白名单: {self.primitive_cmd!r}")
 
 @dataclass
 class WTOutputV2:
-    """WorldTranslator v2 严格输出契约（兼容 v1 环境感知字段 + 新增语义接地与原语编排）。"""
+    """WorldTranslator 严格输出契约。字段不设"乐观默认值"：构造方必须显式给出。"""
+
     schema_version: int
     map: str
     destination_resolution_mode: ResolutionMode
@@ -176,24 +162,34 @@ class WTOutputV2:
     destination: DestinationSpec
     move_strategy: MoveStrategy
     arrival_action: ArrivalActionSpec
-    relevant_objects: List[Dict[str, Any]] = field(default_factory=list)
-    dynamic_entities_summary: List[Dict[str, Any]] = field(default_factory=list)
-    environment_summary: Dict[str, Any] = field(
-        default_factory=lambda: {"nearby_obstacles": 0, "target_accessibility": "unknown"}
-    )
-    needs_escalation: Dict[str, Any] = field(
-        default_factory=lambda: {"required": False, "reason": ""}
-    )
+    relevant_objects: List[Dict[str, Any]]
+    dynamic_entities_summary: List[Dict[str, Any]]
+    environment_summary: Dict[str, Any]
+    needs_escalation: Dict[str, Any]
+
+    def __post_init__(self) -> None:
+        """构造期校验契约字段，非法即抛 ContractError。"""
+        if self.schema_version != 3:
+            raise ContractError(f"schema_version 必须为 3，实际 {self.schema_version!r}")
+        if self.destination_resolution_mode not in VALID_RESOLUTION_MODES:
+            raise ContractError(f"destination_resolution_mode 非法: {self.destination_resolution_mode!r}")
+        if self.move_strategy not in VALID_MOVE_STRATEGIES:
+            raise ContractError(f"move_strategy 非法: {self.move_strategy!r}")
+        if self.environment_summary.get("target_accessibility") != "unknown":
+            raise ContractError("environment_summary.target_accessibility 必须固定为 'unknown'")
+        if not isinstance(self.needs_escalation, dict) or "required" not in self.needs_escalation:
+            raise ContractError("needs_escalation 必须是含 required 的对象")
 
     def to_dict(self) -> Dict[str, Any]:
+        """序列化为纯 dict。"""
         return asdict(self)
 
-
 class RawAuditLogger:
-    """记录原始 LLM / WT 输出与严格校验失败原因，供后续困难样本挖掘（绝不做静默兜底放行）。"""
+    """记录原始 LLM / WT 输出与严格校验失败原因，供困难样本回流（绝不放行非法输出）。"""
 
-    def __init__(self, log_path: Optional[Path] = None) -> None:
+    def __init__(self, log_path: Optional[Path] = None, max_records: int = 2000) -> None:
         self.log_path = log_path
+        self.max_records = max_records
         self.records: List[Dict[str, Any]] = []
 
     def record(self, source: str, raw_text: str, valid: bool, errors: List[str], context_tag: str = "") -> None:
@@ -202,99 +198,126 @@ class RawAuditLogger:
             "source": source,
             "context_tag": context_tag,
             "valid": valid,
-            "errors": errors,
-            "raw_text": raw_text[:4000],
+            "errors": list(errors),
+            "raw_text": raw_text,
         }
         self.records.append(item)
+        if len(self.records) > self.max_records:
+            del self.records[: len(self.records) - self.max_records]
         if self.log_path is not None:
             self.log_path.parent.mkdir(parents=True, exist_ok=True)
             with self.log_path.open("a", encoding="utf-8") as f:
                 f.write(json.dumps(item, ensure_ascii=False) + "\n")
 
+def _require(cond: bool, errors: List[str], message: str) -> None:
+    """把不满足的契约条件写入错误清单。"""
+    if not cond:
+        errors.append(message)
 
 def parse_strict_macro_response(
     raw_text: str,
     audit: Optional[RawAuditLogger] = None,
     context_tag: str = "main_llm",
 ) -> Tuple[Optional[MacroPlanResponse], List[str]]:
-    """
-    严格反序列化主 LLM 输出：
-    - 严禁静默修补扁平 action 或畸形 move_task；
-    - 若不合规，完整记录原始文本和错误清单后返回 (None, errors)。
-    """
+    """严格反序列化主 LLM 输出：不做任何修补，不合规即返回 (None, errors)。"""
     errors: List[str] = []
     try:
         data = json.loads(raw_text)
     except Exception as exc:
-        errors.append(f"JSON 解析失败: {exc}")
+        errors.append(f"JSON 解析失败: {type(exc).__name__}: {exc}")
         if audit:
             audit.record("main_llm", raw_text, False, errors, context_tag)
         return None, errors
 
     if not isinstance(data, dict):
-        errors.append("顶层必须是 JSON Object")
-    else:
-        allowed_top = {"mode", "thought", "mood", "plan_steps", "complex_action", "todos", "notes"}
-        extra = set(data.keys()) - allowed_top
-        if extra:
-            errors.append(f"禁止自造顶层字段（疑似旧版畸形扁平输出）: {sorted(extra)}")
-        mode = data.get("mode")
-        if mode not in ("macro_plan", "complex_ui_action", "wait"):
-            errors.append(f"非法 mode={mode!r}")
-        if not isinstance(data.get("thought"), str) or len(data["thought"].strip()) < 2:
-            errors.append("缺少有效 thought")
-        if not isinstance(data.get("mood"), str) or not data["mood"].strip():
-            errors.append("缺少有效 mood")
-        steps_raw = data.get("plan_steps")
-        if not isinstance(steps_raw, list):
-            errors.append("plan_steps 必须是数组")
-        elif mode == "macro_plan" and len(steps_raw) == 0:
-            errors.append("mode=macro_plan 时 plan_steps 不能为空")
-        if mode == "complex_ui_action":
-            ca = data.get("complex_action")
-            if not isinstance(ca, dict) or not ca.get("cmd"):
-                errors.append("mode=complex_ui_action 必须提供 complex_action.cmd")
-        todos_raw = data.get("todos")
-        if todos_raw is not None and not isinstance(todos_raw, list):
-            errors.append("todos 必须是数组或 null")
+        errors.append(f"顶层必须是 JSON Object，实际 {type(data).__name__}")
+        if audit:
+            audit.record("main_llm", raw_text, False, errors, context_tag)
+        return None, errors
 
-        parsed_steps: List[MacroPlanStep] = []
-        if isinstance(steps_raw, list):
-            for idx, st in enumerate(steps_raw):
-                if not isinstance(st, dict):
-                    errors.append(f"plan_steps[{idx}] 必须是对象")
-                    continue
-                intent_text = str(st.get("intent_text") or "").strip()
-                goal_type = st.get("goal_type")
-                hint = st.get("target_hint")
-                if len(intent_text) < 3:
-                    errors.append(f"plan_steps[{idx}].intent_text 过短或缺失")
-                if goal_type not in ("location_activity", "entity_interaction", "area_exploration",
-                                     "return_and_rest", "capability"):
-                    errors.append(f"plan_steps[{idx}].goal_type 非法: {goal_type!r}")
-                if not isinstance(hint, dict) or not hint.get("kind") or "location_hint" not in hint:
-                    errors.append(f"plan_steps[{idx}].target_hint 缺少 kind 或 location_hint")
-                else:
-                    try:
-                        priority = int(st.get("priority") or 1)
-                    except (TypeError, ValueError):
-                        priority = 1
-                        errors.append(f"plan_steps[{idx}].priority 不是整数: {st.get('priority')!r}")
-                    parsed_steps.append(
-                        MacroPlanStep(
-                            step_id=str(st.get("step_id") or f"step_{idx + 1}"),
-                            intent_text=intent_text,
-                            goal_type=goal_type,
-                            target_hint=TargetHint(
-                                kind=str(hint["kind"]),
-                                name=hint.get("name"),
-                                location_hint=str(hint.get("location_hint") or "unknown"),
-                            ),
-                            priority=priority,
-                            stop_condition=str(st.get("stop_condition") or "action_completed"),
-                            params=(st.get("params") if isinstance(st.get("params"), dict) else None),
-                        )
+    allowed_top = {"mode", "thought", "mood", "plan_steps", "complex_action", "notes"}
+    extra = set(data.keys()) - allowed_top
+    _require(not extra, errors, f"禁止自造顶层字段: {sorted(extra)}")
+
+    mode = data.get("mode")
+    _require(mode in ("macro_plan", "complex_ui_action", "wait"), errors, f"非法 mode={mode!r}")
+
+    thought = data.get("thought")
+    _require(isinstance(thought, str) and len(thought.strip()) >= 2, errors, "缺少有效 thought")
+    mood = data.get("mood")
+    _require(isinstance(mood, str) and bool(mood.strip()), errors, "缺少有效 mood")
+
+    steps_raw = data.get("plan_steps")
+    _require(isinstance(steps_raw, list), errors, "plan_steps 必须是数组")
+    if isinstance(steps_raw, list) and mode == "macro_plan":
+        _require(len(steps_raw) > 0, errors, "mode=macro_plan 时 plan_steps 不能为空")
+
+    if mode == "complex_ui_action":
+        ca = data.get("complex_action")
+        _require(isinstance(ca, dict) and bool(ca.get("cmd")), errors,
+                 "mode=complex_ui_action 必须提供 complex_action.cmd")
+
+    notes = data.get("notes")
+    if notes is not None:
+        _require(isinstance(notes, str), errors, "notes 必须是字符串或 null")
+
+    parsed_steps: List[MacroPlanStep] = []
+    if isinstance(steps_raw, list):
+        for idx, st in enumerate(steps_raw):
+            if not isinstance(st, dict):
+                errors.append(f"plan_steps[{idx}] 必须是对象")
+                continue
+            step_id = st.get("step_id")
+            _require(isinstance(step_id, str) and bool(step_id.strip()),
+                     errors, f"plan_steps[{idx}].step_id 缺失（禁止本地编造 ID）")
+            intent_text = st.get("intent_text")
+            _require(isinstance(intent_text, str) and len(intent_text.strip()) >= 3,
+                     errors, f"plan_steps[{idx}].intent_text 过短或缺失")
+            goal_type = st.get("goal_type")
+            _require(goal_type in VALID_GOAL_TYPES, errors,
+                     f"plan_steps[{idx}].goal_type 非法: {goal_type!r}")
+            hint = st.get("target_hint")
+            if not isinstance(hint, dict):
+                errors.append(f"plan_steps[{idx}].target_hint 必须是对象")
+                continue
+            kind = hint.get("kind")
+            _require(kind in VALID_TARGET_KINDS, errors,
+                     f"plan_steps[{idx}].target_hint.kind 非法: {kind!r}")
+            location_hint = hint.get("location_hint")
+            _require(isinstance(location_hint, str) and bool(location_hint.strip()),
+                     errors, f"plan_steps[{idx}].target_hint.location_hint 缺失（未知请写 'unknown'）")
+            name = hint.get("name")
+            _require(name is None or isinstance(name, str), errors,
+                     f"plan_steps[{idx}].target_hint.name 必须是字符串或 null")
+            priority = st.get("priority")
+            _require(isinstance(priority, int) and not isinstance(priority, bool),
+                     errors, f"plan_steps[{idx}].priority 必须是整数: {priority!r}")
+            stop_condition = st.get("stop_condition")
+            _require(isinstance(stop_condition, str) and bool(stop_condition.strip()),
+                     errors, f"plan_steps[{idx}].stop_condition 缺失")
+            params = st.get("params")
+            _require(params is None or isinstance(params, dict), errors,
+                     f"plan_steps[{idx}].params 必须是对象或 null")
+            if errors:
+                continue
+            try:
+                parsed_steps.append(
+                    MacroPlanStep(
+                        step_id=str(step_id).strip(),
+                        intent_text=str(intent_text).strip(),
+                        goal_type=goal_type,
+                        target_hint=TargetHint(
+                            kind=str(kind),
+                            name=name,
+                            location_hint=str(location_hint).strip(),
+                        ),
+                        priority=int(priority),
+                        stop_condition=str(stop_condition).strip(),
+                        params=(dict(params) if isinstance(params, dict) else None),
                     )
+                )
+            except ContractError as exc:
+                errors.append(f"plan_steps[{idx}]: {exc}")
 
     if errors:
         if audit:
@@ -302,13 +325,12 @@ def parse_strict_macro_response(
         return None, errors
 
     resp = MacroPlanResponse(
-        mode=data["mode"],
-        thought=data["thought"].strip(),
-        mood=data["mood"].strip(),
+        mode=str(data["mode"]),
+        thought=str(thought).strip(),
+        mood=str(mood).strip(),
         plan_steps=parsed_steps,
         complex_action=data.get("complex_action"),
-        todos=(data.get("todos") if isinstance(data.get("todos"), list) else None),
-        notes=(str(data.get("notes"))[:400] if isinstance(data.get("notes"), str) else None),
+        notes=(str(notes)[:400] if isinstance(notes, str) else None),
     )
     if audit:
         audit.record("main_llm", raw_text, True, [], context_tag)

@@ -1,4 +1,3 @@
-# -*- coding: utf-8 -*-
 """旧路径兼容 shim：实现已拆分到 agent/control/，这里只做 re-export。"""
 from __future__ import annotations
 

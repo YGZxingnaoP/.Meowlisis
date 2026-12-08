@@ -1,16 +1,10 @@
-# -*- coding: utf-8 -*-
-"""升级类交互：背包、工具、农舍。
-
-Mod 的 upgrade_tool/upgrade_house 会找店主柜台；本模块先用 MD 把人送到柜台前，
-再发 Mod 工具，避免“禁止模组内部寻路”。背包升级是 SeedShop (7,18) 的 BuyBackpack Action。
-"""
+"""升级类交互：背包、工具、农舍。"""
 from __future__ import annotations
 
 from typing import Any, Dict, Optional, Tuple
 
 from ..rest_client import StardewRestClient, StardewRestError
 from .exec_types import ExecResult, ProgressFn
-
 
 def find_action_tile(rest: StardewRestClient, map_name: str, action: str) -> Optional[Tuple[int, int]]:
     try:
@@ -25,7 +19,6 @@ def find_action_tile(rest: StardewRestClient, map_name: str, action: str) -> Opt
             except (TypeError, ValueError):
                 continue
     return None
-
 
 def _goto_action(executor, rest: StardewRestClient, map_name: str, action: str,
                  result: ExecResult, progress: Optional[ProgressFn]) -> Optional[Tuple[int, int]]:
@@ -44,7 +37,6 @@ def _goto_action(executor, rest: StardewRestClient, map_name: str, action: str,
         return None
     return tile
 
-
 def buy_backpack(executor, rest: StardewRestClient, progress: Optional[ProgressFn] = None) -> ExecResult:
     result = ExecResult(mode="upgrade_backpack")
     tile = _goto_action(executor, rest, "SeedShop", "BuyBackpack", result, progress)
@@ -57,7 +49,6 @@ def buy_backpack(executor, rest: StardewRestClient, progress: Optional[ProgressF
     result.ok = bool(ack.get("ok"))
     if not result.ok:
         return result
-    # 升级界面是选择题；选择“购买”，价钱由游戏判断，猜错/钱不够由结果告诉 LLM。
     try:
         meta = rest.state().get("meta") or {}
         menu = meta.get("menu") or {}
@@ -75,7 +66,6 @@ def buy_backpack(executor, rest: StardewRestClient, progress: Optional[ProgressF
         pass
     return result
 
-
 def upgrade_tool(executor, rest: StardewRestClient, tool: str,
                  progress: Optional[ProgressFn] = None) -> ExecResult:
     result = ExecResult(mode="upgrade_tool")
@@ -91,7 +81,6 @@ def upgrade_tool(executor, rest: StardewRestClient, tool: str,
     result.message = str(ack.get("result") or "")[:400]
     result.ok = bool(ack.get("ok"))
     return result
-
 
 def upgrade_house(executor, rest: StardewRestClient,
                   progress: Optional[ProgressFn] = None) -> ExecResult:
