@@ -34,15 +34,20 @@ def buy_animal(executor, rest: StardewRestClient, animal: str = "",
     tile = _goto_action(executor, rest, "AnimalShop", ("AnimalShop", "Buy Animal", "Shop"),
                         result, progress)
     if tile is None:
+        result.needs_escalation = True
+        result.escalation_reason = result.message or "找不到买动物柜台"
         return result
     args: Dict[str, Any] = {}
     if animal:
         args["type"] = animal
-    ack = rest.command("buy_animal", args, timeout=300.0)
+    ack = executor._command("buy_animal", args, timeout=300.0)
     result.steps += 1
     result.action = "buy_animal"
     result.message = str(ack.get("result") or "")[:500]
     result.ok = bool(ack.get("ok"))
+    if not result.ok:
+        result.needs_escalation = True
+        result.escalation_reason = f"买动物失败：{result.message[:300]}"
     return result
 
 def sell_item(executor, rest: StardewRestClient, item: str,

@@ -28,7 +28,7 @@ def main() -> int:
     parser.add_argument("--data", type=Path, required=True)
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("--limit", type=int, default=0)
-    parser.add_argument("--max-new-tokens", type=int, default=640)
+    parser.add_argument("--max-new-tokens", type=int, default=768)
     args = parser.parse_args()
 
     tok = AutoTokenizer.from_pretrained(args.base, trust_remote_code=True)
@@ -47,11 +47,15 @@ def main() -> int:
     with args.out.open("w", encoding="utf-8") as f:
         for idx, rec in enumerate(rows):
             messages = rec["messages"][:2]
-            text = tok.apply_chat_template(messages, tokenize=False, add_generation_prompt=True)
-            enc = tok(text, return_tensors="pt", truncation=True, max_length=2048).to(model.device)
+            tpl = getattr(tok, "chat_template", "") or ""
+            kw = {"tokenize": False, "add_generation_prompt": True}
+            if "enable_thinking" in tpl:
+                kw["enable_thinking"] = False
+            text = tok.apply_chat_template(messages, **kw)
+            enc = tok(text, return_tensors="pt", truncation=True, max_length=2048,
+                      add_special_tokens=False).to(model.device)
             with torch.no_grad():
                 out = model.generate(**enc, max_new_tokens=args.max_new_tokens, do_sample=False,
-                                     temperature=None, top_p=None, top_k=None,
                                      pad_token_id=tok.pad_token_id or tok.eos_token_id)
             raw = tok.decode(out[0][enc["input_ids"].shape[1]:], skip_special_tokens=True)
             pred = None
@@ -69,7 +73,8 @@ def main() -> int:
                 for obj in pred.get("relevant_objects") or []:
                     if snap_ids and str(obj.get("id")) not in snap_ids:
                         hallucinated = True
-            f.write(json.dumps({"gold": rec["gold"], "pred": pred, "hallucinated": hallucinated},
+            f.write(json.dumps({"id": rec.get("id"), "gold": rec["gold"], "wt_input": rec["wt_input"],
+                                "pred": pred, "raw_text": raw, "hallucinated": hallucinated},
                                ensure_ascii=False) + "\n")
             if (idx + 1) % 100 == 0:
                 print(f"[predict] {idx + 1}/{len(rows)}", flush=True)

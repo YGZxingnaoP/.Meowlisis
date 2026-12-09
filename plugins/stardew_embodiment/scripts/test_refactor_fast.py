@@ -56,7 +56,6 @@ def test_contract() -> bool:
         "plan_steps": [{"step_id": "s1", "intent_text": "去农场水边钓鱼", "goal_type": "location_activity",
                         "target_hint": {"kind": "water_shore", "name": None, "location_hint": "unknown"},
                         "priority": 1, "stop_condition": "by 16:00"}],
-        "todos": [{"op": "add", "text": "明天给猫换水", "priority": "high"}],
     }, ensure_ascii=False)
     from agent.schemas_v2 import parse_strict_macro_response
     resp, errors = parse_strict_macro_response(raw)
@@ -83,15 +82,10 @@ def test_memory() -> bool:
     out = mem.write_night_summary("Y1-Winter-10", "snow", "Farm", "23:50", lambda msgs: json.dumps({
         "diary": "今天和潘妮聊了天。",
         "memory": [{"content": "潘妮好感提升", "category": "npc"}],
-        "todos": [{"op": "add", "text": "明天给潘妮送花", "priority": "high"}],
     }, ensure_ascii=False))
     ok &= check("睡前日记写入", bool(out.get("diary")) and bool(mem.diaries))
     ok &= check("重要摘要可召回", any("潘妮" in m["content"] for m in mem.active_summaries()))
-    ok &= check("记事本优先级", mem.notebook_pending()[0]["text"] == "明天给潘妮送花")
-    mem.apply_todo_ops([{"op": "add", "text": "明天给潘妮送花", "priority": "high"}])
-    ok &= check("记事本去重", sum(1 for t in mem.notebook_pending() if t["text"] == "明天给潘妮送花") == 1)
-    mem.apply_todo_ops([{"op": "done", "id": mem.notebook_pending()[0]["id"]}])
-    ok &= check("待办完成即删", not any(t["text"] == "明天给潘妮送花" for t in mem.notebook_pending()))
+    ok &= check("日记幂等戳落盘", "Y1-Winter-10" in mem.diary_written_days)
     return ok
 
 

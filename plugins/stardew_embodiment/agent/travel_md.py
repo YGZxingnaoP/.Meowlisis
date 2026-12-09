@@ -80,36 +80,11 @@ class TravelMD:
         return self.service.load_map(payload, name) if payload else None
 
     def _clear_ui(self) -> bool:
-        """清掉挡路的界面/剧情事件；返回是否已经能自由行动。"""
-        for _ in range(4):
-            meta = self._meta()
-            p = meta.get("player") or {}
-            menu = meta.get("menu") or {}
-            event = bool(p.get("event_up"))
-            if not event and not menu.get("type"):
-                return True
-            if event:
-                try:
-                    ack = self.rest.command("skip_event", {}, timeout=120.0)
-                except StardewRestError:
-                    return False
-                if "成功" not in str(ack.get("result") or ""):
-                    return False
-            if menu.get("type"):
-                try:
-                    ack = self.rest.command("close_menu", {}, timeout=60.0)
-                except StardewRestError:
-                    return False
-                if "skip_event" in str(ack.get("result") or ""):
-                    try:
-                        self.rest.command("skip_event", {}, timeout=120.0)
-                    except StardewRestError:
-                        pass
-            time.sleep(0.4)
+        """只检查是否可自由行动；禁止本地强关界面/跳过剧情，交 ctl_ui 与主 LLM。"""
         meta = self._meta()
         p = meta.get("player") or {}
         menu = meta.get("menu") or {}
-        return not p.get("event_up") and not (menu.get("type"))
+        return not p.get("event_up") and not menu.get("type")
 
     def stand_adjacent(self, target: Tuple[int, int], map_name: str = "") -> Dict[str, Any]:
         loc, pos = self._where(self._meta())
@@ -300,16 +275,10 @@ class TravelMD:
             handled["auto"] = True
             return handled
         if not res.get("ok"):
-            meta = self._meta()
-            p = meta.get("player") or {}
-            menu = meta.get("menu") or {}
-            if (p.get("event_up") or menu.get("type")) and self._clear_ui():
-                res = self.runner.walk(map_obj, target, goal=target, allow_destroy=True, max_break_cost=4)
-                after = self._wait_scene(12.0)
-                if after[0] and after[0] != start_loc:
-                    handled = self._check_auto_warp(start_loc, want, after, legs, healed)
-                    handled["auto"] = True
-                    return handled
+            # 原「清掉界面后再走一次」的重试已随 _clear_ui 改为只读判断而失效：
+            # 界面/剧情还在时直接失败，由上层（controller/UI 层）处理，不再本地清屏。
+            return {"ok": False, "auto": False,
+                    "reason": str(res.get("reason") or ""), "res": res}
         return {"ok": bool(res.get("ok")), "auto": False,
                 "reason": str(res.get("reason") or ""), "res": res}
 

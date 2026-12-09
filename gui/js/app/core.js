@@ -128,10 +128,10 @@ const App = {
     // ============ 主动回复子球：配置 ============,
     _esc(s) { return U.esc(s); },
     _escAttr(s) { return U.escAttr(s); },
-    async onToolboxPlanetClick(id) {
+    async onToolboxPlanetClick(id, srcEl) {
         const pluginRef = this.pluginMap && this.pluginMap[id];
         if (pluginRef) {
-            this.openPluginPanel(pluginRef.id);
+            this.openPluginPanel(pluginRef.id, srcEl);
             return;
         }
         const ok = await ConfigPanels.open(id);
@@ -227,7 +227,7 @@ const App = {
             btn.addEventListener('click', () => {
                 const id = btn.dataset.plugin;
                 this.closePluginMore();
-                this.openPluginPanel(id);
+                this.openPluginPanel(id, btn);
             });
         });
         ov.classList.add('show');
@@ -244,7 +244,7 @@ const App = {
         document.body.classList.remove('plugin-more-open');
     },
 
-    async openPluginPanel(id) {
+    async openPluginPanel(id, srcEl) {
         try {
             await Config.preloadPluginConfig(id);
         } catch (e) {
@@ -252,16 +252,21 @@ const App = {
             return;
         }
         const schema = (Config.pluginSchemas || {})[id] || {};
+        // 插件面板不是轨道上的卡画面板：来源卡必须显式给出（没有就置空）。
+        // 否则 Modal.show 的高级设置补丁会拿"上一次点过的卡"（例如工具箱卡）当来源，
+        // 按那张卡的 Config.SIMPLE 白名单把插件字段全当成多余项删掉 → 第一次点开是空面板，
+        // 关掉后 Modal.hide 把 source 清空，第二次才正常。
+        if (typeof Modal !== 'undefined') Modal.source = srcEl || null;
         this._openConfigPanel(schema.title || id, () => Config.pluginPanel(id), async () => {
             const updates = Config.collectValues();
             const cfg = Config.applyPluginUpdates(id, updates);
             await API.savePluginConfig(id, cfg);
             this.showToast('插件配置已保存（重启主程序生效）');
-        });
+        }, srcEl);
     },
 
     // 普通配置面板（保存到 config.yml）,
-    _openConfigPanel(title, fn, onSave) {
+    _openConfigPanel(title, fn, onSave, srcEl) {
         try {
             const html = fn();
             Modal.show(title, html, async () => {
@@ -281,7 +286,7 @@ const App = {
                 } catch (e) {
                     this.showToast('保存失败: {msg}', true, { msg: e.message });
                 }
-            });
+            }, srcEl);
         } catch (e) {
             console.error('Error rendering panel:', e);
             this.showToast('面板渲染失败: {msg}', true, { msg: e.message });

@@ -58,11 +58,11 @@ class StardewAgentController(
         self._ui_wait_count = 0
 
         p0 = None
-        if health <= max_health * 0.25:
+        if health <= max_health * self.p0_health_ratio:
             p0 = "health_critical"
-        elif energy <= 8:
+        elif energy <= self.p0_energy_min:
             p0 = "energy_depleted"
-        elif clock >= 2500:
+        elif clock >= self.p0_sleep_clock:
             p0 = "past_midnight"
         if p0:
             now = time.time()
@@ -117,8 +117,11 @@ class StardewAgentController(
                 step_now, self.active_step = self.active_step, None
                 self._escalate(ExecResult(ok=False, needs_escalation=True, escalation_reason=reason))
                 return {"skipped": "window", "escalated": True, "step": step_now.step_id}
-            if self._start_task(self.active_step):
+            status = self._start_task(self.active_step)
+            if status == "started":
                 return self._step_task()
+            if status == "escalated":
+                return {"escalated": "task_rejected"}
 
         step = self.active_step
         if not step:
@@ -181,16 +184,25 @@ class StardewAgentController(
         game = meta.get("game") or {}
         cur = str(player.get("location") or "")
         pos = (int(player.get("tile_x") or 0), int(player.get("tile_y") or 0))
-        tools = [str(i.get("name") or "") for i in (meta.get("inventory") or []) if i.get("name")]
+        inv = [i for i in (meta.get("inventory") or []) if i.get("name")]
+        tools = [str(i.get("name") or "") for i in inv if i.get("is_tool")]
+        if not tools:
+            tool_kw = ("斧", "镐", "锄", "喷壶", "水壶", "镰", "鱼竿", "剑", "axe", "pickaxe", "hoe", "can", "scythe", "rod", "sword")
+            tools = [str(i.get("name") or "") for i in inv if any(k in str(i.get("name") or "").lower() for k in tool_kw)]
         local_objs: List[Dict[str, Any]] = []
         if self.world is not None:
             grid_payload = self.world.map_payload(cur) or {}
-            for o in (grid_payload.get("objects") or [])[:16]:
+            scored_objs = []
+            for o in (grid_payload.get("objects") or []):
+                ox, oy = int(o.get("x") or 0), int(o.get("y") or 0)
+                scored_objs.append((abs(ox - pos[0]) + abs(oy - pos[1]), ox, oy, o))
+            scored_objs.sort(key=lambda item: item[0])
+            for _, ox, oy, o in scored_objs[:16]:
                 local_objs.append({
-                    "id": f"{str(o.get('name'))}:{int(o.get('x') or 0)}:{int(o.get('y') or 0)}",
+                    "id": f"{str(o.get('name'))}:{ox}:{oy}",
                     "type": str(o.get("type") or "object"),
                     "name": str(o.get("name") or ""),
-                    "position": [int(o.get("x") or 0), int(o.get("y") or 0)],
+                    "position": [ox, oy],
                 })
         local_ents: List[Dict[str, Any]] = []
         for e in (meta.get("pets") or []):
@@ -207,7 +219,7 @@ class StardewAgentController(
             "max_energy": player.get("max_energy"),
             "health": player.get("health"),
             "max_health": player.get("max_health"),
-            "free_slots": max(0, int(player.get("inventory_slots") or 36) - int(player.get("used_slots") or 0)),
+            "free_slots": max(0, int(player.get("inventory_slots") or 12) - int(player.get("used_slots") or 0)),
             "is_festival": game.get("festival"),
             "menu": (meta.get("menu") or {}).get("type") or "",
         }
@@ -234,127 +246,24 @@ class StardewAgentController(
         cap = (step.params or {}).get("capability") if isinstance(step.params, dict) else None
         if self.wt is None:
             return ExecResult(ok=False, needs_escalation=True, escalation_reason="WT 未装配，拒绝绕过语义接地执行")
-        if cap:
-            caps = (self._state_brief().get("capabilities") or [])
-            spec = next((c for c in caps if c.get("id") == cap), None)
-            if spec and not spec.get("available"):
-                return ExecResult(ok=False, needs_escalation=True,
-                                  escalation_reason=f"{cap} 前置不足：{spec.get('blocked_reason')}")
-            if cap == "upgrade_backpack":
-                from ..execution.upgrades import buy_backpack
+        if cap and cap != "facility_batch":
+            from ..execution.services import run_service
 
-                res = buy_backpack(self.executor, self.rest, self._set_progress)
-                return res
-            if cap == "upgrade_tool":
-                from ..execution.upgrades import upgrade_tool
-
-                res = upgrade_tool(self.executor, self.rest, str((step.params or {}).get("tool") or ""),
-                                    self._set_progress)
-                return res
-            if cap == "upgrade_house":
-                from ..execution.upgrades import upgrade_house
-
-                res = upgrade_house(self.executor, self.rest, self._set_progress)
-                return res
-            if cap == "furniture_interact":
-                name = str((step.params or {}).get("name") or "")
-                if "TV" in name.upper() or "电视" in name:
-                    intent = str(getattr(step, "intent_text", "") or "")
-                    channel = "Fortune" if "运势" in intent else ("Weather" if "天气" in intent else "Program")
-                    ack = self.rest.command("watch_tv", {"channel": channel}, timeout=300.0)
-                    return ExecResult(mode="furniture", action="watch_tv", ok=bool(ack.get("ok")),
-                                      message=str(ack.get("result") or "")[:800])
-                brief = self._state_brief()
-                target = next((f for f in (brief.get("furniture") or [])
-                               if f.get("name") == name), None)
-                if target is None:
-                    return ExecResult(ok=False, needs_escalation=True,
-                                      escalation_reason=f"当前地图找不到家具 {name}")
-                res = ExecResult(mode="furniture")
-                self.executor.interact_at((int(target["x"]), int(target["y"])), res, self._set_progress)
-                return res
-            if cap == "event_skip":
-                ack = self.rest.command("skip_event", {}, timeout=120.0)
-                return ExecResult(mode="event_skip", action="skip_event", ok=bool(ack.get("ok")),
-                                  message=str(ack.get("result") or "")[:300])
-            if cap == "festival_join":
-                ack = self.rest.command("festival", {"action": "enter"}, timeout=600.0)
-                res = ExecResult(mode="festival", action="festival_enter", ok=bool(ack.get("ok")),
-                                 message=str(ack.get("result") or "")[:300])
-                res.needs_escalation = True
-                res.escalation_reason = res.message or "节日界面由主 LLM/UI 处理"
-                return res
-            if cap == "ship_all":
-                moved = ExecResult(mode="ship_all")
-                if not self.executor._ensure_at_shipping_bin(moved, self._set_progress):
-                    return ExecResult(ok=False, needs_escalation=True,
-                                      escalation_reason=moved.message or "走不到农场发货箱")
-                meta_now = self.rest.state().get("meta") or {}
-                names = [str(i.get("name")) for i in (meta_now.get("inventory") or [])
-                         if not i.get("is_tool") and int(i.get("count") or 0) > 0]
-                if not names:
-                    return ExecResult(ok=False, needs_escalation=True,
-                                      escalation_reason="背包里没有可出货的非工具物品")
-                failed = []
-                for name in names:
-                    a = self.executor._command("ship_items", {"item": name}, timeout=300.0)
-                    if not a.get("ok"):
-                        failed.append(f"{name}:{str(a.get('result') or a.get('error') or '')[:80]}")
-                if failed:
-                    return ExecResult(ok=False, mode="ship_all", action="ship_items", needs_escalation=True,
-                                      escalation_reason="部分物品未能放进发货箱：" + "；".join(failed)[:600])
-                return ExecResult(ok=True, mode="ship_all", action="ship_items",
-                                  message=f"已把 {len(names)} 种非工具物品放进发货箱")
-            if cap == "sell_items":
-                from ..execution.economy import sell_item
-
-                params = step.params or {}
-                raw_items = params.get("items")
-                if isinstance(raw_items, list):
-                    wanted = [str(x) for x in raw_items if str(x).strip()]
-                else:
-                    one = str(params.get("item") or "").strip()
-                    wanted = [one] if one else []
-                if not wanted:
-                    return ExecResult(ok=False, needs_escalation=True,
-                                      escalation_reason="sell_items 缺少 item/items")
-                menu = (self.rest.state().get("meta") or {}).get("menu") or {}
-                if menu.get("type") != "ShopMenu":
-                    return ExecResult(ok=False, needs_escalation=True,
-                                      escalation_reason="当前不在 ShopMenu，无法出售；请先规划去商店或改为 ship_all")
-                messages = []
-                failed = []
-                for name in wanted:
-                    r = sell_item(self.executor, self.rest, name, self._set_progress)
-                    if r.ok:
-                        messages.append(str(r.message or "")[:120])
-                    else:
-                        failed.append(str(r.message or name)[:120])
-                if failed:
-                    return ExecResult(ok=False, mode="sell_items", action="sell_items", needs_escalation=True,
-                                      escalation_reason="出售失败：" + "；".join(failed)[:600])
-                return ExecResult(ok=True, mode="sell_items", action="sell_items",
-                                  message="；".join(messages)[:800])
-            if cap == "place_item":
-                from ..execution.place import place_item
-
-                tile = (step.params or {}).get("tile")
-                target = (int(tile[0]), int(tile[1])) if isinstance(tile, (list, tuple)) and len(tile) >= 2 else None
-                return place_item(self.executor, self.rest,
-                                  str((step.params or {}).get("item") or ""), target, self._set_progress)
-            if cap == "buy_animal":
-                from ..execution.economy import buy_animal
-
-                return buy_animal(self.executor, self.rest,
-                                  str((step.params or {}).get("animal") or ""), self._set_progress)
-            if cap == "machine_collect" and self.executor is not None:
-                from ..tasks.machine_task import MachineTask
-
-                task = MachineTask(executor=self.executor, world=self.world, rest=self.rest,
-                                   progress=self._set_progress,
-                                   item=str((step.params or {}).get("item") or ""))
-                res = task.step()
-                return res
+            try:
+                return run_service(
+                    str(cap),
+                    dict(step.params or {}),
+                    self.executor,
+                    self.rest,
+                    self.world,
+                    self._set_progress,
+                )
+            except Exception as exc:  # noqa: BLE001 - 能力实现抛错不能打穿 tick，必须转成升级
+                detail = f"{type(exc).__name__}: {exc}"
+                self.audit.record("service_error", str(cap), False, [detail], step.step_id)
+                self.last_error = f"能力 {cap} 执行异常：{detail}"
+                return ExecResult(ok=False, mode="service_error", needs_escalation=True,
+                                  escalation_reason=f"能力 {cap} 执行异常：{detail}")
         epoch = self.plan_epoch
         try:
             wt_out, report, meta = self._ground_step(step)

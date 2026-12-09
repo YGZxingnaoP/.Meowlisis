@@ -7,16 +7,28 @@ from typing import Any, Dict
 
 from ..executor_v2 import ExecResult
 from ..game_clock import clock_minutes, parse_window
+from ..grounding.wt_service import WTError
 from ..rest_client import StardewRestError
 from ..schemas_v2 import MacroPlanStep
 
 class ControlTasksMixin:
-    def _start_task(self, step: MacroPlanStep) -> bool:
-        """从宏步骤 params 启动长任务；只有明确的 mine/farm 才启动。"""
+    def _task_rejected(self, step: MacroPlanStep, reason: str) -> str:
+        """WT 拒收/合法升级：清步并交主 LLM，禁止继续落回 _ground_and_execute。"""
+        self.last_error = reason
+        step.status = "escalated"
+        self.active_step = None
+        self._escalate(ExecResult(ok=False, needs_escalation=True, escalation_reason=reason))
+        return "escalated"
+
+    def _start_task(self, step: MacroPlanStep) -> str:
+        """从宏步骤 params 启动长任务；返回 started / skipped / escalated。"""
         self._current_step_intent = step.intent_text
         params = step.params if isinstance(step.params, dict) else {}
         mine = params.get("mine")
         leave_intent = any(k in step.intent_text for k in ("离开矿洞", "出矿", "回家", "撤退"))
+        if leave_intent and str(getattr(step.target_hint, "kind", "")) == "mine":
+            step.params = dict(params, capability="leave_mine")
+            return "skipped"
         if not isinstance(mine, dict) and str(getattr(step.target_hint, "kind", "")) == "mine" and not leave_intent:
             mine = {"game_hours": 3.0}
         if isinstance(mine, dict):
@@ -34,7 +46,12 @@ class ControlTasksMixin:
                     mine["game_hours"] = 3.0
             if self.wt is None:
                 raise RuntimeError("MineTask 启动前 WT 未装配")
-            wt_out, _report, _meta = self._ground_step(step)
+            try:
+                wt_out, _report, _meta = self._ground_step(step)
+            except WTError as exc:
+                return self._task_rejected(step, f"WT 拒收，无法启动挖矿：{exc}")
+            if wt_out.destination_resolution_mode == "escalate_to_main_llm" or wt_out.needs_escalation.get("required"):
+                return self._task_rejected(step, f"WT 判定挖矿需升级：{wt_out.arrival_action.escalation_reason}")
             from ..mine_task import MineTask
 
             self.task = MineTask(
@@ -50,12 +67,17 @@ class ControlTasksMixin:
             self._task_stall = 0
             self._task_review_pending = False
             self.live_context.current_activity = f"开始挖矿 session：{self.task.brief()}"
-            return True
+            return "started"
         farm = params.get("farm")
         if isinstance(farm, dict):
             if self.wt is None:
                 raise RuntimeError("FarmTask 启动前 WT 未装配")
-            wt_out, _report, _meta = self._ground_step(step)
+            try:
+                wt_out, _report, _meta = self._ground_step(step)
+            except WTError as exc:
+                return self._task_rejected(step, f"WT 拒收，无法启动农活：{exc}")
+            if wt_out.destination_resolution_mode == "escalate_to_main_llm" or wt_out.needs_escalation.get("required"):
+                return self._task_rejected(step, f"WT 判定农活需升级：{wt_out.arrival_action.escalation_reason}")
             from ..farm_task import FarmTask
 
             win = parse_window(step.stop_condition)
@@ -71,11 +93,8 @@ class ControlTasksMixin:
             self._task_stall = 0
             self._task_review_pending = False
             self.live_context.current_activity = f"开始农活：{self.task.brief()}"
-            return True
+            return "started"
         if str(params.get("capability") or "") == "facility_batch":
-            if self.wt is None:
-                raise RuntimeError("FacilityTask 启动前 WT 未装配")
-            self._ground_step(step)
             from ..tasks.facility_task import FacilityTask
 
             self.task = FacilityTask(executor=self.executor, world=self.world, rest=self.rest,
@@ -84,12 +103,17 @@ class ControlTasksMixin:
             self._task_stall = 0
             self._task_review_pending = False
             self.live_context.current_activity = "开始设施交互"
-            return True
+            return "started"
         machine = params.get("machine")
-        if isinstance(machine, dict) or machine is True or str(params.get("capability") or "") == "machine_collect":
+        if isinstance(machine, dict) or machine is True:
             if self.wt is None:
                 raise RuntimeError("MachineTask 启动前 WT 未装配")
-            self._ground_step(step)
+            try:
+                wt_out, _report, _meta = self._ground_step(step)
+            except WTError as exc:
+                return self._task_rejected(step, f"WT 拒收，无法启动机器任务：{exc}")
+            if wt_out.destination_resolution_mode == "escalate_to_main_llm" or wt_out.needs_escalation.get("required"):
+                return self._task_rejected(step, f"WT 判定机器任务需升级：{wt_out.arrival_action.escalation_reason}")
             from ..tasks.machine_task import MachineTask
 
             machine_item = str(params.get("item") or (machine.get("item") if isinstance(machine, dict) else "") or "")
@@ -99,8 +123,8 @@ class ControlTasksMixin:
             self._task_stall = 0
             self._task_review_pending = False
             self.live_context.current_activity = "开始收机器产物"
-            return True
-        return False
+            return "started"
+        return "skipped"
 
     def _step_task(self) -> Dict[str, Any]:
         """推进当前长任务并按停滞情况结束。"""
@@ -196,6 +220,12 @@ class ControlTasksMixin:
         }.get(reason, reason)
         self.live_context.current_activity = activity
         self.live_context.current_thought = f"P0 打断：{reason}"
+        if reason == "health_critical" and getattr(self, "moments", None) is not None:
+            self.moments.mark_danger(
+                int(self.live_context.health or 1),
+                max(1, int(self.live_context.max_health or 1)),
+                str(self.live_context.location or ""),
+            )
         self._survival_notice = f"{activity}；这是保命打断，不是正常行动。你当时是什么感受、怕不怕，自己写进 notes/日记。"
         self._p0_action = reason
         self.macro = None
@@ -222,6 +252,16 @@ class ControlTasksMixin:
         max_health = max(1, int(p.get("max_health") or 1))
         energy = int(p.get("energy") or 0)
         clock = int((meta.get("game") or {}).get("time") or 600)
+        # 回血后恢复正常活动：白天因 health_critical 触发 P0、吃药/离开矿洞后血量已回到
+        # 安全线以上且未到 23:00，就不该再"回家睡觉"白废一天。
+        if self._p0_action == "health_critical" \
+                and not loc.startswith(("UndergroundMine", "MineShaft")) \
+                and health > max_health * float(getattr(self, "p0_health_ratio", 0.5) or 0.5) \
+                and clock < 2300:
+            self._p0_action = ""
+            self._survival_notice = ""
+            self.live_context.current_thought = ""
+            return {"p0_recovered": "health_critical", "health": health, "clock": clock}
         if loc.startswith(("UndergroundMine", "MineShaft")):
             from ..mine_task import MineTask
 
@@ -243,13 +283,15 @@ class ControlTasksMixin:
             if edible > 0 and int(it.get("count") or 0) > 0:
                 food = str(it.get("name") or "")
                 break
-        if health <= max_health * 0.5 and food:
+        eat_ratio = max(0.5, float(getattr(self, "p0_health_ratio", 0.5) or 0.5) + 0.1)
+        if health <= max_health * eat_ratio and food:
             try:
                 ack = self.rest.command("eat", {"item": food}, timeout=60.0)
             except StardewRestError as exc:
                 return {"p0": self._p0_action, "action": "eat", "error": str(exc)}
-            self.memory.add_event("risk", f"P0 吃 {food} 回血", importance=3,
-                                  clock=self.live_context.clock, location=loc)
+            if self.memory is not None:
+                self.memory.add_event("risk", f"P0 吃 {food} 回血", importance=3,
+                                      clock=self.live_context.clock, location=loc)
             self._refresh_snapshot(meta)
             return {"p0": self._p0_action, "action": "eat", "ok": bool(ack.get("ok"))}
         if loc != "FarmHouse":

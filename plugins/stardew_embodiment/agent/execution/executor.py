@@ -115,13 +115,13 @@ class StardewExecutorV2(ExecutorBaseMixin, ExecutorPrimitivesMixin, ExecutorPlac
             if not self._track(kind, entity_name, result, progress):
                 result.needs_escalation = True
                 result.escalation_reason = f"到了 {dest_map} 但追不到 {entity_name or '目标实体'}，交主 LLM"
-                result.ok = True
                 return finish()
             result.ok = self._run_primitive(wt, step, result, progress, target_tile=tile, target_name=entity_name)
             self._apply_owner(wt, result)
             return finish()
 
         if kind in ("pet", "animal") and wt.arrival_action.primitive_cmd in ("pet_animal", "interact", "collect_forage"):
+            ptile = tile
             for round_i in range(3):
                 pet = self._live_pet(entity_name)
                 if not pet or not pet.get("tile"):
@@ -155,6 +155,10 @@ class StardewExecutorV2(ExecutorBaseMixin, ExecutorPrimitivesMixin, ExecutorPlac
                     ptile = nt
                 if abs(ptile[0] - me[0]) + abs(ptile[1] - me[1]) <= 1:
                     break
+            if ptile is None:
+                result.needs_escalation = True
+                result.escalation_reason = f"拿不到 {entity_name or '宠物'} 的实时坐标，交主 LLM"
+                return finish()
             result.ok = self._run_primitive(wt, step, result, progress, target_tile=ptile, target_name=entity_name)
             self._apply_owner(wt, result)
             return finish()
@@ -178,7 +182,14 @@ class StardewExecutorV2(ExecutorBaseMixin, ExecutorPrimitivesMixin, ExecutorPlac
         if tile and wt.move_strategy in ("move_to_tile", "cross_map_then_act", "move_to_area"):
             if wt.arrival_action.primitive_cmd == "fish":
                 tile = self._repair_fish_tile(dest_map or self._map(meta), tile, progress) or tile
-            if not self._walk_to(tile, result, progress):
+            walk_target = tile
+            if wt.arrival_action.primitive_cmd in (
+                "interact", "chop_tree", "mine_rock", "use_tool", "store_items", "tidy_backpack", "ship_items"
+            ):
+                stand = self._adjacent_stand(self._map(self._meta()), tile)
+                if stand is not None:
+                    walk_target = stand
+            if not self._walk_to(walk_target, result, progress):
                 return finish()
         result.ok = self._run_primitive(wt, step, result, progress, target_tile=tile)
         self._apply_owner(wt, result)

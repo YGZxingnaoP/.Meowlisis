@@ -20,6 +20,15 @@
     Config.filterSimple = function (root, cardId) {
         const keep = Config.SIMPLE[cardId];
         if (!keep || !root) return;
+        // 兜底：如果一个 data-path 都对不上白名单，说明这块面板根本不是这张卡的
+        // （典型是 Modal.source 残留了上一次点过的卡）。这时照白名单删会把整块
+        // 面板删空 —— 宁可原样显示，也不要给用户一个只有标题的空面板。
+        const paths = Array.prototype.map.call(
+            root.querySelectorAll('[data-path]'), function (el) { return el.dataset.path || ''; });
+        const anyHit = paths.some(function (p) {
+            return keep.some(function (k) { return p === k || p.indexOf(k + '.') === 0; });
+        });
+        if (paths.length && !anyHit) return;
         root.querySelectorAll('[data-path]').forEach(function (el) {
             // 页签（礼物 / API / 端口）是卡片的详细部分，不参与精简：
             // 否则「基本」卡的 API 页签会被这条规则整片删掉，面板看起来是空的。

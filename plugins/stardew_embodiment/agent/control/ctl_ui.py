@@ -40,6 +40,9 @@ class ControlUIMixin:
                 return self._record_stuck_context(menu, ui_type, seq)
             return {"ui": ui_type, "waiting": True, "reason": "same_menu_seq"}
         self._ui_wait_count = 0
+        auto = self._auto_close_notice(menu, ui_type, seq)
+        if auto is not None:
+            return auto
         if self.llm_chat_fn is None:
             raise RuntimeError("界面需要主 LLM 决策但没有主 LLM：禁止本地代选/代关")
 
@@ -49,7 +52,8 @@ class ControlUIMixin:
             ui_type = str(menu.get("type") or "")
             if not ui_type:
                 self._ui_seq_done = seq
-                self._ui_replan_reason = "对话读完后需要重新决策（内容已进 last_dialogue/transcript）"
+                if not self.macro_queue:
+                    self._ui_replan_reason = "对话读完后需要重新决策（内容已进 last_dialogue/transcript）"
                 return {"ui": "Dialogue", "closed": True, "transcript": transcript}
             if not menu.get("is_question") and not menu.get("options"):
                 self._ui_seq_done = int(menu.get("menu_seq") or seq)
@@ -59,6 +63,9 @@ class ControlUIMixin:
 
         actions = self._decide_ui(menu, ui_type)
         if not actions:
+            escaped = self._force_escape_ui(menu, ui_type, seq)
+            if escaped is not None:
+                return escaped
             self.last_error = f"界面 {ui_type} 未能从主 LLM 得到可执行动作，保留现场"
             return {"ui": ui_type, "error": "LLM 没有给出可执行动作，界面保持原样",
                     "menu_text": str(menu.get("text") or "")[:4000],
@@ -162,9 +169,72 @@ class ControlUIMixin:
         return {"ui": ui_type, "stuck": True, "reason": "menu_stuck_no_safe_action",
                 "last_ui": self._last_ui}
 
+    def _auto_close_notice(self, menu: Dict[str, Any], ui_type: str, seq: int):
+        is_shipping = ui_type == "ShippingMenu"
+        is_plain_level = (ui_type == "LevelUpMenu" and not menu.get("is_profession_chooser")
+                          and not menu.get("choices"))
+        is_plain_letter = ui_type == "LetterViewerMenu" and not menu.get("options")
+        if not (is_shipping or is_plain_level or is_plain_letter):
+            return None
+        note = str(menu.get("text") or "").strip()
+        letter = menu.get("letter") or {}
+        if is_plain_letter and isinstance(letter, dict) and letter.get("body"):
+            note = str(letter.get("body") or "").strip()
+        if note:
+            self._last_dialogue = note[:2000]
+            if self.memory is not None:
+                try:
+                    self.memory.add_event("ui_notice", f"{ui_type}：{note[:100]}", importance=1,
+                                          clock=self.live_context.clock, location=self.live_context.location)
+                except Exception:
+                    pass
+        try:
+            ack = self.rest.command("close_menu", {}, timeout=60.0)
+        except StardewRestError as exc:
+            return {"ui": ui_type, "auto_closed": False, "error": str(exc)}
+        self._ui_seq_done = seq
+        self._ui_last_text = str(menu.get("text") or "")
+        return {"ui": ui_type, "auto_closed": bool(ack.get("ok")),
+                "result": str(ack.get("result") or "")[:200]}
+
+    # 主 LLM 预算耗尽时允许本地强制关闭的"可安全退出"菜单（不含剧情/需选择的界面）
+    _SAFE_ESCAPE_MENUS = frozenset({
+        "ShopMenu", "CarpenterMenu", "Billboard", "AnimalQueryMenu", "PurchaseAnimalsMenu",
+    })
+
+    def _force_escape_ui(self, menu: Dict[str, Any], ui_type: str, seq: int):
+        """LLM 预算耗尽时的脱困兜底。
+
+        菜单不关 → 游戏时钟冻结 → 永不跨天 → start_day 永不触发 → 死锁。
+        对可安全退出的非剧情菜单直接 close_menu，并让上层重新规划。
+        """
+        if ui_type not in self._SAFE_ESCAPE_MENUS:
+            return None
+        try:
+            ack = self.rest.command("close_menu", {}, timeout=60.0)
+        except StardewRestError as exc:
+            return {"ui": ui_type, "stuck": True, "escape_failed": True,
+                    "reason": "llm_budget_exhausted_close_failed", "error": str(exc)}
+        if not ack.get("ok"):
+            return {"ui": ui_type, "stuck": True, "escape_failed": True,
+                    "reason": "llm_budget_exhausted_close_failed",
+                    "result": str(ack.get("result") or "")[:200]}
+        self._ui_seq_done = seq
+        self._ui_last_text = str(menu.get("text") or "")
+        self._ui_wait_count = 0
+        self.last_error = f"界面 {ui_type} 因主 LLM 预算耗尽被本地强制关闭（脱困）"
+        if self.memory is not None:
+            try:
+                self.memory.add_event("ui_escape", f"{ui_type} 预算耗尽强制关闭", importance=1,
+                                      clock=self.live_context.clock, location=self.live_context.location)
+            except Exception:
+                pass
+        return {"ui": ui_type, "auto_closed": True, "escaped": True,
+                "reason": "llm_budget_exhausted_force_close"}
+
     def _decide_ui(self, menu: Dict[str, Any], ui_type: str, last_chance: bool = False) -> List[Dict[str, Any]]:
         """调用主 LLM 决定界面动作，失败返回空并由上层保留现场。"""
-        if self.llm_chat_fn is None or not self._can_main_llm():
+        if self.llm_chat_fn is None or not self._can_ui_llm():
             return []
         state = self._state_brief()
         ui_state = {k: state.get(k) for k in (
@@ -198,7 +268,8 @@ class ControlUIMixin:
             "- sell: {item, count}；只卖背包里确实有的东西。\n"
             "- open_shop: {}；只有在人已到柜台时用。\n"
             "用户目标优先：如果 state.user_goal 提到种子/农场/种地，商店里优先买当季种子，"
-            "别只逛不买；买够能种一季的数量即可。\n"
+            "别只逛不买；买够能种一季的数量即可。商店买完/卖完所需物品后，在本次 actions 末尾附带 "
+            '{"cmd":"close_menu","args":{}} 直接关店，避免多一轮关闭。\n'
             "规则：最多 3 个动作；按界面正文/选项/商品内容决定，不要选和内容无关的选项；"
             "Dialogue 每一页的正文都要看；无选项也要由你决定继续/结束，不能当背景跳过；"
             "不确定就 close_menu；不要解释 JSON。"
@@ -210,10 +281,10 @@ class ControlUIMixin:
         messages = [{"role": "system", "content": system},
                     {"role": "user", "content": json.dumps(user, ensure_ascii=False)}]
         timeout = UI_DECISION_TIMEOUT_SEC if menu.get("type") == "ShippingMenu" else UI_LLM_TIMEOUT_SEC
+        pool = concurrent.futures.ThreadPoolExecutor(max_workers=1)
         try:
-            with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
-                future = pool.submit(self.llm_chat_fn, messages)
-                raw = future.result(timeout=timeout)
+            future = pool.submit(self.llm_chat_fn, messages)
+            raw = future.result(timeout=timeout)
         except concurrent.futures.TimeoutError:
             self.last_error = f"界面决策 LLM 超过 {timeout:.0f}s 硬超时"
             self.audit.record("ui_decision", f"<timeout {timeout}s>", False, ["timeout"], str(menu.get("menu_seq") or ""))
@@ -222,6 +293,8 @@ class ControlUIMixin:
             self.last_error = f"界面决策 LLM 失败：{type(exc).__name__}: {exc}"
             self.audit.record("ui_decision", f"<error {exc}>", False, [str(exc)], str(menu.get("menu_seq") or ""))
             return []
+        finally:
+            pool.shutdown(wait=False, cancel_futures=True)
         approx = (len(system) + len(json.dumps(user, ensure_ascii=False))) // 2
         if not str(raw or "").strip():
             self.last_error = "界面决策 LLM 返回空 content（疑似 reasoning 耗尽）"

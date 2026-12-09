@@ -8,7 +8,7 @@ import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Tuple
 
 import torch
 from peft import PeftModel
@@ -16,17 +16,17 @@ from transformers import AutoModelForCausalLM, AutoTokenizer
 
 _LOCK = threading.Lock()
 _STATE: Dict[str, Any] = {}
+_GRAMMAR_CACHE: Dict[str, Any] = {}
 
 def load_model(base: str, adapter: str | None, use_4bit: bool, gguf: str | None = None,
                gguf_lora: str | None = None, n_ctx: int = 4096) -> Dict[str, Any]:
     if gguf:
-        from llama_cpp import Llama as _Llama
-
         torch_lib = os.path.join(os.path.dirname(torch.__file__), "lib")
         try:
             os.add_dll_directory(torch_lib)
         except (AttributeError, OSError):
             pass
+        from llama_cpp import Llama as _Llama
 
         print(f"[wt-server] gguf={gguf} lora={gguf_lora} n_ctx={n_ctx}", flush=True)
         llm = _Llama(model_path=gguf, n_gpu_layers=-1, n_ctx=n_ctx, verbose=False,
@@ -101,16 +101,32 @@ def schema_required(schema: Any) -> List[str]:
             return [str(x) for x in req]
     return []
 
-def _generate(st: Dict[str, Any], prompt: str, max_new: int, temperature: float) -> str:
+def _generate(st: Dict[str, Any], prompt: str, max_new: int, temperature: float,
+              schema: Any = None) -> Tuple[str, bool, str]:
     tok = st["tokenizer"]
     if st.get("backend") == "llamacpp":
         llm = st["llm"]
+        grammar = None
+        if isinstance(schema, dict):
+            key = json.dumps(schema, ensure_ascii=False, sort_keys=True)
+            if key in _GRAMMAR_CACHE:
+                grammar = _GRAMMAR_CACHE[key]
+            else:
+                try:
+                    from llama_cpp import LlamaGrammar
+
+                    grammar = LlamaGrammar.from_json_schema(key)
+                    _GRAMMAR_CACHE[key] = grammar
+                except Exception as exc:
+                    print(f"[wt-server] GBNF 不可用，降级为自由生成：{type(exc).__name__}: {exc}", flush=True)
         with _LOCK:
             out = llm.create_completion(
                 prompt=prompt, max_tokens=max_new, temperature=max(0.0, temperature),
-                stop=["<|im_end|>", "<|endoftext|>"], echo=False,
+                stop=["<|im_end|>", "<|endoftext|>"], echo=False, grammar=grammar,
             )
-        return (out.get("choices") or [{}])[0].get("text") or ""
+        choice = (out.get("choices") or [{}])[0]
+        return ((choice.get("text") or ""), grammar is not None,
+                str(choice.get("finish_reason") or "stop"))
     model = st["model"]
     inputs = tok(prompt, return_tensors="pt", add_special_tokens=False)
     if torch.cuda.is_available():
@@ -123,7 +139,10 @@ def _generate(st: Dict[str, Any], prompt: str, max_new: int, temperature: float)
             top_p=0.9 if temperature > 0 else None,
             pad_token_id=tok.pad_token_id or tok.eos_token_id,
         )
-    return tok.decode(out[0][inputs["input_ids"].shape[1]:], skip_special_tokens=True)
+    gen_ids = out[0][inputs["input_ids"].shape[1]:]
+    # HF 后端没有 finish_reason，用「是否打满 max_new」判断截断，让上层能拒绝被截断的输出
+    finish = "length" if int(gen_ids.shape[0]) >= max_new else "stop"
+    return tok.decode(gen_ids, skip_special_tokens=True), False, finish
 
 
 def generate(payload: Dict[str, Any]) -> Dict[str, Any]:
@@ -142,7 +161,7 @@ def generate(payload: Dict[str, Any]) -> Dict[str, Any]:
 
     prompt = render(tok, template, messages)
     t0 = time.time()
-    text = _generate(st, prompt, max_new, temperature)
+    text, constrained, finish_reason = _generate(st, prompt, max_new, temperature, schema=schema)
     elapsed = time.time() - t0
 
     parsed = None
@@ -155,19 +174,29 @@ def generate(payload: Dict[str, Any]) -> Dict[str, Any]:
     missing = [k for k in required if not isinstance(parsed, dict) or k not in parsed]
     if (parsed is None or missing) and payload.get("retry_on_invalid", True):
         hint = "上次输出缺少字段：" + ", ".join(missing) + "。请输出完整 JSON，不要省略任何必需字段。"
-        prompt2 = render(tok, template, list(messages) + [{"role": "user", "content": hint}])
-        text = _generate(st, prompt2, max_new, 0.0)
+        retry_msgs = list(messages) + [
+            {"role": "assistant", "content": (raw or text)[:1200]},
+            {"role": "user", "content": hint},
+        ]
+        prompt2 = render(tok, template, retry_msgs)
+        text, _, finish_reason = _generate(st, prompt2, max_new, 0.0, schema=schema)
         raw = extract_json(text)
-        parsed = json.loads(raw) if raw else None
+        try:
+            parsed = json.loads(raw) if raw else None
+        except json.JSONDecodeError as exc:
+            parsed = None
+            self_parse_error = f"JSONDecodeError: {exc}"
         missing = [k for k in required if not isinstance(parsed, dict) or k not in parsed]
 
+    content = raw if raw else text
     return {
-        "choices": [{"message": {"role": "assistant", "content": text}, "finish_reason": "stop"}],
+        "choices": [{"message": {"role": "assistant", "content": content}, "finish_reason": finish_reason}],
         "wt_meta": {
             "elapsed_sec": round(elapsed, 2),
-            "constrained": False,
+            "constrained": bool(constrained),
             "schema_ok": parsed is not None and not missing,
             "missing": missing,
+            "parse_error": locals().get("self_parse_error", ""),
             "adapter": str(st.get("adapter")),
         },
     }

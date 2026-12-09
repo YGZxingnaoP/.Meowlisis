@@ -29,6 +29,7 @@ AREA_BY_MAP: Dict[str, str] = {
     "Saloon": "shop_saloon",
     "Blacksmith": "shop_blacksmith",
     "AnimalShop": "shop_ranch",
+    "ScienceHouse": "shop_carpenter",
     "Carpenter": "shop_carpenter",
     "Hospital": "clinic",
     "AdventureGuild": "adventure_guild",
@@ -51,8 +52,8 @@ AREA_BY_MAP: Dict[str, str] = {
 }
 
 SHOP_MAPS: Tuple[str, ...] = (
-    "SeedShop", "Saloon", "Blacksmith", "AnimalShop", "FishShop",
-    "JojaMart", "Hospital", "AdventureGuild", "ArchaeologyHouse",
+    "SeedShop", "Blacksmith", "FishShop", "AnimalShop", "ScienceHouse",
+    "Saloon", "JojaMart", "Hospital", "AdventureGuild", "ArchaeologyHouse",
 )
 MINE_MAPS: Tuple[str, ...] = ("Mine", "SkullCave", "Caldera")
 

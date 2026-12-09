@@ -17,7 +17,7 @@ from ..schemas_v2 import (
     parse_strict_macro_response,
 )
 
-from .affordances import build_capabilities, build_opportunities
+from .affordances import build_capabilities
 from .ctl_base import MINE_INTERIOR_RE
 
 MAIN_LLM_TIMEOUT_SEC = 45.0
@@ -159,7 +159,7 @@ class ControlPlanningMixin:
             "used_slots": int(player.get("used_slots") or 0),
             "inventory": inventory[:14],
             "seeds": seeds,
-            "free_slots": max(0, int(player.get("inventory_slots") or 36) - int(player.get("used_slots") or 0)),
+            "free_slots": max(0, int(player.get("inventory_slots") or 12) - int(player.get("used_slots") or 0)),
             "has_rod": player.get("has_rod"),
             "nearby_npcs": npcs,
             "pets": pets,
@@ -189,6 +189,7 @@ class ControlPlanningMixin:
             "active_step": self.active_step.intent_text if self.active_step else "",
             "interrupted_task": self.interrupted_task,
             "task": self._task_brief(),
+            "recent_moments": (self.moments.recent_moments(4) if getattr(self, "moments", None) is not None else []),
             "last_error": str(getattr(self, "last_error", "") or ""),
             "errors": errors,
         }
@@ -198,16 +199,13 @@ class ControlPlanningMixin:
         """生成高层能力表。"""
         return build_capabilities(inventory, player, machines, action_tiles, festival, furniture, event_up)
 
-    def _build_opportunities(self, brief):
-        """生成可选机会列表。"""
-        return build_opportunities(brief)
-
     def _request_macro_plan(self, user_intent: Optional[str] = None, reason: str = "") -> None:
         """请求主 LLM 宏计划并严格解析。"""
         if not user_intent and self._sticky_user_goal and time.time() - self._sticky_user_ts < 1800:
             user_intent = self._sticky_user_goal
         brief = self._state_brief()
-        self.ledger.start_day(str(brief.get("game_day") or self.live_context.day_stamp or ""))
+        # 统一用规范化的 day_stamp（不含星期），避免与快照路径格式不一致导致账本反复清零
+        self.ledger.start_day(str(getattr(self.live_context, "day_stamp", "") or brief.get("game_day") or ""))
         if not self._can_main_llm():
             self.live_context.current_activity = "主 LLM 预算耗尽，保留当前界面/状态"
             self.active_step = None
@@ -220,13 +218,15 @@ class ControlPlanningMixin:
             '"target_hint":{"kind":"' + TARGET_KIND_ENUM + '",'
             '"name":null,"location_hint":"unknown"},"priority":1,"stop_condition":"action_completed","params":null}],'
             '"notes":null}\n'
-            "分工：你只决定做什么、做到什么程度；不选工具、不写网格坐标。目的地与动作由本地 WT 解析。\n"
+            "分工：你只决定做什么、做到什么程度；不选工具、不写网格坐标、不手动规划换图步骤。目的地、商店柜台与动作由本地 WT 自动跨图解析。\n"
             "target_hint.kind 必须按意图精确填写，它决定动作族：\n"
             "  砍树/采木=tree，敲石头=rock，清理杂草树枝=debris，纯逛逛=exploration，采野果=forage，\n"
             "  钓鱼=water_shore，给水壶灌水=water_source，种地/浇水/收获=crop，摸宠物=pet/animal，\n"
             "  找 NPC 说话=npc，下矿=mine，卖货出货=shipping_bin，存箱子/整理背包=chest，\n"
-            "  收机器/用机器=machine，看电视=tv，去商店=shop，参加节日=festival，回家睡觉=home。\n"
+            "  收机器/用机器=machine，看电视=tv，去商店买东西或升级背包=shop，参加节日=festival，回家睡觉=home。\n"
             "严禁把砍树写成 exploration，严禁把灌水写成 water_shore（那是钓鱼）。\n"
+            "商店与升级背包：直接用 goal_type=\"location_activity\"、target_hint.kind=\"shop\"（如“去皮埃尔店买防风草种子”、“去升级背包”、“去鱼店买鱼饵”），"
+            "WT 会自动选对商店与柜台打开菜单，随后由你在界面里看价格决策，不需填地图名。\n"
             "决策顺序：1) 有 user_intent 只做它，缺前提最多补 1 步前置；2) 没有就自己决定此刻最值得做的一件事；"
             "3) 确实无事才 wait。\n"
             "从 state 里真实存在的人/宠物/地点/物品自己决定；不要按固定的活动顺序，也不要默认某一种活动。\n"
@@ -236,10 +236,11 @@ class ControlPlanningMixin:
             "系统只给事实，感受和记忆由你自己写进 notes/日记；先确认钱/背包损失，不要当成正常睡醒。\n"
             "state.errors 非空表示上一轮出现真实错误（WT 拒收/执行失败/LLM 失败），必须针对它调整计划，"
             "不要假装没发生。\n"
-            "capabilities 是高层能力及其前置条件；选能力时输出 goal_type=\"capability\"、"
-            "params={\"capability\":\"upgrade_backpack|upgrade_house|upgrade_tool|buy_animal|sell_items|ship_all|"
-            "place_item|machine_collect|facility_batch|furniture_interact|festival_join|event_skip\"}。"
-            "available=false 时先按 blocked_reason 补前置，不要硬做。\n"
+            "专项服务（仅在常规 WT 动作不覆盖且你主动决定时使用）：goal_type=\"capability\"，params={\"capability\":...}：\n"
+            "  制作/料理/进食/取物：craft(recipe,count?)、cook(recipe,count?)、eat(item)、take_items(items)；\n"
+            "  建设/养殖/升级：build(building)、upgrade_house、upgrade_tool(tool?)、buy_animal(animal)、care_animals(door?)、place_item(item)；\n"
+            "  社交/收集/城镇：give_gift(npc,item)、gift_info(npc)、donate_museum、donate_bundles(check_only?)、crack_geodes(item?)、quest_board(accept?)、check_crab_pots；\n"
+            "  出货/节日/设施：ship_all、festival_action(action=enter|greet|start|leave|grange)、facility_batch(action)。\n"
             "价格/材料没有现成数据时自己估、自己记在 notes；猜错就按游戏失败结果自己承担、自己改。\n"
             "时间：state.game_clock 是游戏刻 HH:MM；现实换算见 real_time_note。要限时就把 stop_condition 写成 "
             "'by 17:00'（游戏刻），本地会做可行性检查。\n"
@@ -311,12 +312,15 @@ class ControlPlanningMixin:
         """唯一主 LLM 出口：45s 硬超时 + 空 content 显式报错（禁止静默重试掩盖）。"""
         if self.llm_chat_fn is None:
             raise RuntimeError("主 LLM 未装配")
-        with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
+        pool = concurrent.futures.ThreadPoolExecutor(max_workers=1)
+        try:
             future = pool.submit(self.llm_chat_fn, messages)
             try:
                 raw = future.result(timeout=MAIN_LLM_TIMEOUT_SEC)
             except concurrent.futures.TimeoutError as exc:
                 raise TimeoutError(f"主 LLM 调用超过 {MAIN_LLM_TIMEOUT_SEC:.0f}s 硬超时") from exc
+        finally:
+            pool.shutdown(wait=False, cancel_futures=True)
         text = str(raw or "")
         if not text.strip():
             raise RuntimeError("主 LLM 返回空 content（疑似 reasoning 耗尽）")

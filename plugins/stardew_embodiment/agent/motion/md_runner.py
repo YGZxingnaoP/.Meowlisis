@@ -130,7 +130,12 @@ class MoveDecisionRunnerV3:
         used_model = 0
         replans = 0
         started = time.time()
-        self._clear_blocking_ui()
+        meta0 = self._meta()
+        p0 = meta0.get("player") or {}
+        m0 = meta0.get("menu") or {}
+        if p0.get("event_up") or m0.get("type"):
+            return {"ok": False, "steps": 0, "reason": f"ui_blocked:{m0.get('type') or 'event'}",
+                    "model_steps": 0}
         start_loc = str(((self._meta().get("player") or {}).get("location")) or "")
         recent: List[Tuple[int, int]] = []
         overlaid: set = set()
@@ -275,14 +280,8 @@ class MoveDecisionRunnerV3:
             if ok:
                 continue
             if any(h in msg for h in ("出现界面", "剧情", "对话框")):
-                self._clear_blocking_ui()
-                stuck += 1
-                if stuck >= self.fallback_after_stuck:
-                    return {
-                    "ok": False, "steps": steps, "reason": "stuck_no_fallback",
-                    "model_steps": used_model,
-                }
-                continue
+                return {"ok": False, "steps": steps, "reason": "ui_blocked:walk",
+                        "model_steps": used_model}
             moved = abs(ax - px) + abs(ay - py)
             if moved == 0:
                 if tiles and tuple(tiles[0]) != goal_t:
@@ -317,18 +316,6 @@ class MoveDecisionRunnerV3:
                 "reason": f"max_steps({self.max_steps})，最后位置 {recent[-3:] if recent else '?'}",
                 "model_steps": used_model}
 
-    def _clear_blocking_ui(self) -> None:
-        """挡路界面只清**一次**（避免界面反复出现时被连刷几十次）。"""
-        try:
-            self.rest.command("force_clear_ui", {}, timeout=30.0)
-            return
-        except StardewRestError:
-            pass
-        try:
-            self.rest.command("close_menu", {}, timeout=30.0)
-        except StardewRestError:
-            pass
-
     def _step(self, action: int) -> Tuple[bool, str]:
         try:
             resp = self.rest.step(action)
@@ -359,7 +346,11 @@ class MoveDecisionRunnerV3:
         front = self._front_tile(map_obj, x, y, goal)
         if not front:
             return False, False
-        self._clear_blocking_ui()
+        meta = self._meta()
+        player = meta.get("player") or {}
+        menu = meta.get("menu") or {}
+        if player.get("event_up") or menu.get("type"):
+            return False, False
         tool = MoveDecisionV3Service.tool_for_tile(map_obj, front[0], front[1])
         times = 10 if tool == "axe" else 4
         try:

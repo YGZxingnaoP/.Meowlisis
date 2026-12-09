@@ -36,10 +36,15 @@ DASHBOARD_DIR = Path(__file__).resolve().parent
 INDEX_FILE = DASHBOARD_DIR / "index.html"
 sys.path.insert(0, str(PLUGIN))
 
-SAVE_NAME = "Test_453649310"
-WT_ENDPOINT = "http://127.0.0.1:8089/v1/chat/completions"
-MODEL_NAME = "qwen3-1.7b-wt"
-MD_ONNX = PLUGIN / "checkpoints" / "movedecision_v3" / "movedecision_2d.onnx"
+from agent.config import load_plugin_config
+
+_PLUGIN_CFG = load_plugin_config(PLUGIN)
+SAVE_NAME = _PLUGIN_CFG.save_name or "Test_453649310"
+WT_ENDPOINT = _PLUGIN_CFG.wt_url or "http://127.0.0.1:8089/v1/chat/completions"
+MODEL_NAME = _PLUGIN_CFG.wt_model or "world-translator-v3"
+MD_ONNX = _PLUGIN_CFG.resolve_path(_PLUGIN_CFG.md_onnx_path, PLUGIN)
+MD_MODE = _PLUGIN_CFG.md_mode
+REST_URL = _PLUGIN_CFG.rest_url
 
 # deepseek-flash 定价（人民币 / 百万 token），来自任务给定口径
 PRICE_IN_CNY_PER_M = 1.15
@@ -220,18 +225,23 @@ class Runtime:
 
             self._default_live = LiveContextSnapshot()
 
-            rest = StardewRestClient()
+            rest = StardewRestClient(base_url=REST_URL)
             t0 = time.time()
-            world = WorldData().load()
+            world = WorldData().load(_PLUGIN_CFG.world_data_dir or None)
             self.bus.emit(
                 "status",
                 {"level": "info", "msg": f"世界索引已加载（{round(time.time() - t0, 2)}s）"},
             )
             wt = WorldTranslatorV2Service(
-                GroundedWorldIndex(world), endpoint_url=self.wt_url, model_name=MODEL_NAME
+                GroundedWorldIndex(world),
+                endpoint_url=self.wt_url,
+                model_name=MODEL_NAME,
+                request_timeout=_PLUGIN_CFG.wt_timeout_sec,
+                constrained_decoding=_PLUGIN_CFG.wt_constrained_decoding,
+                live_meta_fn=lambda: (rest.state().get("meta") or {}),
             )
             executor = StardewExecutorV2(rest, world)
-            md = MoveDecisionV3Service(world, str(MD_ONNX))
+            md = MoveDecisionV3Service(world, str(MD_ONNX), mode=MD_MODE)
             if md.available:
                 executor.bind_move(MoveDecisionRunnerV3(rest, world, md))
                 self.bus.emit("status", {"level": "info", "msg": "MoveDecision v3 ONNX 已接入执行器"})
@@ -659,9 +669,9 @@ class Runtime:
         # 6b) 新界面决策（_decide_ui）→ ui 事件，面板能看到内容与动作
         orig_decide_ui = ctl._decide_ui
 
-        def decide_ui(menu: Dict[str, Any], ui_type: str) -> Any:
+        def decide_ui(menu: Dict[str, Any], ui_type: str, last_chance: bool = False) -> Any:
             try:
-                actions = orig_decide_ui(menu, ui_type)
+                actions = orig_decide_ui(menu, ui_type, last_chance=last_chance)
             except Exception as exc:  # noqa: BLE001
                 rt.bus.emit("error", {"where": "decide_ui", "error": f"{type(exc).__name__}: {exc}",
                                       "traceback": traceback.format_exc()[-3000:]})
@@ -730,6 +740,18 @@ class Runtime:
                 },
             )
 
+        def on_moment_candidate(moment: Dict[str, Any]) -> None:
+            rt.bus.emit(
+                "memory",
+                {
+                    "round": rt._round,
+                    "source": "moment_candidate",
+                    "share_kind": str(moment.get("kind") or ""),
+                    "text": str(moment.get("fact") or ""),
+                },
+            )
+
+        ctl.on_moment_candidate = on_moment_candidate
         ctl.on_proactive_share = on_proactive_share
 
     def _plan_source(self) -> str:
@@ -912,7 +934,7 @@ class Runtime:
             "inventory": inventory[:36],
             "used_slots": player.get("used_slots"),
             "free_slots": max(
-                0, int(player.get("inventory_slots") or 36) - int(player.get("used_slots") or 0)
+                0, int(player.get("inventory_slots") or 12) - int(player.get("used_slots") or 0)
             ),
             "menu": {
                 "type": str(menu.get("type") or ""),

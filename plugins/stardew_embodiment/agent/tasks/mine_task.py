@@ -25,7 +25,7 @@ class MineTask(MineCombatMixin, MineTaskBase):
         prev_health = int(getattr(self, "_last_health", 0) or 0)
         took_damage = prev_health > 0 and health < prev_health
         self._last_health = health
-        free_slots = max(0, int(player.get("inventory_slots") or 36) - int(player.get("used_slots") or 0))
+        free_slots = max(0, int(player.get("inventory_slots") or 12) - int(player.get("used_slots") or 0))
         if self.in_mine() and not self.started_clock:
             self.started_clock = clock
             self._ore_baseline = self._ore_count(meta)

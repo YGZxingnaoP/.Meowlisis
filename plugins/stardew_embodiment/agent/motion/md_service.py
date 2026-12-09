@@ -23,18 +23,21 @@ class MoveDecisionV3Service:
         self.onnx_path = onnx_path or ""
         self.session = None
         self.input_names: List[str] = []
+        self.load_error = ""
         self._load(onnx_path)
 
     def _load(self, path: Optional[str]) -> None:
         if not path:
+            self.load_error = "未配置 onnx_path"
             return
         try:
             import onnxruntime as ort
             self.session = ort.InferenceSession(str(path), providers=["CPUExecutionProvider"])
             self.input_names = [i.name for i in self.session.get_inputs()]
-        except Exception:
+        except Exception as exc:  # noqa: BLE001 - 记录真实原因，由插件启动期硬失败
             self.session = None
             self.onnx_path = ""
+            self.load_error = f"{type(exc).__name__}: {exc}"
 
     @property
     def available(self) -> bool:

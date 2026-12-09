@@ -12,6 +12,33 @@ RESOURCE_NAMES: Dict[str, Tuple[str, ...]] = {
     "debris": ("Weeds", "Twig"),
 }
 
+SHOP_COUNTER_SPECS: Dict[str, Tuple[Tuple[str, str, str], ...]] = {
+    "SeedShop": (
+        ("general", "Buy General", "皮埃尔杂货店种子/商品柜台"),
+        ("backpack", "BuyBackpack", "皮埃尔杂货店背包升级柜台"),
+    ),
+    "Blacksmith": (("general", "Blacksmith", "克林特铁匠铺柜台"),),
+    "FishShop": (("general", "Buy Fish", "威利鱼店柜台"),),
+    "AnimalShop": (("general", "AnimalShop", "玛妮牧场柜台"),),
+    "ScienceHouse": (("general", "Carpenter", "罗宾木匠店柜台"),),
+    "Saloon": (("general", "Saloon", "格斯酒吧柜台"),),
+    "Hospital": (("general", "HospitalShop", "哈维诊所柜台"),),
+    "AdventureGuild": (("general", "AdventureShop", "探险家公会柜台"),),
+    "JojaMart": (("general", "JojaShop", "Joja 超市柜台"),),
+}
+
+DEFAULT_SHOP_HOURS: Dict[str, Tuple[int, int]] = {
+    "SeedShop": (900, 1700),
+    "Blacksmith": (900, 1600),
+    "FishShop": (900, 1700),
+    "AnimalShop": (900, 1600),
+    "ScienceHouse": (900, 1700),
+    "Saloon": (1200, 2400),
+    "Hospital": (900, 1500),
+    "AdventureGuild": (1400, 2200),
+    "JojaMart": (900, 2300),
+}
+
 class GroundedWorldIndex:
     """真实导出的只读世界索引（locations / maps / fishing_spots / npcs_and_pets / world_graph）。"""
 
@@ -19,6 +46,9 @@ class GroundedWorldIndex:
         self.world = world
         self.max_reachable = max_reachable
         self._object_cache: Dict[str, Dict[str, List[Dict[str, Any]]]] = {}
+        self._shop_cache: Dict[str, List[Dict[str, Any]]] = {}
+        self._reach_cache: Dict[str, Dict[str, int]] = {}
+        self._fishing_top_cache: Dict[str, List[Dict[str, Any]]] = {}
 
     def _w(self) -> Any:
         if self.world is None:
@@ -31,7 +61,9 @@ class GroundedWorldIndex:
 
     def reachable(self, current_map: str) -> Dict[str, int]:
         """返回当前地图在 max_reachable 跳内的可达地图与跳数。"""
-        return dict(self._w().reachable_maps(current_map, self.max_reachable))
+        if current_map not in self._reach_cache:
+            self._reach_cache[current_map] = dict(self._w().reachable_maps(current_map, self.max_reachable))
+        return dict(self._reach_cache[current_map])
 
     def fishing_spots(self) -> Dict[str, List[Dict[str, Any]]]:
         """返回真实可抛竿站位表。"""
@@ -70,6 +102,42 @@ class GroundedWorldIndex:
         if not bin_info:
             return None
         return (int(bin_info["x"]), int(bin_info["y"]))
+
+    def shop_hours(self, map_name: str) -> Tuple[int, int]:
+        hours = self._w().shop_hours(map_name)
+        if hours and hours != (0, 2400):
+            return int(hours[0]), int(hours[1])
+        return DEFAULT_SHOP_HOURS.get(map_name, (900, 1700))
+
+    def shop_counters(self, map_name: str) -> List[Dict[str, Any]]:
+        if map_name in self._shop_cache:
+            return [dict(c) for c in self._shop_cache[map_name]]
+        specs = SHOP_COUNTER_SPECS.get(map_name) or ()
+        payload = self._w().map_payload(map_name) or {}
+        tiles = payload.get("tile_properties") or []
+        out: List[Dict[str, Any]] = []
+        for counter_key, action_name, label in specs:
+            target = action_name.lower()
+            found = None
+            for t in tiles:
+                props = t.get("props") or {}
+                val = str(props.get("Action") or props.get("TouchAction") or "").strip().lower()
+                if val == target:
+                    try:
+                        found = [int(t.get("x")), int(t.get("y"))]
+                        break
+                    except (TypeError, ValueError):
+                        continue
+            if found is not None:
+                out.append({
+                    "map_name": map_name,
+                    "counter": counter_key,
+                    "action": action_name,
+                    "label": label,
+                    "target_tile": found,
+                })
+        self._shop_cache[map_name] = out
+        return [dict(c) for c in out]
 
     def _map_objects(self, map_name: str) -> Dict[str, List[Dict[str, Any]]]:
         """返回该图 {trees, rocks, debris, chests, machines, tvs} 的真实坐标。"""
@@ -158,14 +226,18 @@ class GroundedWorldIndex:
                 map_name = str(c.get("map_name") or "")
                 if not map_name or map_name not in reach and map_name != current_map:
                     continue
-                out.append({
+                item = {
                     "map_name": map_name,
                     "area_type": str(c.get("area_type") or self.area_type(map_name)),
                     "target_tile": c.get("target_tile"),
                     "reason": str(c.get("reason") or ""),
                     "confidence": float(c["confidence"]) if c.get("confidence") is not None else 0.5,
                     "hops": reach.get(map_name, 0),
-                })
+                }
+                for extra_k in ("counter", "open_hours", "is_open"):
+                    if extra_k in c:
+                        item[extra_k] = c[extra_k]
+                out.append(item)
             brief[key] = out[:limit]
 
         if kind in ("tree", "rock", "debris"):
@@ -175,29 +247,29 @@ class GroundedWorldIndex:
             spots = self.fishing_spots()
             ordered = [m for m in sorted((m for m in spots if spots.get(m)), key=hops)
                        if m in reach or m == current_map][:5]
+            fspots: Dict[str, List[Dict[str, Any]]] = {}
+            for m in ordered:
+                top3 = self._fishing_top_cache.get(m)
+                if top3 is None:
+                    ports = sorted((self._w().portal_tiles(m) or {}).keys())
+                    ref = [int(ports[0][0]), int(ports[0][1])] if ports else None
 
-            def _entry(map_name: str):
-                ports = sorted((self._w().portal_tiles(map_name) or {}).keys())
-                return [int(ports[0][0]), int(ports[0][1])] if ports else None
+                    def _rank(s: Dict[str, Any]):
+                        stand = s.get("stand") or []
+                        if len(stand) != 2:
+                            return (inf,)
+                        if ref is None:
+                            return (0, -int(s.get("clear") or 1))
+                        return (abs(int(stand[0]) - ref[0]) + abs(int(stand[1]) - ref[1]), -int(s.get("clear") or 1))
 
-            def _rank(map_name: str, s: Dict[str, Any]):
-                stand = s.get("stand") or []
-                if len(stand) != 2:
-                    return (inf,)
-                ref = _entry(map_name)
-                if ref is None:
-                    return (0, -int(s.get("clear") or 1))
-                d = abs(int(stand[0]) - ref[0]) + abs(int(stand[1]) - ref[1])
-                return (d, -int(s.get("clear") or 1))
-
-            brief["fishing_spots"] = {
-                m: [
-                    {"stand": list(s["stand"]), "dir": int(s["dir"]), "clear": int(s["clear"])}
-                    for s in sorted((spots.get(m) or []), key=lambda s, mm=m: _rank(mm, s))[:3]
-                    if isinstance(s.get("stand"), list) and len(s["stand"]) == 2
-                ]
-                for m in ordered
-            }
+                    top3 = [
+                        {"stand": list(s["stand"]), "dir": int(s["dir"]), "clear": int(s["clear"])}
+                        for s in sorted((spots.get(m) or []), key=_rank)[:3]
+                        if isinstance(s.get("stand"), list) and len(s["stand"]) == 2
+                    ]
+                    self._fishing_top_cache[m] = top3
+                fspots[m] = [dict(x) for x in top3]
+            brief["fishing_spots"] = fspots
             brief["fishing_maps"] = ordered
 
         elif kind == "water_source":
@@ -230,6 +302,9 @@ class GroundedWorldIndex:
         elif kind == "mine":
             w = self._w()
             entrance = []
+            if current_map.startswith(("UndergroundMine", "MineShaft")):
+                entrance.append({"map_name": current_map, "area_type": "mine_interior",
+                                 "reason": "当前已在地下矿层，继续下潜", "confidence": 0.95})
             for m in w.mine_maps_present():
                 entrance.append({"map_name": m, "area_type": w.area_type(m),
                                  "reason": "真实矿洞入口地点", "confidence": 0.9})
@@ -245,26 +320,32 @@ class GroundedWorldIndex:
 
         elif kind == "shop":
             w = self._w()
+            now_clk = _clock_int(clock)
             shops = []
-            keepers = {
-                "SeedShop": ("Pierre",), "AnimalShop": ("Marnie",), "Blacksmith": ("Clint",),
-                "FishShop": ("Willy",), "Saloon": ("Gus",), "Hospital": ("Harvey",),
-                "ScienceHouse": ("Robin",), "Oasis": ("Sandy",), "Sewer": ("Krobus",),
-                "AdventureGuild": ("Marlon",), "JojaMart": ("Morris",),
-            }
-            for m in w.shop_maps_present():
-                hours = w.shop_hours(m) or (0, 2400)
-                anchor = None
-                for nm in keepers.get(m) or ():
-                    node = w.npc(nm)
-                    pos = (node or {}).get("position") or []
-                    if len(pos) == 2:
-                        anchor = [int(pos[0]), int(pos[1])]
-                        break
-                shops.append({"map_name": m, "area_type": w.area_type(m), "target_tile": anchor,
-                              "reason": f"{m} 真实商店地点（{hours[0]:04d}-{hours[1]:04d} 开门）",
-                              "confidence": 0.8})
-            add_candidates("shops", shops, limit=5)
+            shop_maps = []
+            for m in SHOP_COUNTER_SPECS:
+                if not w.has_map(m):
+                    continue
+                d = 0 if m == current_map else w.hops(current_map, m)
+                if d <= 6:
+                    shop_maps.append((d, m))
+            shop_maps.sort()
+            for d, m in shop_maps:
+                hours = self.shop_hours(m)
+                is_open = hours[0] <= now_clk < hours[1]
+                for c in self.shop_counters(m):
+                    shops.append({
+                        "map_name": m,
+                        "area_type": "shop_backpack" if c["counter"] == "backpack" else w.area_type(m),
+                        "target_tile": c["target_tile"],
+                        "counter": c["counter"],
+                        "open_hours": [hours[0], hours[1]],
+                        "is_open": is_open,
+                        "hops": d,
+                        "reason": f"{c['label']}（{hours[0]:04d}-{hours[1]:04d}{'营业中' if is_open else '未营业'}）",
+                        "confidence": 0.9 if is_open else 0.4,
+                    })
+            brief["shops"] = shops[:10]
 
         elif kind in ("crop", "forage"):
             w = self._w()
@@ -283,6 +364,23 @@ class GroundedWorldIndex:
                     })
             areas.sort(key=lambda a: hops(str(a["map_name"])))
             add_candidates("crop_maps" if kind == "crop" else "forage_maps", areas, limit=4)
+            if kind == "crop":
+                plot_maps = [pm for pm in ("Farm", "IslandWest")
+                             if w.has_map(pm) and (pm == current_map or w.hops(current_map, pm) <= 5)]
+                plot_maps.sort(key=lambda pm: 0 if pm == current_map else w.hops(current_map, pm))
+                plot_items = []
+                for pm in plot_maps:
+                    d = 0 if pm == current_map else w.hops(current_map, pm)
+                    for p in w.farm_plots(pm)[:4]:
+                        plot_items.append({
+                            "map_name": pm, "area_type": "crop_area",
+                            "target_tile": [int(p.get("x") or 0), int(p.get("y") or 0)],
+                            "reason": f"{pm} 真实农田地块",
+                            "confidence": 0.85 if pm == current_map else 0.75,
+                            "hops": d,
+                        })
+                if plot_items:
+                    brief["farm_plots"] = plot_items[:6]
 
         elif kind == "shipping_bin":
             w = self._w()
@@ -294,23 +392,43 @@ class GroundedWorldIndex:
             }] if bin_info else [])
 
         elif kind == "chest":
-            tiles = self._map_objects(current_map)["chests"]
-            brief["chests"] = ([{
-                "map_name": current_map, "area_type": "chest",
-                "target_tile": [tiles[0]["x"], tiles[0]["y"]],
-                "reason": f"{current_map} 真实箱子 {len(tiles)} 个", "confidence": 0.9,
-            }] if tiles else [])
+            w = self._w()
+            scan = [current_map] + [m for m in sorted(reach, key=reach.get) if m != current_map][:8]
+            for extra_m in ("Farm", "FarmHouse"):
+                if extra_m not in scan and w.has_map(extra_m) and w.hops(current_map, extra_m) <= 5:
+                    scan.append(extra_m)
+            chests = []
+            for m in scan:
+                tiles = self._map_objects(m)["chests"]
+                if tiles:
+                    chests.append({
+                        "map_name": m, "area_type": "chest",
+                        "target_tile": [tiles[0]["x"], tiles[0]["y"]],
+                        "reason": f"{m} 真实箱子 {len(tiles)} 个",
+                        "confidence": 0.9 if m == current_map else 0.78,
+                        "hops": 0 if m == current_map else w.hops(current_map, m),
+                    })
+            brief["chests"] = chests[:4]
 
         elif kind in ("machine", "tv"):
+            w = self._w()
             key = "machines" if kind == "machine" else "tvs"
-            tiles = self._map_objects(current_map)[key]
-            brief["interactables"] = [
-                {"map_name": current_map, "area_type": kind,
-                 "target_tile": [t["x"], t["y"]],
-                 "reason": f"{current_map} 真实{kind} {t.get('name') or ''}".strip(),
-                 "confidence": 0.85}
-                for t in tiles[:5]
-            ]
+            scan = [current_map] + [m for m in sorted(reach, key=reach.get) if m != current_map][:8]
+            for extra_m in ("Farm", "FarmHouse", "Cellar"):
+                if extra_m not in scan and w.has_map(extra_m) and w.hops(current_map, extra_m) <= 5:
+                    scan.append(extra_m)
+            items = []
+            for m in scan:
+                d = 0 if m == current_map else w.hops(current_map, m)
+                for t in self._map_objects(m)[key][:3]:
+                    items.append({
+                        "map_name": m, "area_type": kind,
+                        "target_tile": [t["x"], t["y"]],
+                        "reason": f"{m} 真实{kind} {t.get('name') or ''}".strip(),
+                        "confidence": 0.85 if m == current_map else 0.75,
+                        "hops": d,
+                    })
+            brief["interactables"] = items[:6]
 
         elif kind == "home":
             w = self._w()

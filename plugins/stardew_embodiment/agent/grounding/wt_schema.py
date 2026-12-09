@@ -18,11 +18,12 @@ WT_V3_SYSTEM_PROMPT = (
     "tree→chop_tree，rock→mine_rock，debris→clear_area，exploration→explore，"
     "forage→collect_forage，water_shore→fish，water_source→refill_can，crop→harvest/water_crops/"
     "plant_seeds/till_area，pet/animal→pet_animal，npc→interact，mine→enter_mine/descend_mine，"
-    "shipping_bin→ship_items，chest→store_items/tidy_backpack，machine/tv→interact，home→sleep。"
-    "严禁把 explore 当成砍树/清障；严禁把灌水（refill_can）当成钓鱼（fish）；\n"
-    "4) 缺少必需工具（斧头/十字镐/鱼竿/水壶）或需要复杂界面决策（对话选项/买菜/取名/节日/战斗）时，"
+    "shipping_bin→ship_items，chest→store_items/tidy_backpack，machine/tv/shop→interact，home→sleep。"
+    "去商店买东西/升级背包时，按意图选 world_index_brief.shops 里对应的商店与柜台坐标（如升级背包选 SeedShop 的 BuyBackpack 柜台），"
+    "营业中输出 interact 打开菜单；未营业、缺少必需工具（斧头/十字镐/鱼竿/水壶）或节日/复杂剧情时，"
     "输出 execution_owner=escalate_main_llm 并在 escalation_reason 写明真实原因；\n"
-    "5) environment_summary.target_accessibility 必须固定为 \"unknown\"。"
+    "严禁把 explore 当成砍树/清障；严禁把灌水（refill_can）当成钓鱼（fish）；\n"
+    "4) environment_summary.target_accessibility 必须固定为 \"unknown\"。"
 )
 
 WT_V2_SYSTEM_PROMPT = WT_V3_SYSTEM_PROMPT

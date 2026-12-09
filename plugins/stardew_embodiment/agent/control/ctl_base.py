@@ -6,6 +6,7 @@ import threading
 import time
 from typing import Any, Dict, List, Optional
 
+from ..config import StardewConfig
 from ..executor_v2 import ExecResult, StardewExecutorV2
 from ..game_clock import parse_clock
 from ..rest_client import StardewRestClient, StardewRestError
@@ -13,6 +14,7 @@ from ..schemas import LiveContextSnapshot
 from ..schemas_v2 import MacroPlanResponse, MacroPlanStep, RawAuditLogger
 from ..world_data import WorldData
 from ..world_translator_v2 import WorldTranslatorV2Service
+from .moment_detector import MomentDetector
 
 MINE_INTERIOR_RE = re.compile(r"(?:UndergroundMine|MineShaft)(\d+)", re.IGNORECASE)
 
@@ -47,8 +49,16 @@ class TokenLedger:
         self.candidate_retries = 0
 
     def start_day(self, day_stamp: str) -> None:
-        if day_stamp and day_stamp != self.day_stamp:
-            self.day_stamp = day_stamp
+        """按天清零调用计数。
+
+        day_stamp 存在两种写法：快照路径给 "Y1-spring-03"，规划路径给
+        "Y1-spring-03 Mon"。统一只取第一段，避免同一天在两种格式间来回切换时
+        每次调用都清零（那会让每日 LLM 调用上限彻底失效）。
+        """
+        parts = str(day_stamp or "").split()
+        stamp = parts[0] if parts else ""
+        if stamp and stamp != self.day_stamp:
+            self.day_stamp = stamp
             self.calls_today = 0
 
     def record_main_llm(self, prompt_tokens: int, completion_tokens: int) -> None:
@@ -88,12 +98,22 @@ class ControlBaseMixin:
         self.llm_chat_fn = llm_chat_fn
         self.poll_interval = max(0.5, float(poll_interval))
         self.config = dict(config or {})
-        self.max_llm_calls_day = max(1, int(self.config.get("max_llm_calls_per_day") or 20))
+        self.cfg = StardewConfig.from_dict(self.config)
+        self.max_llm_calls_day = self.cfg.max_llm_calls_per_day
+        self.ui_extra_llm_calls = self.cfg.ui_extra_llm_calls
+        self.p0_health_ratio = self.cfg.p0_health_ratio
+        self.p0_energy_min = self.cfg.p0_energy_min
+        self.p0_sleep_clock = self.cfg.p0_sleep_clock
 
         self.playing = False
         self.live_context = LiveContextSnapshot()
         self.ledger = TokenLedger()
-        self.audit = RawAuditLogger()
+        audit_path = self.cfg.resolve_path(self.cfg.audit_log_path) if self.cfg.audit_log else None
+        self.audit = RawAuditLogger(log_path=audit_path)
+        self.moments = MomentDetector(
+            enabled_events=self.cfg.share.events,
+            danger_health_ratio=self.p0_health_ratio,
+        )
 
         self.plan_epoch = 0
         self.macro: Optional[MacroPlanResponse] = None
@@ -108,6 +128,7 @@ class ControlBaseMixin:
         self._dialogue_transcript: List[str] = []
         self._last_dialogue: str = ""
         self.on_proactive_share: Any = None
+        self.on_moment_candidate: Any = None
 
         self._thread: Optional[threading.Thread] = None
         self._stop = threading.Event()
@@ -127,6 +148,7 @@ class ControlBaseMixin:
         self._error_streak = 0
         self._p0_deferred = False
         self._pending_diary_days: List[str] = []
+        self._failed_diary_days: List[str] = []
         self._p0_reason = ""
         self._p0_ts = 0.0
         self._p0_action = ""
@@ -225,6 +247,11 @@ class ControlBaseMixin:
         if self.llm_chat_fn is None:
             return False
         return self.ledger.calls_today < self.max_llm_calls_day
+
+    def _can_ui_llm(self) -> bool:
+        if self.llm_chat_fn is None:
+            return False
+        return self.ledger.calls_today < self.max_llm_calls_day + self.ui_extra_llm_calls
 
     def _current_clock_int(self) -> int:
         """读不到游戏刻时抛错：用默认 06:00 去估算时间窗会直接导致通宵晕倒。"""

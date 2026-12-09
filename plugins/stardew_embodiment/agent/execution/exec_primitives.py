@@ -151,7 +151,17 @@ class ExecutorPrimitivesMixin:
         elif cmd in ("harvest", "water_crops"):
             call_args["max"] = int(args.get("count") or args.get("max") or 300)
         elif cmd in ("interact", "pet_animal", "collect_forage", "pickup"):
-            if cmd == "interact" and target_name and not tile:
+            if cmd == "interact" and step is not None and getattr(getattr(step, "target_hint", None), "kind", "") == "tv":
+                intent_s = str(getattr(step, "intent_text", "") or "")
+                # WT 显式给出的频道优先，其次才按意图文本猜
+                channel = str(args.get("channel") or "").strip()
+                if channel not in ("Weather", "Fortune", "Program"):
+                    channel = "Fortune" if any(k in intent_s for k in ("运势", "幸运", "占卜")) else (
+                        "Program" if any(k in intent_s for k in ("烹饪", "钓鱼", "节目", "教学", "重播")) else "Weather"
+                    )
+                tool = "watch_tv"
+                call_args = {"channel": channel}
+            elif cmd == "interact" and target_name and not tile:
                 call_args["npc"] = target_name
             elif tile:
                 call_args["x"], call_args["y"] = int(tile[0]), int(tile[1])
@@ -213,12 +223,14 @@ class ExecutorPrimitivesMixin:
             if args.get("count"):
                 call_args["count"] = int(args["count"])
         elif cmd == "store_items":
-            chest = self._find_chest(self._map(self._meta()))
+            cur_m = self._map(self._meta())
+            chest = self._find_chest(cur_m)
             if chest is None:
                 result.needs_escalation = True
                 result.escalation_reason = "当前地图没有箱子；需要主 LLM 决定去别处找箱子还是改出货"
                 return False
-            if not self._walk_to(chest, result, progress):
+            stand = self._adjacent_stand(cur_m, chest) or chest
+            if not self._walk_to(stand, result, progress):
                 result.message = f"走不到箱子 {chest}"
                 return False
             call_args["x"], call_args["y"] = int(chest[0]), int(chest[1])
@@ -229,12 +241,14 @@ class ExecutorPrimitivesMixin:
             if args.get("count"):
                 call_args["count"] = int(args["count"])
         elif cmd == "tidy_backpack":
-            chest = self._find_chest(self._map(self._meta()))
+            cur_m = self._map(self._meta())
+            chest = self._find_chest(cur_m)
             if chest is None:
                 result.needs_escalation = True
                 result.escalation_reason = "当前地图没有箱子，无法整理背包"
                 return False
-            if not self._walk_to(chest, result, progress):
+            stand = self._adjacent_stand(cur_m, chest) or chest
+            if not self._walk_to(stand, result, progress):
                 result.message = f"走不到箱子 {chest}"
                 return False
             tool = "tidy_backpack"
@@ -283,21 +297,11 @@ class ExecutorPrimitivesMixin:
                 result.ok = False
                 result.needs_escalation = True
                 result.escalation_reason = f"{cmd} 返回成功但 {key} 未变化，可能没有做到；请重新规划"
+                return False
         if not resp.get("ok") and "背包满了" in result.message:
-            chest = self._find_chest(self._map(self._meta()))
-            if chest is not None:
-                if progress:
-                    progress(f"背包又满了，先去 {chest} 存一轮再重试")
-                if self._walk_to(chest, result, progress):
-                    store = self._command("store_items", {"x": int(chest[0]), "y": int(chest[1])}, timeout=300.0)
-                    result.steps += 1
-                    if progress:
-                        progress(f"存箱子：{str(store.get('result'))[:80]}")
-                    if tile:
-                        self._walk_to(tile, result, progress)
-                    resp = self._command(tool, call_args, timeout=900.0)
-                    result.steps += 1
-                    result.message = str(resp.get("result") or "")[:400]
+            result.needs_escalation = True
+            result.escalation_reason = "背包满了，原语无法继续；由主 LLM 决定存箱/出货/丢弃，本地不擅自整理"
+            return False
         if resp.get("ok") and cmd in ("chop_tree", "mine_rock", "clear_area", "harvest", "collect_forage", "till_area"):
             picked = self._pickup_debris(radius=8, progress=progress)
             if picked:
@@ -305,10 +309,10 @@ class ExecutorPrimitivesMixin:
         meta = self._meta()
         menu = self._complex_menu(meta)
         if menu:
-            result.ok = False
-            result.needs_escalation = True
-            result.escalation_reason = f"{cmd} 之后弹出了复杂界面 {menu}，交主 LLM 决策"
-            return False
+            result.ok = True
+            result.needs_escalation = False
+            result.message = (result.message + f"（已打开 {menu}，由界面层处理）")[:400]
+            return True
         if not resp.get("ok") and cmd in ("pet_animal", "interact") and target_name:
             text0 = str(resp.get("result") or "")
             if "已经摸过" in text0 or "已经聊过" in text0:

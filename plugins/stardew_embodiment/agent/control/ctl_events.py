@@ -36,20 +36,35 @@ class ControlEventsMixin:
             prev_health > 0 and prev_max_health > 0 and prev_health < prev_max_health * 0.4
             and "FarmHouse" in c.location and prev_day and c.day_stamp != prev_day)
         if prev_day and c.day_stamp != prev_day:
-            self._night_summary(day_stamp=prev_day, weather=prev_weather,
-                                location=prev_location, clock=prev_clock)
+            try:
+                self._night_summary(day_stamp=prev_day, weather=prev_weather,
+                                    location=prev_location, clock=prev_clock)
+            except Exception as exc:  # noqa: BLE001 - 记录后继续跨天，避免 1-2 秒无限重试
+                self.last_error = f"跨天总结异常：{type(exc).__name__}: {exc}"
+                self._failed_diary_days.append(prev_day)
             self._on_new_day()
         self._day_stamp = c.day_stamp
+        self.ledger.start_day(c.day_stamp)
+        self._flush_pending_diaries()
         if not prev_day and self.memory is not None and not getattr(self, "_diary_backfill_done", False):
             self._diary_backfill_done = True
             self._backfill_last_diary()
         if self.memory is not None:
-            self.memory.start_day(c.day_stamp, c.clock, c.location)
-            if knocked:
-                text = (f"上一天结束时异常：醒来在{c.location}，前一天最后生命 {prev_health}/{prev_max_health}，"
-                        "可能被打晕/晕倒后回到农舍；钱和物品可能已损失。")
-                self._knocked_out_notice = text
-            if int(game.get("time") or 0) >= 2400 and getattr(self.memory, "_night_done_day", "") != c.day_stamp:
+            try:
+                self.memory.start_day(c.day_stamp, c.clock, c.location)
+            except Exception as exc:  # noqa: BLE001 - 记忆文件损坏必须暴露，但不能卡住跨天
+                self.last_error = f"start_day 失败：{type(exc).__name__}: {exc}"
+        if knocked:
+            text = (f"上一天结束时异常：醒来在{c.location}，前一天最后生命 {prev_health}/{prev_max_health}，"
+                    "可能被打晕/晕倒后回到农舍；钱和物品可能已损失。")
+            self._knocked_out_notice = text
+        if getattr(self, "moments", None) is not None:
+            for moment in self.moments.observe_state(meta, day_stamp=c.day_stamp, clock=c.clock, knocked_out=knocked):
+                self._emit_moment(moment)
+        if self.memory is not None:
+            if (int(game.get("time") or 0) >= 2400
+                    and getattr(self.memory, "_night_done_day", "") != c.day_stamp
+                    and c.day_stamp not in self._failed_diary_days):
                 self._night_summary()
 
     def _backfill_last_diary(self) -> None:
@@ -93,10 +108,27 @@ class ControlEventsMixin:
         self.macro = None
         self.macro_queue.clear()
         self.active_step = None
-        self.maybe_emit_proactive_share("day_started", f"新的一天开始了（{self._day_stamp}）")
+
+    def _emit_moment(self, moment: Dict[str, Any]) -> None:
+        if self.memory is not None and getattr(self.memory, "_day_stamp", ""):
+            try:
+                self.memory.add_event(
+                    str(moment.get("kind") or "milestone"),
+                    str(moment.get("fact") or "")[:120],
+                    importance=3 if moment.get("urgent") else 2,
+                    clock=str(moment.get("clock") or self.live_context.clock),
+                    location=str(moment.get("location") or self.live_context.location),
+                )
+            except Exception:
+                pass
+        if callable(getattr(self, "on_moment_candidate", None)):
+            try:
+                self.on_moment_candidate(dict(moment))
+            except Exception as exc:
+                self.last_error = f"重大时刻回调失败：{type(exc).__name__}: {exc}"
 
     def _poll_events(self) -> None:
-        """轮询游戏事件并写入记忆。"""
+        """轮询游戏事件并触发睡前总结。"""
         try:
             events = self.rest.events()
         except StardewRestError as exc:
@@ -109,15 +141,8 @@ class ControlEventsMixin:
             self._seen_event_keys.add(key)
             self._recent_events.append(ev)
             name = str(ev.get("event") or "")
-            data = ev.get("data") or {}
             if name == "DayEnding":
-                self.maybe_emit_proactive_share("day_ending", "今天忙完了，准备睡觉")
                 self._night_summary()
-            elif name in ("LevelUp", "Achievement"):
-                text = f"{name}: {str(data)[:100]}"
-                self.maybe_emit_proactive_share(name, str(data)[:120])
-                self.memory.add_event(name, text, importance=3,
-                                      clock=self.live_context.clock, location=self.live_context.location)
         self._seen_event_keys = set(list(self._seen_event_keys)[-200:])
         self._recent_events = self._recent_events[-50:]
 
@@ -135,18 +160,39 @@ class ControlEventsMixin:
         clk = str(clock if clock is not None else self.live_context.clock)
         if day in self.memory.diary_written_days:
             return
+        if day in self._failed_diary_days:
+            return
         if not self._can_main_llm():
-            self._pending_diary_days.append(day)
+            if day not in self._pending_diary_days:
+                self._pending_diary_days.append(day)
             return
         prompt = self.memory.build_night_prompt(day, w, loc, clk)
         approx = (len(prompt[0].get("content") or "") + len(prompt[1].get("content") or "")) // 2
-        before = self.ledger.main_llm_calls
-        out = self.memory.write_night_summary(day, w, loc, clk, self.llm_chat_fn)
-        if self.ledger.main_llm_calls == before:
-            self.ledger.record_main_llm(approx, len(str(out.get("diary") or "")) // 2)
+        self.ledger.record_main_llm(approx, 0)
+        try:
+            out = self.memory.write_night_summary(day, w, loc, clk, self.llm_chat_fn)
+        except Exception as exc:  # noqa: BLE001 - 记录失败并当日不再重试，避免无限烧 LLM
+            self.last_error = f"睡前总结失败（当日不再重试）：{type(exc).__name__}: {exc}"
+            self._failed_diary_days.append(day)
+            return
         self.live_context.recent_memory_brief = str(out.get("diary") or "")[:200]
         if day in self._pending_diary_days:
             self._pending_diary_days.remove(day)
+
+    def _flush_pending_diaries(self) -> None:
+        """预算恢复后补写此前因预算不足跳过的日记。
+
+        旧实现里 pending 天数会在入口处直接 return，一旦入队就永远写不出来。
+        """
+        if not self._pending_diary_days:
+            return
+        for day in list(self._pending_diary_days):
+            if self.memory is not None and day in self.memory.diary_written_days:
+                self._pending_diary_days.remove(day)
+                continue
+            if not self._can_main_llm():
+                return
+            self._night_summary(day_stamp=day, weather="", location="", clock="")
 
     def maybe_emit_proactive_share(self, kind: str, message: str, force: bool = False) -> bool:
         """按冷却发送主动分享，送出后才计时。"""
@@ -174,7 +220,15 @@ class ControlEventsMixin:
         return self.live_context.recent_memory_brief
 
     def _record_action_event(self, step: MacroPlanStep, result: ExecResult) -> None:
-        """把完成的动作写入当日流水。"""
+        """把完成的动作写入当日流水并检测候选重大时刻。"""
+        if getattr(self, "moments", None) is not None:
+            for moment in self.moments.observe_action(
+                step, result,
+                location=self.live_context.location,
+                day_stamp=self.live_context.day_stamp,
+                clock=self.live_context.clock,
+            ):
+                self._emit_moment(moment)
         if self.memory is None:
             return
         kind = str(getattr(step.target_hint, "kind", "") or "")

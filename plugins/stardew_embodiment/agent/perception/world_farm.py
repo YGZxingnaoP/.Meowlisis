@@ -108,9 +108,12 @@ class WorldFarmMixin:
                     return False
                 if passability:
                     try:
-                        return bool(passability[y][x])
+                        cell = passability[y][x]
                     except (IndexError, TypeError):
-                        return True
+                        return False
+                    if isinstance(cell, dict):
+                        return bool(cell.get("passable")) and not bool(cell.get("touch_warp"))
+                    return bool(cell)
                 return True
 
             pref = [[0] * (width + 1) for _ in range(height + 1)]

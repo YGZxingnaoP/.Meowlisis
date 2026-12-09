@@ -24,9 +24,11 @@ except ImportError:
             pass
 
 from .agent.agent_controller import StardewAgentController
+from .agent.config import StardewConfig
 from .agent.executor_v2 import StardewExecutorV2
 from .agent.memory_manager import PluginMemoryManager
 from .agent.rest_client import StardewRestClient, StardewRestError
+from .agent.share_bridge import ShareBridge
 from .agent.world_data import WorldData, get_world_data
 from .agent.world_translator_v2 import GroundedWorldIndex, WorldTranslatorV2Service
 
@@ -100,18 +102,20 @@ class StardewControlTool(TriggerTool):
 
 class Plugin(ToolboxPlugin):
     id = "stardew_embodiment"
-    title = "星露谷数字人 v2 (WT v2 + MD v3)"
-    version = "2.0.0"
+    title = "星露谷数字人 v3"
+    version = "3.1.0"
     default_enabled = False
 
     def __init__(self) -> None:
         self.ctx = None
         self.config: Dict[str, Any] = {}
+        self.cfg = StardewConfig()
         self.memory = PluginMemoryManager()
         self.rest = StardewRestClient()
         self.world: Optional[WorldData] = None
         self.wt_service: Optional[WorldTranslatorV2Service] = None
         self.executor: Optional[StardewExecutorV2] = None
+        self.share_bridge: Optional[ShareBridge] = None
         self.controller = StardewAgentController(memory=self.memory)
         self._started = False
 
@@ -135,33 +139,36 @@ class Plugin(ToolboxPlugin):
                 self.startup_error = f"auto_start 失败：{type(exc).__name__}: {exc}"
 
     def _build_runtime(self, cfg: Dict[str, Any]) -> None:
-        """重建世界索引、WT、执行器与控制器。"""
-        base_url = str(cfg.get("game_rest_url") or "http://127.0.0.1:8766")
-        self.rest = StardewRestClient(base_url=base_url)
-        data_dir = str(cfg.get("world_data_dir") or "").strip()
-        self.world = get_world_data(data_dir or None)
+        """重建世界索引、WT、执行器、分享桥与控制器。"""
+        scfg = StardewConfig.from_dict(cfg)
+        self.cfg = scfg
+        self.rest = StardewRestClient(base_url=scfg.rest_url)
+        self.world = get_world_data(scfg.world_data_dir or None)
         index = GroundedWorldIndex(self.world)
         self.wt_service = WorldTranslatorV2Service(
             index,
-            endpoint_url=str(cfg.get("world_translator_url") or "").strip() or None,
-            model_name=str(cfg.get("world_translator_model") or "world-translator-v2"),
+            endpoint_url=scfg.wt_url or None,
+            model_name=scfg.wt_model,
+            request_timeout=scfg.wt_timeout_sec,
+            constrained_decoding=scfg.wt_constrained_decoding,
+            live_meta_fn=lambda: (self.rest.state().get("meta") or {}),
         )
         self.executor = StardewExecutorV2(self.rest, self.world)
-        onnx_path = str(cfg.get("movedecision_onnx_path") or "").strip()
-        if onnx_path:
-            candidate = Path(onnx_path)
-            if not candidate.is_absolute():
-                candidate = Path(__file__).resolve().parent / onnx_path
+        self.startup_error = ""
+        if scfg.md_onnx_path:
+            candidate = scfg.resolve_path(scfg.md_onnx_path, Path(__file__).resolve().parent)
             if not candidate.is_file():
-                raise FileNotFoundError(f"movedecision_onnx_path 指向的模型不存在: {candidate}")
-            onnx_path = str(candidate)
-        mode = str(cfg.get("movedecision_mode") or "astar").lower()
-        if onnx_path and mode != "astar":
-            from .agent.move_decision_v3 import MoveDecisionRunnerV3, MoveDecisionV3Service
-            move_service = MoveDecisionV3Service(self.world, onnx_path, mode=mode)
-            if not move_service.available:
-                raise RuntimeError(f"MoveDecision v3 模型加载失败（{onnx_path}）：{move_service.load_error}")
-            self.executor.bind_move(MoveDecisionRunnerV3(self.rest, self.world, move_service))
+                # 软降级：缺模型不能阻止插件加载，否则全新部署连配置面板都打不开。
+                # v3 执行层已禁用 Mod A* 兜底，所以这里只记录原因，真正开跑时再拦截。
+                self.startup_error = f"MoveDecision v3 模型不存在：{candidate}"
+            else:
+                from .agent.move_decision_v3 import MoveDecisionRunnerV3, MoveDecisionV3Service
+
+                move_service = MoveDecisionV3Service(self.world, str(candidate), mode=scfg.md_mode)
+                if not move_service.available:
+                    self.startup_error = f"MoveDecision v3 模型加载失败（{candidate}）：{move_service.load_error}"
+                else:
+                    self.executor.bind_move(MoveDecisionRunnerV3(self.rest, self.world, move_service))
         llm_fn = self._make_llm_fn()
         self.controller = StardewAgentController(
             rest=self.rest,
@@ -169,14 +176,20 @@ class Plugin(ToolboxPlugin):
             wt_service=self.wt_service,
             executor=self.executor,
             memory=self.memory,
-            llm_chat_fn=llm_fn if cfg.get("llm_decision", True) else None,
-            poll_interval=float(cfg.get("poll_interval") or 2.0),
-            config={
-                "share_cooldown_sec": float(cfg.get("share_cooldown_sec") or 1800),
-                "max_llm_calls_per_day": int(cfg.get("max_llm_calls_per_day") or 20),
-            },
+            llm_chat_fn=llm_fn if scfg.llm_decision else None,
+            poll_interval=scfg.poll_interval,
+            config=cfg,
         )
-        self.controller.on_proactive_share = self._on_proactive_share
+        self.wt_service.audit = self.controller.audit
+        self.share_bridge = ShareBridge(
+            config=scfg.share,
+            ctx=self.ctx,
+            rest=self.rest,
+            llm_chat_fn=llm_fn,
+            live_context=self.controller.live_context,
+            memory=self.memory,
+        )
+        self.controller.on_moment_candidate = self.share_bridge.handle_moment_async
 
     def _make_llm_fn(self):
         """封装主 LLM 调用（45s 硬超时 + 空 content 检测）。"""
@@ -217,12 +230,15 @@ class Plugin(ToolboxPlugin):
             return None
 
         def _fn(messages):
-            with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
+            pool = concurrent.futures.ThreadPoolExecutor(max_workers=1)
+            try:
                 future = pool.submit(raw_chat, messages)
                 try:
                     resp = future.result(timeout=MAIN_LLM_TIMEOUT_SEC)
                 except concurrent.futures.TimeoutError as exc:
                     raise TimeoutError(f"主 LLM 调用超过 {MAIN_LLM_TIMEOUT_SEC:.0f}s 硬超时") from exc
+            finally:
+                pool.shutdown(wait=False, cancel_futures=True)
             content = _content_of(resp)
             if content is None:
                 raise RuntimeError(f"主 LLM 返回无法解析的内容：{type(resp).__name__}")
@@ -233,12 +249,6 @@ class Plugin(ToolboxPlugin):
 
         return _fn
 
-    def _on_proactive_share(self, kind: str, message: str) -> None:
-        ctx = self.ctx
-        fn = getattr(ctx, "proactive_say", None) if ctx is not None else None
-        if callable(fn):
-            fn(message)
-
     def teardown(self) -> None:
         self.controller.stop_thread()
         self.memory.save()
@@ -248,6 +258,9 @@ class Plugin(ToolboxPlugin):
         """连接游戏、加载存档并启动控制线程。"""
         if self.wt_service is None or self.executor is None:
             self._build_runtime(self.config)
+        blocked = str(getattr(self, "startup_error", "") or "")
+        if blocked:
+            return {"ok": False, "reason": f"启动被拦截：{blocked}；请先在配置面板修正 model.md_onnx_path 或恢复模型文件"}
         try:
             self.rest.ping()
         except StardewRestError as exc:
@@ -255,7 +268,7 @@ class Plugin(ToolboxPlugin):
         self.controller.stop_thread()
         self._build_runtime(self.config)
         self.world.update_live(self._fetch_live())
-        save = str(self.config.get("save_name") or "").strip()
+        save = self.cfg.save_name
         state = self.rest.state()
         need_load = not bool(state.get("ready")) or (save and str(state.get("save") or "") != save)
         info = self.controller.start_playing(save=save if need_load else None)

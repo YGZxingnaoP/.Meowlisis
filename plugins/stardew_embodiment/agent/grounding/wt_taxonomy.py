@@ -42,7 +42,7 @@ KIND_TO_PRIMITIVES: Dict[str, FrozenSet[str]] = {
     "chest": frozenset({"store_items", "tidy_backpack"}),
     "machine": frozenset({"interact"}),
     "tv": frozenset({"interact"}),
-    "shop": frozenset(),
+    "shop": frozenset({"interact"}),
     "festival": frozenset(),
     "home": frozenset({"sleep"}),
 }
@@ -111,7 +111,7 @@ FAMILY_TARGET_QUOTAS: Dict[str, int] = {
 }
 
 VAL_MAP_FAMILY: FrozenSet[str] = frozenset({"Forest", "Woods", "Backwoods"})
-TEST_MAP_FAMILY: FrozenSet[str] = frozenset({"Mine", "SkullCave", "Caldera", "Beach", "BeachNightMarket"})
+TEST_MAP_FAMILY: FrozenSet[str] = frozenset({"SkullCave", "Caldera", "Beach", "BeachNightMarket"})
 
 PER_FAMILY_F1_GATES: Dict[str, float] = {
     "chop_tree": 0.92,

@@ -60,6 +60,12 @@ Object.assign(Orbit, {
     _focusCard(name, el, cb) {
         const isLauncher = name === 'launcher';
         const d = this._deck[name];
+        // 先停掉同一条轨道上还在跑的惯性 / 吸附（drag.js 的 stopMotion）。
+        // mouseup 会无条件调一次 snapToCard 把吸附动画排进 rAF，click 才排聚焦动画；
+        // 两条循环写的是同一个 rotation，不停的话聚焦转到位后会被吸附拉回点击前的
+        // 角度 —— 肉眼就是"先聚焦卡片然后归位"。
+        const stopMotion = this._cancelMotion && this._cancelMotion[name];
+        if (stopMotion) stopMotion();
         const base = ((isLauncher ? el._lang : el._ang) || 0) * 180 / Math.PI;
         const getR = () => isLauncher ? this.launcherRotation
             : (name === 'tool' ? this.toolboxRotation : this.rotation);
@@ -75,10 +81,10 @@ Object.assign(Orbit, {
         const cur = getR();
         let goal = -base;
         goal += 360 * Math.round((cur - goal) / 360);        // 就近方向转
-        if (Math.abs(goal - cur) < 0.5) { cb(); return; }
+        if (Math.abs(goal - cur) < 0.5) { this._setAnim(true); cb(); return; }
         // 令牌：下一次点击 / 点空白收起（closeAll）都会把它作废。
         // 少了这一条，「点完卡立刻点空白」时 260ms 后照样会把面板弹出来 —— _cancelPending 只管翻牌那一段。
-        const token = this._focus = {};
+        const token = this._focus = { deck: name };
         this._setAnim(false);
         const t0 = performance.now(), dur = 260;
         const ease = (t) => {

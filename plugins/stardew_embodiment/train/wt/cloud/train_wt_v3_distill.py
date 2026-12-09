@@ -17,7 +17,14 @@ import torch.nn.functional as F
 from torch.utils.data import DataLoader, Dataset, WeightedRandomSampler
 from transformers import AutoModelForCausalLM, AutoTokenizer
 
-CRITICAL_KEYS = ('"destination_resolution_mode"', '"map_name"', '"primitive_cmd"', '"execution_owner"')
+PLUGIN_ROOT = Path(__file__).resolve().parents[3]
+if str(PLUGIN_ROOT) not in sys.path:
+    sys.path.insert(0, str(PLUGIN_ROOT))
+
+from agent.grounding.wt_taxonomy import LOCAL_PRIMITIVES  # noqa: E402
+
+CRITICAL_KEYS = ('"destination_resolution_mode"', '"map_name"', '"primitive_cmd"',
+                 '"execution_owner"', '"required"')
 CRITICAL_WEIGHT = 2.5
 TOP_K = 16
 KL_TEMPERATURE = 2.0
@@ -42,26 +49,37 @@ def tokenizer_fingerprint(tok) -> str:
     payload = json.dumps(sorted(vocab().items()), ensure_ascii=False).encode("utf-8")
     return hashlib.sha256(payload).hexdigest()
 
+def render_no_think(tok, messages: List[Dict[str, str]], add_generation_prompt: bool = False) -> str:
+    """全链路统一模板渲染：训练/推理/线上必须字节级一致（enable_thinking=False）。"""
+    kw: Dict[str, Any] = {"tokenize": False, "add_generation_prompt": add_generation_prompt}
+    tpl = getattr(tok, "chat_template", "") or ""
+    if "enable_thinking" in tpl:
+        kw["enable_thinking"] = False
+    return tok.apply_chat_template(messages, **kw)
+
+
 def encode_record(tok, messages: List[Dict[str, str]], max_length: int) -> Dict[str, Any]:
-    """assistant-only 监督：prefix 部分 label=-100；同时返回 crítico 字段的 token 权重。"""
-    full_text = tok.apply_chat_template(messages, tokenize=False)
-    prefix_text = tok.apply_chat_template(messages[:-1], tokenize=False, add_generation_prompt=True)
-    enc = tok(full_text, return_offsets_mapping=True, truncation=False)
+    """assistant-only 监督：prefix label=-100，返回 prefix_len/assistant_len 供 KL 对齐。"""
+    full_text = render_no_think(tok, messages, add_generation_prompt=False)
+    prefix_text = render_no_think(tok, messages[:-1], add_generation_prompt=True)
+    enc = tok(full_text, return_offsets_mapping=True, truncation=False, add_special_tokens=False)
     ids = list(enc["input_ids"])
     offsets = list(enc["offset_mapping"])
-    prefix_ids = tok(prefix_text, truncation=False)["input_ids"]
+    prefix_ids = tok(prefix_text, truncation=False, add_special_tokens=False)["input_ids"]
     prefix_len = len(prefix_ids)
     if ids[:prefix_len] != prefix_ids:
-        raise RuntimeError("chat template 前缀与完整文本不一致：tokenizer 模板不可逆，无法做 assistant-only loss")
+        raise RuntimeError("chat template 前缀与完整文本不一致（enable_thinking=False / add_special_tokens 不一致）")
     if len(ids) > max_length:
+        if prefix_len >= max_length - 16:
+            raise RuntimeError(f"prefix_len={prefix_len} 超过 max_length={max_length}，请调大 max_length")
         ids = ids[:max_length]
         offsets = offsets[:max_length]
-    labels = [-100] * min(prefix_len, len(ids)) + ids[min(prefix_len, len(ids)):]
+    labels = [-100] * prefix_len + ids[prefix_len:]
     assistant_text = full_text[len(prefix_text):]
     key_spans: List[Tuple[int, int]] = []
     for key in CRITICAL_KEYS:
         for m in re.finditer(re.escape(key), assistant_text):
-            key_spans.append((m.start(), min(len(assistant_text), m.start() + len(key) + 40)))
+            key_spans.append((m.start(), min(len(assistant_text), m.start() + len(key) + 48)))
     base = len(prefix_text)
     weights = []
     for idx, (start, end) in enumerate(offsets):
@@ -71,8 +89,8 @@ def encode_record(tok, messages: List[Dict[str, str]], max_length: int) -> Dict[
         rel_start, rel_end = start - base, end - base
         critical = any(rel_end > a and rel_start < b for a, b in key_spans)
         weights.append(CRITICAL_WEIGHT if critical else 1.0)
-    weights = weights[: len(ids)]
-    return {"ids": ids, "labels": labels, "weights": weights, "prefix_len": prefix_len}
+    return {"ids": ids, "labels": labels, "weights": weights[: len(ids)],
+            "prefix_len": prefix_len, "assistant_len": len(ids) - prefix_len}
 
 class WTDistillDataset(Dataset):
     def __init__(self, rows: List[Dict[str, Any]], tok, max_length: int,
@@ -96,35 +114,39 @@ class WTDistillDataset(Dataset):
 
 def collate(batch: List[Dict[str, Any]]) -> Dict[str, Any]:
     max_len = max(len(b["ids"]) for b in batch)
-    input_ids = torch.zeros((len(batch), max_len), dtype=torch.long)
-    labels = torch.full((len(batch), max_len), -100, dtype=torch.long)
-    weights = torch.zeros((len(batch), max_len), dtype=torch.float)
-    attn = torch.zeros((len(batch), max_len), dtype=torch.long)
+    bsz = len(batch)
+    input_ids = torch.zeros((bsz, max_len), dtype=torch.long)
+    labels = torch.full((bsz, max_len), -100, dtype=torch.long)
+    weights = torch.zeros((bsz, max_len), dtype=torch.float)
+    attn = torch.zeros((bsz, max_len), dtype=torch.long)
+    prefix_lens = torch.zeros((bsz,), dtype=torch.long)
     for i, b in enumerate(batch):
         n = len(b["ids"])
         input_ids[i, :n] = torch.tensor(b["ids"], dtype=torch.long)
         labels[i, :n] = torch.tensor(b["labels"], dtype=torch.long)
         weights[i, :n] = torch.tensor(b["weights"], dtype=torch.float)
         attn[i, :n] = 1
+        prefix_lens[i] = int(b["prefix_len"])
     teacher_ids = None
     teacher_probs = None
     teacher_mask = None
     if all(b.get("teacher") is not None for b in batch):
         t_max = max(int(b["teacher"]["ids"].shape[0]) for b in batch)
-        teacher_ids = torch.zeros((len(batch), t_max, TOP_K), dtype=torch.long)
-        teacher_probs = torch.zeros((len(batch), t_max, TOP_K), dtype=torch.float)
-        teacher_mask = torch.zeros((len(batch), t_max), dtype=torch.float)
+        teacher_ids = torch.zeros((bsz, t_max, TOP_K), dtype=torch.long)
+        teacher_probs = torch.zeros((bsz, t_max, TOP_K), dtype=torch.float)
+        teacher_mask = torch.zeros((bsz, t_max), dtype=torch.float)
         for i, b in enumerate(batch):
             t = b["teacher"]
-            n = int(t["ids"].shape[0])
-            teacher_ids[i, :n] = t["ids"].long()
-            teacher_probs[i, :n] = t["probs"].float()
+            n = min(int(t["ids"].shape[0]), int(b["assistant_len"]))
+            teacher_ids[i, :n] = t["ids"][:n].long()
+            teacher_probs[i, :n] = t["probs"][:n].float()
             teacher_mask[i, :n] = 1.0
     return {"input_ids": input_ids, "attention_mask": attn, "labels": labels, "weights": weights,
-            "teacher_ids": teacher_ids, "teacher_probs": teacher_probs, "teacher_mask": teacher_mask}
+            "prefix_lens": prefix_lens, "teacher_ids": teacher_ids,
+            "teacher_probs": teacher_probs, "teacher_mask": teacher_mask}
 
 def weighted_ce(logits: torch.Tensor, labels: torch.Tensor, weights: torch.Tensor) -> torch.Tensor:
-    """只统计 assistant token 的加权 CE（关键决策字段 2.5x）。"""
+    """只统计 assistant token 的加权 CE；先按 mask 取行再转 float，避免整段 [B,T,V] 爆显存。"""
     shift_logits = logits[:, :-1, :].contiguous()
     shift_labels = labels[:, 1:].contiguous()
     shift_weights = weights[:, 1:].contiguous()
@@ -137,27 +159,35 @@ def weighted_ce(logits: torch.Tensor, labels: torch.Tensor, weights: torch.Tenso
     ce = F.cross_entropy(flat_logits, flat_labels, reduction="none")
     return (ce * flat_weights).sum() / flat_weights.sum().clamp_min(1e-6)
 
-def top16_kl(student_logits: torch.Tensor, teacher_ids: torch.Tensor,
-             teacher_probs: torch.Tensor, mask: torch.Tensor,
-             temperature: float = KL_TEMPERATURE) -> torch.Tensor:
-    """学生仅在其 Top-K 教师支持集上做 KL，避免 151k 全词表 float32 爆显存。"""
+def aligned_top16_kl(student_full_logits: torch.Tensor, prefix_lens: torch.Tensor,
+                     teacher_ids: torch.Tensor, teacher_probs: torch.Tensor,
+                     teacher_mask: torch.Tensor, temperature: float = KL_TEMPERATURE) -> torch.Tensor:
+    """按每条样本 prefix_len-1 精确切片，与教师 Top-16 逐位对齐。"""
     if teacher_ids is None:
         raise RuntimeError("缺少教师软标签，不能计算 KL 项")
-    bsz, seq, _ = student_logits.shape
-    t_max = teacher_ids.shape[1]
-    seq = min(seq, t_max)
-    total = torch.zeros((), device=student_logits.device)
-    denom = torch.zeros((), device=student_logits.device)
+    bsz, full_seq, _ = student_full_logits.shape
+    total = torch.zeros((), device=student_full_logits.device)
+    denom = torch.zeros((), device=student_full_logits.device)
     chunk = 64
-    for start in range(0, seq, chunk):
-        end = min(seq, start + chunk)
-        s = student_logits[:, start:end, :].float() / temperature
-        s_top = torch.gather(F.log_softmax(s, dim=-1), dim=-1, index=teacher_ids[:, start:end, :])
-        t = F.softmax(teacher_probs[:, start:end, :] / temperature, dim=-1)
-        kl = torch.sum(t * (torch.log(t.clamp_min(1e-8)) - s_top), dim=-1)
-        m = mask[:, start:end]
-        total = total + (kl * m).sum()
-        denom = denom + m.sum()
+    for b in range(bsz):
+        s_start = max(0, int(prefix_lens[b].item()) - 1)
+        valid_len = int(teacher_mask[b].sum().item())
+        if valid_len <= 0:
+            continue
+        avail = min(valid_len, full_seq - 1 - s_start)
+        if avail <= 0:
+            continue
+        s_slice = student_full_logits[b, s_start: s_start + avail, :]
+        t_ids = teacher_ids[b, :avail, :]
+        t_lp = teacher_probs[b, :avail, :]
+        for pos in range(0, avail, chunk):
+            end = min(avail, pos + chunk)
+            s_scaled = s_slice[pos:end, :].float() / temperature
+            s_top_lp = torch.gather(F.log_softmax(s_scaled, dim=-1), dim=-1, index=t_ids[pos:end, :])
+            t_p = F.softmax(t_lp[pos:end, :].float() / temperature, dim=-1)
+            kl = torch.sum(t_p * (torch.log(t_p.clamp_min(1e-8)) - s_top_lp), dim=-1)
+            total = total + kl.sum()
+            denom = denom + (end - pos)
     return total / denom.clamp_min(1.0) * (temperature ** 2)
 
 def build_sampler(rows: List[Dict[str, Any]]) -> WeightedRandomSampler:
@@ -191,7 +221,27 @@ def stage_verify(args: argparse.Namespace) -> int:
             raise SystemExit("教师软标签词表指纹与学生不一致：Stage A 必须用同一 tokenizer")
         if blob.get("assistant_ids_hash") != _assistant_ids_hash(tok, rows):
             raise SystemExit("教师软标签与当前数据/模板不匹配：请重跑 Stage A")
-        print("[verify] 教师软标签对齐检查通过")
+        hit = total = 0
+        for idx in range(min(32, len(rows))):
+            enc = encode_record(tok, rows[idx]["messages"], args.max_length)
+            t = blob["records"][idx]
+            gold_ids = enc["ids"][enc["prefix_len"]:]
+            t_ids = t["ids"]
+            n = min(len(gold_ids), int(t_ids.shape[0]))
+            for pos in range(n):
+                total += 1
+                if gold_ids[pos] in t_ids[pos].tolist():
+                    hit += 1
+        ratio = hit / max(1, total)
+        if ratio < 0.85:
+            raise SystemExit(f"[verify 失败] 教师 Top-16 覆盖金标准 token 仅 {ratio:.2%} (<85%)，索引错位")
+        print(f"[verify] 教师 Top-16 对齐命中率 {ratio:.2%}，KL 位置对齐通过")
+    from collections import Counter as _C
+
+    prim = _C(str(r.get("primitive")) for r in rows)
+    zero = [p for p in LOCAL_PRIMITIVES if prim.get(p, 0) == 0]
+    if zero:
+        raise SystemExit(f"[verify 失败] 训练集缺少原语：{zero}")
     for i in range(min(20, len(rows))):
         enc = encode_record(tok, rows[i]["messages"], args.max_length)
         assert len(enc["ids"]) == len(enc["labels"]) == len(enc["weights"])
@@ -206,6 +256,13 @@ def _assistant_ids_hash(tok, rows: List[Dict[str, Any]]) -> str:
         h.update(json.dumps(enc["ids"][enc["prefix_len"]:]).encode("utf-8"))
     return h.hexdigest()
 
+def _messages_hash(rows: List[Dict[str, Any]], upto: int) -> str:
+    h = hashlib.sha256()
+    for r in rows[:upto]:
+        h.update(json.dumps(r["messages"], ensure_ascii=False, sort_keys=True).encode("utf-8"))
+    return h.hexdigest()
+
+
 def stage_extract(args: argparse.Namespace) -> int:
     rows = read_jsonl(args.data_dir / "train.jsonl")
     tok = AutoTokenizer.from_pretrained(args.teacher, trust_remote_code=True)
@@ -214,9 +271,24 @@ def stage_extract(args: argparse.Namespace) -> int:
     model.eval()
     fingerprint = tokenizer_fingerprint(tok)
     records: List[Dict[str, torch.Tensor]] = []
+    done = 0
+    partial = args.logits.with_suffix(".partial.pt")
+    if partial.exists():
+        try:
+            prev = torch.load(partial, map_location="cpu")
+            if (prev.get("partial") and prev.get("fingerprint") == fingerprint
+                    and prev.get("rows_hash") == _messages_hash(rows, len(prev.get("records") or []))):
+                records = list(prev.get("records") or [])
+                done = len(records)
+                print(f"[extract] 从分片续跑：已有 {done}/{len(rows)}", flush=True)
+        except Exception as exc:  # noqa: BLE001 - 分片损坏从头来并暴露
+            print(f"[extract] 分片不可用，从头开始：{type(exc).__name__}: {exc}", flush=True)
+            records, done = [], 0
     started = time.time()
     with torch.no_grad():
         for idx, rec in enumerate(rows):
+            if idx < done:
+                continue
             enc = encode_record(tok, rec["messages"], args.max_length)
             input_ids = torch.tensor([enc["ids"]], device=model.device)
             out = model(input_ids=input_ids)
@@ -229,6 +301,12 @@ def stage_extract(args: argparse.Namespace) -> int:
                             "probs": top.values.to(torch.float16).cpu()})
             if (idx + 1) % 200 == 0:
                 print(f"[extract] {idx + 1}/{len(rows)} 用时 {time.time() - started:.0f}s")
+            if (idx + 1) % 2000 == 0:
+                args.logits.parent.mkdir(parents=True, exist_ok=True)
+                torch.save({"partial": True, "done": idx + 1, "fingerprint": fingerprint,
+                            "rows_hash": _messages_hash(rows, idx + 1),
+                            "records": records}, args.logits.with_suffix(".partial.pt"))
+                print(f"[extract] 分片落盘 {idx + 1} 条", flush=True)
     blob = {"fingerprint": fingerprint,
             "assistant_ids_hash": _assistant_ids_hash(tok, rows),
             "top_k": TOP_K, "records": records}
@@ -238,8 +316,12 @@ def stage_extract(args: argparse.Namespace) -> int:
     print(f"[extract] 完成 {args.logits} ({size_mb:.1f} MB)，进程退出后强师显存释放")
     return 0
 
-def load_teacher_cache(path: Path, expected_hash: str) -> Dict[int, Dict[str, torch.Tensor]]:
+def load_teacher_cache(path: Path, expected_hash: str, expected_fingerprint: str) -> Dict[int, Dict[str, torch.Tensor]]:
     blob = torch.load(path, map_location="cpu")
+    if blob.get("partial"):
+        raise RuntimeError("教师软标签是分片未完成文件：请重跑 Stage A 到完成")
+    if blob.get("fingerprint") != expected_fingerprint:
+        raise RuntimeError("教师软标签词表指纹与当前学生 tokenizer 不一致：请用同词表重跑 Stage A")
     if blob.get("assistant_ids_hash") != expected_hash:
         raise RuntimeError("教师软标签与当前数据不一致（assistant_ids_hash 不同）：请重跑 Stage A")
     return {i: rec for i, rec in enumerate(blob["records"])}
@@ -255,7 +337,7 @@ def stage_train(args: argparse.Namespace) -> int:
     fingerprint = tokenizer_fingerprint(tok)
     teacher = None
     if args.logits.exists():
-        teacher = load_teacher_cache(args.logits, _assistant_ids_hash(tok, rows))
+        teacher = load_teacher_cache(args.logits, _assistant_ids_hash(tok, rows), tokenizer_fingerprint(tok))
     elif not args.ce_only:
         raise SystemExit("未找到教师软标签；如确实只做 CE 训练请显式加 --ce-only")
 
@@ -288,22 +370,24 @@ def stage_train(args: argparse.Namespace) -> int:
     step = 0
     for epoch in range(args.epochs):
         running = 0.0
+        log_batches = 0
         optimizer.zero_grad(set_to_none=True)
         for i, batch in enumerate(loader):
             batch = {k: (v.cuda() if torch.is_tensor(v) else v) for k, v in batch.items()}
             with torch.autocast("cuda", dtype=torch.bfloat16):
                 out = model(input_ids=batch["input_ids"], attention_mask=batch["attention_mask"])
             logits = out.logits
-            ce = weighted_ce(logits.float(), batch["labels"], batch["weights"])
+            ce = weighted_ce(logits, batch["labels"], batch["weights"])
             if batch.get("teacher_ids") is not None:
-                kl = top16_kl(logits[:, :-1, :], batch["teacher_ids"], batch["teacher_probs"],
-                              batch["teacher_mask"])
+                kl = aligned_top16_kl(logits, batch["prefix_lens"], batch["teacher_ids"],
+                                      batch["teacher_probs"], batch["teacher_mask"])
                 loss = (1 - KL_ALPHA) * ce + KL_ALPHA * kl
             else:
                 kl = torch.zeros((), device=logits.device)
                 loss = ce
             (loss / args.grad_accum).backward()
             running += float(loss.detach())
+            log_batches += 1
             if (i + 1) % args.grad_accum == 0:
                 torch.nn.utils.clip_grad_norm_(params, 1.0)
                 optimizer.step()
@@ -311,9 +395,11 @@ def stage_train(args: argparse.Namespace) -> int:
                 optimizer.zero_grad(set_to_none=True)
                 step += 1
                 if step % args.log_every == 0:
-                    print(f"[train] epoch={epoch} step={step}/{total_steps} loss={running / args.log_every:.4f} "
+                    print(f"[train] epoch={epoch} step={step}/{total_steps} "
+                          f"loss={running / max(1, log_batches):.4f} "
                           f"ce={float(ce):.4f} kl={float(kl):.4f} lr={scheduler.get_last_lr()[0]:.2e}")
                     running = 0.0
+                    log_batches = 0
                 if args.save_every and step % args.save_every == 0:
                     _save_adapter(model, tok, args.out, step)
         if val_loader is not None:
@@ -323,7 +409,7 @@ def stage_train(args: argparse.Namespace) -> int:
                 for batch in val_loader:
                     batch = {k: (v.cuda() if torch.is_tensor(v) else v) for k, v in batch.items()}
                     out = model(input_ids=batch["input_ids"], attention_mask=batch["attention_mask"])
-                    losses.append(float(weighted_ce(out.logits.float(), batch["labels"], batch["weights"])))
+                    losses.append(float(weighted_ce(out.logits, batch["labels"], batch["weights"])))
             print(f"[eval] epoch={epoch} val_ce={sum(losses) / len(losses):.4f}")
             model.train()
     _save_adapter(model, tok, args.out, step, final=True)

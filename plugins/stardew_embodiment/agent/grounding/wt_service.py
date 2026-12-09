@@ -111,7 +111,7 @@ class WorldTranslatorV3Service:
 
     def _brief_for_step(self, step: MacroPlanStep, current_map: str, weather: str, clock: int) -> Dict[str, Any]:
         brief = self.world_index.build_brief_for_step(step, current_map, weather, clock)
-        for key, limit in (("shops", 6), ("mine_entrances", 4), ("forage_maps", 6), ("crop_maps", 6),
+        for key, limit in (("shops", 10), ("mine_entrances", 4), ("forage_maps", 6), ("crop_maps", 6),
                            ("npc_schedule_candidates", 6), ("pet_candidates", 4), ("fishing_maps", 6)):
             val = brief.get(key)
             if isinstance(val, dict):
@@ -278,6 +278,8 @@ class WorldTranslatorV3Service:
         live = brief.get("entity_live_location") or {}
         if live.get("name"):
             names.add(str(live["name"]))
+        # 注意：不能把 macro_step.target_hint.name 加进来。那是主 LLM 给的意图描述，
+        # 不是真实世界索引里的实体名；放进白名单会让"编造不存在的 NPC 名"通过校验。
         return names
 
     def bind_live_coordinates(self, out: WTOutputV2) -> WTOutputV2:

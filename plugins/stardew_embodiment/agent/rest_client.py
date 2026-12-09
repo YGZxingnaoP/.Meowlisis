@@ -146,3 +146,10 @@ class StardewRestClient:
 
     def enter_mine(self, level: int) -> Dict[str, Any]:
         return self.post("/world/mine", {"level": level}, timeout=180.0)
+
+    def screenshot(self, timeout: float = 15.0) -> Optional[str]:
+        resp = self.get("/screenshot", timeout=timeout, raise_on_error=False)
+        if not isinstance(resp, dict) or not resp.get("ok"):
+            return None
+        path = str(resp.get("path") or "").strip()
+        return path or None

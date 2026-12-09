@@ -8,13 +8,17 @@ from typing import Any, Dict, Optional
 
 ROOT = Path(__file__).resolve().parents[2]
 REGISTRY = ROOT / "docs" / "interaction_registry.json"
+LEGACY_REGISTRY = ROOT / "docs" / "history" / "interaction_registry.json"
 
 @lru_cache(maxsize=1)
 def registry() -> Dict[str, Any]:
-    try:
-        return json.loads(REGISTRY.read_text(encoding="utf-8"))
-    except Exception:
-        return {"tools": [], "actions": [], "data": []}
+    for path in (REGISTRY, LEGACY_REGISTRY):
+        if path.is_file():
+            try:
+                return json.loads(path.read_text(encoding="utf-8"))
+            except Exception:
+                continue
+    return {"tools": [], "actions": [], "data": []}
 
 @lru_cache(maxsize=1)
 def tools() -> Dict[str, Dict[str, Any]]:

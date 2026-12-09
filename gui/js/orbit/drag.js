@@ -39,6 +39,20 @@ Object.assign(Orbit, {
             }
         };
 
+        /**
+         * 停掉惯性 / 吸附。deck.js 的 _focusCard 在开始转动前必须调它：
+         * 点击卡片时 mouseup 先把吸附动画排进了 rAF，click 才排聚焦动画，
+         * 两条循环写的是同一个 rotation —— 聚焦转到位之后，还在跑的吸附
+         * 会把轨道拉回点击前的角度（表现就是"先聚焦卡片然后归位"）。
+         */
+        const stopMotion = () => {
+            if (rafId !== null) { cancelAnimationFrame(rafId); rafId = null; }
+            if (tickId !== null) { cancelAnimationFrame(tickId); tickId = null; }
+            velocity = 0;
+        };
+        this._cancelMotion = this._cancelMotion || {};
+        this._cancelMotion[deckName] = stopMotion;
+
         const inertia = () => {
             rafId = null;
             setRot(getRot() + velocity);
@@ -102,6 +116,12 @@ Object.assign(Orbit, {
         container.addEventListener('mousedown', (e) => {
             if (e.button !== 0) return;
             if (this._deck[deckName] && this._deck[deckName].open) return;   // 摊开子卡时不转轨道
+            // 反过来也要互斥：手一按下去就作废这条轨道上还在跑的聚焦动画（它同样每帧写
+            // rotation），否则拖动会和聚焦抢轨道，松手后再被吸附拉回某个卡位。
+            if (this._focus && this._focus.deck === deckName) {
+                this._focus = null;
+                this._setAnim(true);
+            }
             dragging = true;
             this._dragging = true;
             lastX = e.clientX;
@@ -150,6 +170,9 @@ Object.assign(Orbit, {
                             if (d) d.els.forEach(el => { if (el !== d.parent) d.restore(el); });
                         };
                         const ease = () => {
+                            // 聚焦动画（deck.js _focusCard）在跑时以它为准：它也在写 rotation，
+                            // 这里继续吸只会被覆盖，等它结束再把轨道拉回旧角度（"先聚焦然后归位"）。
+                            if (this._focus) return;
                             const cur = launcher ? this.launcherRotation : this.rotation;
                             const diff = goal - cur;
                             // 同 snapToCard：这里不许恢复 .anim，否则会在"还在每帧写 transform"的时候

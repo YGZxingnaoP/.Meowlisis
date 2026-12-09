@@ -89,13 +89,6 @@ class ExecutorBaseMixin:
                 continue
             result = str(resp.get("result") or "")
             if not resp.get("ok") and "有界面打开了" in result and attempt == 0:
-                try:
-                    self.rest.command("force_clear_ui", {}, timeout=30.0)
-                except StardewRestError:
-                    try:
-                        self.rest.command("dialogue", {}, timeout=60.0)
-                    except StardewRestError:
-                        pass
                 last = resp
                 time.sleep(0.6)
                 continue

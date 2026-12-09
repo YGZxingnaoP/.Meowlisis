@@ -1,6 +1,12 @@
 """确定性四态接地 resolve_reference（训练 gold 与运行时兜底共用同一套真值口径）。"""
 from __future__ import annotations
 
+# [已废弃] 本模块是 v2 规则兜底实现，v3 运行时与 v3.1 数据集构建都不再调用它
+# （仅 world_translator_v2.py 保留兼容引用）。已知遗留问题：
+#   1) _out() 会把四态 mode 压成 escalate_to_main_llm，导致 destination/move_strategy 失效；
+#   2) 商店营业判断读取 open/close，而 wt_index 现在输出的是 open_hours/is_open。
+# 新逻辑请改 agent/grounding/wt_service.py 与 wt_index.py，不要在此继续加功能。
+
 from typing import Any, Dict, List, Optional
 
 from ..schemas_v2 import ArrivalActionSpec, DestinationSpec, SearchCandidate, WTOutputV2
@@ -37,8 +43,11 @@ def _out(
     dynamic: Optional[List[Dict[str, Any]]] = None,
     obstacles: int = 0,
 ) -> WTOutputV2:
+    if owner == "escalate_main_llm" and mode != "escalate_to_main_llm":
+        mode = "escalate_to_main_llm"
+        needs_escalation = True
     return WTOutputV2(
-        schema_version=2,
+        schema_version=3,
         map=cur_map,
         destination_resolution_mode=mode,
         semantic_intent={"intent_type": intent_type, "target": target, "summary": summary},
