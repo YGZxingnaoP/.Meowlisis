@@ -11,10 +11,19 @@ namespace StardewEmbodiment
     /// </summary>
     internal sealed class PlaySession
     {
-        /// <summary>时间到了以后还允许的工具：处理界面、记笔记；分钟用完时另外允许 sleep 回家存档。</summary>
+        /// <summary>时间到了以后还允许的工具：处理界面、记笔记；分钟用完时另外允许回家睡觉所需的移动。</summary>
         private static readonly HashSet<string> AlwaysAllowed = new()
         {
             "dialogue", "close_menu", "menu_click", "skip_event", "choose_profession", "leave_festival", "update_notes"
+        };
+
+        /// <summary>
+        /// 分钟用完时只允许“回家睡觉”这条链路：走路/跨图/出矿/睡。
+        /// 之前只放行 sleep，但 sleep 在不在家时会先走 travel → 被 Gate 拒绝，玩家被永久锁死。
+        /// </summary>
+        private static readonly HashSet<string> NavigationTools = new()
+        {
+            "sleep", "walk_path", "move_to", "travel_to", "cross_warp", "leave_mine", "wait"
         };
 
         private readonly ModConfig config;
@@ -92,8 +101,8 @@ namespace StardewEmbodiment
                 if (Ended)
                     return $"失败：本次游玩已经结束（{Describe()}）。不要再执行游戏动作，向玩家汇报这次做了什么、下次打算做什么。"
                         + "玩家可以在 DSH「插件」页 dsh-stardew-blind-whale-farmer 的配置里（或 config.json）调整时长，重新读档就开始新的一次。";
-                if (minutesUpAtDay >= 0 && tool != "sleep")
-                    return $"失败：本次设定的 {config.SessionMinutes} 分钟游玩时间到了。现在请执行 sleep（会自动回家睡觉、存档），然后向玩家汇报这次做了什么。";
+                if (minutesUpAtDay >= 0 && !NavigationTools.Contains(tool))
+                    return $"失败：本次设定的 {config.SessionMinutes} 分钟游玩时间到了。现在只允许回家睡觉：先走路/过图回家（walk_path / cross_warp），再 sleep，然后向玩家汇报这次做了什么。";
             }
             return null;
         }

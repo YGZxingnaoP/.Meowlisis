@@ -77,7 +77,7 @@ namespace StardewEmbodiment
         /// <summary>联机时游戏在等所有玩家（睡觉、进出节日、开始主活动）。</summary>
         internal static string ReadyCheckHint(ReadyCheckDialog ready)
         {
-            string what = ready.checkName switch
+            string what = (ready.checkName ?? "") switch
             {
                 "sleep" => "已经上床了，要所有玩家都上床才会到第二天。想接着等就再 sleep",
                 "festivalStart" => "要所有玩家都走到节日才会开始。想接着等就再 festival enter",
@@ -2274,13 +2274,13 @@ namespace StardewEmbodiment
 
         // ───────────────────────── 时间 ─────────────────────────
 
-        public IEnumerable<object> Sleep()
+        public IEnumerable<object> Sleep(string houseMap = null)
         {
             var o = new Outcome();
             // 联机时已经躺下在等别人的话，接着等就行
             if (Game1.activeClickableMenu is not ReadyCheckDialog { checkName: "sleep" })
             {
-                foreach (var s in GetIntoBed(o))
+                foreach (var s in GetIntoBed(o, houseMap))
                     yield return s;
                 if (!o.Ok)
                 {
@@ -2334,10 +2334,26 @@ namespace StardewEmbodiment
                 : $"睡醒了，{Util.Stamp()}" + (Game1.eventUp ? "，有剧情事件在播放（用 skip_event 跳过，或者 wait 看完）" : "，可以开始新的一天"));
         }
 
-        /// <summary>走回自己家（联机时农场工人是自己的小屋）上床。</summary>
-        private IEnumerable<object> GetIntoBed(Outcome o)
+        /// <summary>走回自己家（联机时农场工人是自己的小屋）上床；houseMap 可指定借睡别人的房子。</summary>
+        private IEnumerable<object> GetIntoBed(Outcome o, string houseMap = null)
         {
-            var house = Utility.getHomeOfFarmer(Player);
+            FarmHouse house = null;
+            if (!string.IsNullOrWhiteSpace(houseMap))
+            {
+                var named = Game1.getLocationFromName(houseMap.Trim()) ?? ResolveLocation(houseMap.Trim());
+                house = named as FarmHouse;
+                if (house == null)
+                {
+                    o.Fail($"“{houseMap}”不是可以睡觉的房子");
+                    yield break;
+                }
+            }
+            house ??= Utility.getHomeOfFarmer(Player);
+            if (house == null)
+            {
+                o.Fail("找不到可以睡觉的房子");
+                yield break;
+            }
             if (Loc != house)
             {
                 foreach (var s in TravelInner(house.NameOrUniqueName, o))
@@ -2384,6 +2400,107 @@ namespace StardewEmbodiment
                 yield break;
             }
             o.Succeed();
+        }
+
+        /// <summary>
+        /// 联机专属：白天躺到床上回体力，但不点“睡觉”、不结束这一天。
+        /// 只把 isInBed 临时置真（游戏据此让角色休息），到时恢复并挪下床。
+        /// </summary>
+        public IEnumerable<object> RestInBed(string houseMap, int seconds)
+        {
+            var o = new Outcome();
+            if (Blocked(out string why))
+            {
+                yield return ActionResult.Fail(why);
+                yield break;
+            }
+            seconds = Math.Clamp(seconds, 10, 300);
+            FarmHouse house = null;
+            if (!string.IsNullOrWhiteSpace(houseMap))
+            {
+                var named = Game1.getLocationFromName(houseMap.Trim()) ?? ResolveLocation(houseMap.Trim());
+                house = named as FarmHouse;
+                if (house == null)
+                {
+                    yield return ActionResult.Fail($"“{houseMap}”不是可以休息的房子");
+                    yield break;
+                }
+            }
+            house ??= Utility.getHomeOfFarmer(Player);
+            if (house == null)
+            {
+                yield return ActionResult.Fail("找不到可以休息的房子");
+                yield break;
+            }
+            if (Loc != house)
+            {
+                foreach (var s in TravelInner(house.NameOrUniqueName, o))
+                    yield return s;
+                if (!o.Ok)
+                {
+                    yield return ActionResult.Fail($"去 {house.NameOrUniqueName} 失败：{o.Message}");
+                    yield break;
+                }
+            }
+            var bed = house.GetPlayerBedSpot();
+            Player.Halt();
+            SnapToTile(bed);
+            Player.faceDirection(0);
+            foreach (var s in WaitTicks(15))
+                yield return s;
+            int before = (int)Player.Stamina;
+            int startTime = Game1.timeOfDay;
+            int startHealth = Player.health;
+            string stopNote = "";
+            bool wasInBed = Player.isInBed.Value;
+            try { Player.isInBed.Value = true; } catch { }
+            try
+            {
+                for (int i = 0; i < seconds * 60; i++)
+                {
+                    // 快到 2:00 或被人/怪打了就提前起来，别在联机里躺到晕倒
+                    if (Game1.timeOfDay >= 2530)
+                    {
+                        stopNote = "（快凌晨 2:30 了，提前起床）";
+                        break;
+                    }
+                    if (Player.health < startHealth)
+                    {
+                        stopNote = $"（生命 {startHealth}->{Player.health}，被打断了）";
+                        break;
+                    }
+                    if (Game1.activeClickableMenu is ReadyCheckDialog)
+                    {
+                        stopNote = "（游戏在等所有人就绪，先停下）";
+                        break;
+                    }
+                    // 白天躺床个别版本会弹“要睡觉吗”，回答“否”，只休息不结束这一天
+                    if (Game1.activeClickableMenu is DialogueBox db && db.isQuestion)
+                    {
+                        int no = Array.FindIndex(db.responses, r => r.responseKey == "No");
+                        if (no < 0)
+                            no = 0;
+                        foreach (var s in Dialogue(no))
+                            if (s is not ActionResult)
+                                yield return s;
+                    }
+                    yield return null;
+                }
+            }
+            finally
+            {
+                try { Player.isInBed.Value = wasInBed; } catch { }
+            }
+            var stands = Pathfinder.AdjacentStandTiles(house, bed);
+            if (stands.Count > 0)
+                Player.Position = new Vector2(stands[0].X * 64, stands[0].Y * 64);
+            Player.Halt();
+            foreach (var s in WaitTicks(10))
+                yield return s;
+            int after = (int)Player.Stamina;
+            yield return ActionResult.Success(
+                $"在 {house.NameOrUniqueName} 的床上躺了 {seconds} 秒（没睡觉，时间 {Util.TimeString(startTime)}->{Util.TimeString(Game1.timeOfDay)}）{stopNote}，"
+                + $"体力 {(after > before ? $"{before}->{after}" : $"没有变化（{before}）")}");
         }
 
         private static int ToMinutes(int time) => time / 100 * 60 + time % 100;

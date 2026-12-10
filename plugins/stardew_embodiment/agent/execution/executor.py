@@ -97,6 +97,22 @@ class StardewExecutorV2(ExecutorBaseMixin, ExecutorPrimitivesMixin, ExecutorPlac
             result.ok = True
             return finish()
 
+        if str(wt.arrival_action.primitive_cmd) == "sleep":
+            game_s = meta.get("game") or {}
+            player_s = meta.get("player") or {}
+            try:
+                clock_s = int(game_s["time"])
+                energy_s = int(player_s["energy"])
+            except (KeyError, TypeError, ValueError):
+                clock_s, energy_s = 2200, 0
+            if 600 <= clock_s < 2000 and energy_s > 40:
+                result.needs_escalation = True
+                result.escalation_reason = (
+                    f"现在是 {clock_s // 100:02d}:{clock_s % 100:02d}、体力 {energy_s}，不是睡觉时间（未浪费时间回家）"
+                )
+                result.ok = False
+                return finish()
+
         if (str(wt.arrival_action.primitive_cmd) in ("none", "")
                 and dest_map and dest_map != self._map(self._meta())):
             if progress:
@@ -177,11 +193,13 @@ class StardewExecutorV2(ExecutorBaseMixin, ExecutorPrimitivesMixin, ExecutorPlac
                 if progress:
                     progress(f"宠物实时位置 {pet_map}{tile}")
 
-        if wt.arrival_action.primitive_cmd == "fish" and not tile:
-            tile = self._repair_fish_tile(dest_map or self._map(meta), self._pos(meta), progress)
+        fish_dir: Optional[int] = None
+        if wt.arrival_action.primitive_cmd == "fish":
+            cur_m = dest_map or self._map(self._meta())
+            repaired = self._repair_fish_tile(cur_m, tile or self._pos(meta), progress)
+            if repaired is not None:
+                tile, fish_dir = repaired
         if tile and wt.move_strategy in ("move_to_tile", "cross_map_then_act", "move_to_area"):
-            if wt.arrival_action.primitive_cmd == "fish":
-                tile = self._repair_fish_tile(dest_map or self._map(meta), tile, progress) or tile
             walk_target = tile
             if wt.arrival_action.primitive_cmd in (
                 "interact", "chop_tree", "mine_rock", "use_tool", "store_items", "tidy_backpack", "ship_items"
@@ -191,6 +209,6 @@ class StardewExecutorV2(ExecutorBaseMixin, ExecutorPrimitivesMixin, ExecutorPlac
                     walk_target = stand
             if not self._walk_to(walk_target, result, progress):
                 return finish()
-        result.ok = self._run_primitive(wt, step, result, progress, target_tile=tile)
+        result.ok = self._run_primitive(wt, step, result, progress, target_tile=tile, target_dir=fish_dir)
         self._apply_owner(wt, result)
         return finish()

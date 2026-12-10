@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.Linq;
+using System.Text.Json.Nodes;
 using StardewModdingAPI;
 using StardewValley;
 using StardewValley.Menus;
@@ -52,6 +53,13 @@ namespace StardewEmbodiment
         private static readonly List<string> incomingChat = new();
 
         /// <summary>
+        /// 最近收到过的队友聊天（环形，永不被 TakeChat 清空）。
+        /// /state 与“动作结果附言”会各自消费 incomingChat，只有这份快照能保证
+        /// chat_inbox 不会因为调用顺序不同而变成空数组。
+        /// </summary>
+        private static readonly List<string> recentChat = new();
+
+        /// <summary>
         /// 游戏 ChatBox.receiveChatMessage 的后置补丁：记下别的玩家说的话（公开和私聊），
         /// 自己说的、系统提示都不算。AI 可能好几步才看一次，太旧的丢掉。
         /// </summary>
@@ -69,9 +77,40 @@ namespace StardewEmbodiment
                 AnnounceMode(name + " ");
             }
             incomingChat.Add($"💬 {name}{(from?.IsMainPlayer == true ? "（主机）" : "")}对你说：{message}");
+            recentChat.Add($"💬 {name}{(from?.IsMainPlayer == true ? "（主机）" : "")}对你说：{message}");
+            if (recentChat.Count > 20)
+                recentChat.RemoveAt(0);
+            chatSeq++;
             if (incomingChat.Count > 20)
                 incomingChat.RemoveAt(0);
         }
+
+        /// <summary>聊天序号：每收到一条真的玩家消息 +1，Python 侧据此做增量拉取。</summary>
+        private static int chatSeq;
+        internal static int ChatSeq => chatSeq;
+
+        /// <summary>换存档/读档时清空聊天缓冲，避免把上一个存档的旧话当成新消息。</summary>
+        internal static void ResetChat()
+        {
+            incomingChat.Clear();
+            recentChat.Clear();
+            chatAwaitingReply = false;
+            chatSeq = 0;
+        }
+
+        /// <summary>只读快照：给状态接口看的最近队友聊天（不消费、不受 TakeChat 影响）。</summary>
+        internal static JsonArray PeekChat(int limit = 6)
+        {
+            var arr = new JsonArray();
+            if (recentChat.Count == 0)
+                return arr;
+            foreach (string line in recentChat.Skip(Math.Max(0, recentChat.Count - Math.Max(1, limit))))
+                arr.Add(JsonValue.Create(line));
+            return arr;
+        }
+
+        /// <summary>还有没有没回的玩家聊天（给状态接口读取）。</summary>
+        internal static bool AwaitingReply => chatAwaitingReply;
 
         /// <summary>模式变了：在聊天里说一声，也告诉 AI。who 是切换的人（比如“某某 ”）。主线程调用。</summary>
         internal static void AnnounceMode(string who)
@@ -103,9 +142,24 @@ namespace StardewEmbodiment
             return "⚠ 刚才别人对你说的话，你还没用 say 回。写在回复里的字对方看不到，只有 say 说的话游戏里才看得到，现在补一句";
         }
 
-        /// <summary>联机时要跟的人：有主机跟主机（AI 自己是主机时跟第一个别的玩家）。</summary>
-        private static Farmer OtherPlayer() =>
-            Game1.getOnlineFarmers().Where(f => !f.IsLocalPlayer).OrderBy(f => f.IsMainPlayer ? 0 : 1).FirstOrDefault();
+        /// <summary>联机时要跟的人：指定名字优先；没指定时有主机跟主机（AI 自己是主机时跟第一个别的玩家）。</summary>
+        private static Farmer TargetPlayer(string name)
+        {
+            var others = Game1.getOnlineFarmers().Where(f => !f.IsLocalPlayer).ToList();
+            if (others.Count == 0)
+                return null;
+            string key = (name ?? "").Trim().ToLowerInvariant();
+            if (key.Length > 0)
+            {
+                var hit = others.FirstOrDefault(f => (f.Name ?? "").ToLowerInvariant().Contains(key)
+                                                     || key.Contains((f.Name ?? "").ToLowerInvariant()));
+                if (hit != null)
+                    return hit;
+            }
+            return others.OrderBy(f => f.IsMainPlayer ? 0 : 1).FirstOrDefault();
+        }
+
+        private static Farmer OtherPlayer() => TargetPlayer(null);
 
         /// <summary>状态里显示的“别的玩家在哪”（单人时返回 null）。</summary>
         public static string OtherPlayersLine()
@@ -142,25 +196,34 @@ namespace StardewEmbodiment
             yield return ActionResult.Success($"已经切换成“{ModeName(target)}”。{ModeAdvice()}");
         }
 
-        public IEnumerable<object> Say(string text)
+        /// <summary>
+        /// 立刻在聊天框说一句（主线程调用）。
+        /// 不走 RunAction 的动作槽：钓鱼/走路/挖矿时也能回复队友，不会被“上一个动作还在执行”拒绝。
+        /// </summary>
+        internal static string SayNow(string text)
         {
             if (!Context.IsMultiplayer || Game1.chatBox == null)
-            {
-                yield return ActionResult.Fail("只有联机时才能说话");
-                yield break;
-            }
+                return "失败：只有联机时才能说话";
             // 开头的 / 会被聊天框当成游戏命令
             text = (text ?? "").Trim().TrimStart('/').Trim();
             if (text.Length == 0)
-            {
-                yield return ActionResult.Fail("没有要说的内容");
-                yield break;
-            }
+                return "失败：没有要说的内容";
             if (text.Length > 300)
                 text = text.Substring(0, 300);
             Game1.chatBox.textBoxEnter(text);
             chatAwaitingReply = false;
-            yield return ActionResult.Success("说了：" + text);
+            return "成功：说了：" + text;
+        }
+
+        public IEnumerable<object> Say(string text)
+        {
+            string res = SayNow(text);
+            if (res.StartsWith("成功"))
+            {
+                yield return ActionResult.Success(res.Substring(3));
+                yield break;
+            }
+            yield return ActionResult.Fail(res.StartsWith("失败") ? res.Substring(3) : res);
         }
 
         public IEnumerable<object> WaitChat(int seconds)
@@ -184,15 +247,15 @@ namespace StardewEmbodiment
             yield return ActionResult.Success(incomingChat.Count > 0 ? "有人说话了" : $"等了 {seconds} 秒，没有人说话");
         }
 
-        /// <summary>拿结婚戒指向别的玩家求婚。对方自己的窗口里会弹问题，由对方决定，这里等到有结果为止。</summary>
-        public IEnumerable<object> Propose()
+        /// <summary>拿结婚戒指向别的玩家求婚。对方自己的窗口里会弹问题，由对方决定，这里等到有结果为止。player 省略时沿用默认目标。</summary>
+        public IEnumerable<object> Propose(string player = null)
         {
             if (Blocked(out string why))
             {
                 yield return ActionResult.Fail(why);
                 yield break;
             }
-            var target = Context.IsMultiplayer ? OtherPlayer() : null;
+            var target = Context.IsMultiplayer ? TargetPlayer(player) : null;
             if (target == null)
             {
                 yield return ActionResult.Fail("现在没有别的玩家在线，没有人可以求婚");
@@ -218,7 +281,7 @@ namespace StardewEmbodiment
             var o = new Outcome();
             for (int attempt = 0; attempt < 20; attempt++)
             {
-                target = OtherPlayer();
+                target = TargetPlayer(player);
                 if (target == null)
                 {
                     yield return ActionResult.Fail("对方下线了");
@@ -283,22 +346,34 @@ namespace StardewEmbodiment
             Game1.activeClickableMenu = pending;
 
             bool timedOut = false;
-            for (int i = 0; Game1.activeClickableMenu == pending; i++)
+            try
             {
-                if (i == 120 * 60)
+                for (int i = 0; Game1.activeClickableMenu == pending; i++)
                 {
-                    timedOut = true;
-                    pending.cancelProposal(Player);
+                    if (i == 120 * 60)
+                    {
+                        timedOut = true;
+                        pending.cancelProposal(Player);
+                    }
+                    if (i >= 150 * 60)
+                    {
+                        yield return ActionResult.Fail($"{target.Name} 一直没回答，收回求婚也没有结果。界面还开着，等对方点一下才会关");
+                        yield break;
+                    }
+                    yield return null;
                 }
-                if (i >= 150 * 60)
-                {
-                    yield return ActionResult.Fail($"{target.Name} 一直没回答，收回求婚也没有结果。界面还开着，等对方点一下才会关");
-                    yield break;
-                }
-                yield return null;
+                foreach (var s in WaitTicks(15))
+                    yield return s;
             }
-            foreach (var s in WaitTicks(15))
-                yield return s;
+            finally
+            {
+                // 动作被取消/接管时协程会被 Dispose：别把求婚界面永久留在屏幕上（否则后续动作全被界面挡住）
+                if (Game1.activeClickableMenu == pending)
+                {
+                    try { pending.cancelProposal(Player); } catch { }
+                    try { pending.exitThisMenu(playSound: false); } catch { }
+                }
+            }
 
             string menu = Game1.activeClickableMenu != null ? "\n当前界面：" + observer.DescribeMenu() : "";
             var friendship = Player.team.GetFriendship(Player.UniqueMultiplayerID, target.UniqueMultiplayerID);
@@ -310,14 +385,14 @@ namespace StardewEmbodiment
                 yield return ActionResult.Fail($"{target.Name} 没有答应（拒绝了，或者正在忙，比如开着界面或看剧情），戒指还在你手上。" + menu);
         }
 
-        public IEnumerable<object> Follow(int seconds)
+        public IEnumerable<object> Follow(string player, int seconds)
         {
             if (Blocked(out string why))
             {
                 yield return ActionResult.Fail(why);
                 yield break;
             }
-            if (!Context.IsMultiplayer || OtherPlayer() == null)
+            if (!Context.IsMultiplayer || TargetPlayer(player) == null)
             {
                 yield return ActionResult.Fail("现在没有别的玩家在线，没有人可以跟");
                 yield break;
@@ -337,7 +412,7 @@ namespace StardewEmbodiment
                     yield return ActionResult.Success("先不跟了：" + why);
                     yield break;
                 }
-                var target = OtherPlayer();
+                var target = TargetPlayer(player);
                 if (target == null)
                 {
                     yield return ActionResult.Fail("对方下线了");
@@ -382,7 +457,7 @@ namespace StardewEmbodiment
                 foreach (var s in WaitTicks(15))
                     yield return s;
             }
-            var last = OtherPlayer();
+            var last = TargetPlayer(player);
             yield return ActionResult.Success($"跟了 {seconds} 秒" + (last != null ? $"，{last.Name} 在 {last.currentLocation?.NameOrUniqueName} ({last.TilePoint.X},{last.TilePoint.Y})" : ""));
         }
     }

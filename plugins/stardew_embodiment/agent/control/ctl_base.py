@@ -14,6 +14,8 @@ from ..schemas import LiveContextSnapshot
 from ..schemas_v2 import MacroPlanResponse, MacroPlanStep, RawAuditLogger
 from ..world_data import WorldData
 from ..world_translator_v2 import WorldTranslatorV2Service
+from ..social.mp_sync import configure_mp, get_mp_sync
+from ..social.mp_director import MpDirector
 from .moment_detector import MomentDetector
 
 MINE_INTERIOR_RE = re.compile(r"(?:UndergroundMine|MineShaft)(\d+)", re.IGNORECASE)
@@ -89,6 +91,7 @@ class ControlBaseMixin:
         llm_chat_fn: Any = None,
         poll_interval: float = 2.0,
         config: Optional[Dict[str, Any]] = None,
+        llm_raw_fn: Any = None,
     ) -> None:
         self.rest = rest or StardewRestClient()
         self.world = world
@@ -96,6 +99,8 @@ class ControlBaseMixin:
         self.executor = executor
         self.memory = memory
         self.llm_chat_fn = llm_chat_fn
+        # 联机聊天快回专用：优先用未包裹的原始 LLM（面板的 chat 包装会记轮次/强解析宏计划）
+        self.llm_raw_fn = llm_raw_fn or llm_chat_fn
         self.poll_interval = max(0.5, float(poll_interval))
         self.config = dict(config or {})
         self.cfg = StardewConfig.from_dict(self.config)
@@ -114,6 +119,12 @@ class ControlBaseMixin:
             enabled_events=self.cfg.share.events,
             danger_health_ratio=self.p0_health_ratio,
         )
+        # 联机社交层：单机存档下 meta.multiplayer 为 null，全部短路
+        self.mp = configure_mp(self.cfg.multiplayer)
+        self.social = MpDirector(self.cfg.multiplayer, llm_chat_fn=self.llm_raw_fn)
+        from ..social.mp_sync import set_abort_check
+
+        set_abort_check(self._mp_abort_reason)
 
         self.plan_epoch = 0
         self.macro: Optional[MacroPlanResponse] = None
@@ -164,6 +175,11 @@ class ControlBaseMixin:
         self._escalate_until = 0.0
         self._last_escalation = ""
         self._live_refresh_ts = 0.0
+        self._defense_ts = 0.0
+        self._defense_fail = 0
+        self._event_wait_ts = 0.0
+        self._damage_ts = 0.0
+        self._events_ts = 0.0
 
     def start_playing(self, save: Optional[str] = None) -> Dict[str, Any]:
         info: Dict[str, Any] = {"ok": False}
@@ -230,8 +246,19 @@ class ControlBaseMixin:
                     self.active_step = None
                     self.macro_queue.clear()
                     self._error_streak = 0
-            interval = 0.5 if self.task is not None else max(1.0, self.poll_interval)
+            interval = self._tick_interval()
             self._stop.wait(interval)
+
+    def _tick_interval(self) -> float:
+        """矿洞里跑 MineTask 时把 tick 压到 80ms（刚受击 20ms），消除动作之间的发呆窗口。"""
+        if self.task is None:
+            return max(1.0, self.poll_interval)
+        loc = str(getattr(self.live_context, "location", "") or "")
+        if MINE_INTERIOR_RE.search(loc):
+            if time.time() - float(getattr(self, "_damage_ts", 0.0) or 0.0) < 3.0:
+                return 0.02
+            return 0.08
+        return 0.5
 
     def _pos_str(self) -> str:
         try:
@@ -287,6 +314,58 @@ class ControlBaseMixin:
     def _set_progress(self, text: str) -> None:
         self.live_context.current_activity = str(text)[:120]
 
+    # ───────────────────────── 联机 ─────────────────────────
+
+    def _mp_tick(self, meta: Dict[str, Any]) -> None:
+        """每 tick：刷新联机状态面、按需热同步农场/多小屋、处理聊天分级。"""
+        try:
+            self.mp.update(meta)
+            if not self.mp.active:
+                return
+            # 热同步会走 /world/location（主线程 Invoke），有长任务/动作在跑时先跳过，
+            # 否则会排在动作后面等到动作结束，把控制循环一起卡住。
+            busy = (self.task is not None or self.active_step is not None
+                    or bool(getattr(self, "_p0_action", "")))
+            if not busy:
+                self.mp.maybe_sync(self.rest, self.world, self.wt, meta)
+            self.social.observe(self, meta)
+        except Exception as exc:  # noqa: BLE001 - 联机层异常不能打穿控制循环
+            self.last_error = f"联机层异常：{type(exc).__name__}: {exc}"
+
+    def _sleep_clock(self) -> int:
+        """P0 强睡时间线：联机时提前到 multiplayer.p0_sleep_clock。"""
+        base = int(self.p0_sleep_clock)
+        if self.mp.active:
+            try:
+                base = min(base, int(self.mp.settings.p0_sleep_clock))
+            except (TypeError, ValueError, AttributeError):
+                pass
+        return base
+
+    def _mp_abort_reason(self, meta: Dict[str, Any]) -> str:
+        """联机长循环（跟随/汇合）的中止条件：停止游玩 / 血线 / 强睡时间。"""
+        if not self.playing:
+            return "已停止游玩"
+        p = (meta or {}).get("player") or {}
+        g = (meta or {}).get("game") or {}
+        try:
+            health = int(p.get("health") or 0)
+            max_health = max(1, int(p.get("max_health") or 1))
+            clock = int(g.get("time") or 0)
+        except (TypeError, ValueError):
+            return ""
+        if health <= max_health * float(self.p0_health_ratio):
+            return "生命告急，先处理保命"
+        if clock >= self._sleep_clock():
+            return "到强睡时间，先回家睡觉"
+        return ""
+
+    def mp_home(self) -> str:
+        """联机时自己的小屋，单机回退 FarmHouse。"""
+        if self.mp.active and self.mp.home_map:
+            return self.mp.home_map
+        return "FarmHouse"
+
     def plan_summary(self) -> str:
         if not self.macro and not self.macro_queue and not self.active_step:
             return ""
@@ -316,4 +395,15 @@ class ControlBaseMixin:
             },
             "last_wt": getattr(self, "_last_wt", {}) or {},
             "last_error": self.last_error,
+            "multiplayer": {
+                "active": self.mp.active,
+                "is_host": self.mp.is_host if self.mp.active else False,
+                "mode": self.mp.mode if self.mp.active else "",
+                "home_map": self.mp.home_map if self.mp.active else "",
+                "players": self.mp.players() if self.mp.active else [],
+                "houses": self.mp.houses() if self.mp.active else [],
+                "chat": self.mp.chat() if self.mp.active else {},
+                "sync_error": self.mp.last_sync_error if self.mp.active else "",
+                "social": self.social.snapshot(),
+            },
         }

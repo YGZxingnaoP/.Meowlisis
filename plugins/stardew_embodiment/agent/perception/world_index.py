@@ -180,6 +180,10 @@ class WorldIndexMixin:
             meta["to_y"] = int(w.get("target_y") or -1)
         for b in loc.get("buildings") or []:
             ix, iy = int(b.get("door_x") or -1), int(b.get("door_y") or -1)
+            # 新版导出是绝对格；旧 datasets 是相对建筑原点的偏移，这里兼容两种
+            bx, by = int(b.get("x") or 0), int(b.get("y") or 0)
+            if bx and by and (ix < bx or iy < by):
+                ix, iy = bx + ix, by + iy
             if ix >= 0 and iy >= 0 and b.get("indoors"):
                 out[(ix, iy)] = {"kind": "building_door", "to": str(b.get("indoors")), "to_x": -1, "to_y": -1}
         for door in self.tile_warps(name):

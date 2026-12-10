@@ -270,6 +270,7 @@ namespace StardewEmbodiment
             finally
             {
                 FishingAssist.Active = false;
+                CleanupToolLock();
             }
 
             string summary = $"用 {bestRod.DisplayName}" + (rodNote != null ? $"（{rodNote}）" : "")
@@ -438,6 +439,29 @@ namespace StardewEmbodiment
                     + (dropped.Count > 0 ? $"（背包满，{string.Join("、", dropped)} 掉在脚边了，空出位置再走过去能捡回来）" : ""));
             else
                 o.Fail(sawBar ? $"{fishName} 跑掉了" : "提竿失败");
+        }
+
+        /// <summary>被 /cancel 或异常中断时强制收竿并解除 UsingTool/CanMove 锁定，防止带钓鱼态滑行。</summary>
+        internal static void CleanupToolLock()
+        {
+            var p = Game1.player;
+            if (p == null)
+                return;
+            if (p.CurrentTool is FishingRod rod && (rod.isFishing || rod.inUse() || rod.isCasting || rod.isNibbling || rod.isReeling || rod.pullingOutOfWater || rod.fishCaught || rod.showingTreasure))
+            {
+                try { rod.resetState(); } catch { }
+                if (Game1.activeClickableMenu is BobberBar bar)
+                    try { bar.exitThisMenu(playSound: false); } catch { }
+                try { p.completelyStopAnimatingOrDoingAction(); } catch { }
+                p.UsingTool = false;
+                p.CanMove = true;
+            }
+            else if (p.UsingTool)
+            {
+                try { p.completelyStopAnimatingOrDoingAction(); } catch { }
+                p.UsingTool = false;
+                p.CanMove = true;
+            }
         }
 
         /// <summary>拿走物品界面里的东西，返回拿不下、丢在地上的物品名。</summary>

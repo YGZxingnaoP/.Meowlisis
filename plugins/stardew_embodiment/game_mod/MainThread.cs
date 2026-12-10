@@ -99,6 +99,16 @@ namespace StardewEmbodiment
 
         private bool currentInterruptOnChat;
 
+        /// <summary>矿洞里做这些“非战斗动作”时，怪进危险圈要提前中止（不等掉血）。</summary>
+        private static readonly HashSet<string> DungeonGuardActions = new()
+        {
+            "use_tool", "walk_path", "interact", "move_to", "cross_warp", "clear_area",
+            "refill_can", "place_item", "till_area", "plant_seeds", "water_crops",
+            "harvest_crops", "store_items", "take_items", "tidy_backpack", "watch_tv",
+        };
+
+        private bool currentInterruptOnMonster;
+
         /// <summary>
         /// 在主线程上逐帧运行一个动作协程，返回其结果文字。
         /// preemptWhenStuck：处理界面的动作（dialogue、skip_event 等）在剧情/界面打开时可以打断正在跑的动作——
@@ -135,6 +145,7 @@ namespace StardewEmbodiment
                     currentTicks = 0;
                     currentMaxTicks = Math.Max(1, maxSeconds) * 60;
                     currentInterruptOnChat = interruptOnChat;
+                    currentInterruptOnMonster = name != null && DungeonGuardActions.Contains(name);
                     currentStartHealth = interruptOnDamage ? Safe(() => StardewValley.Game1.player?.health ?? -1, -1) : -1;
                 }
                 catch (Exception ex)
@@ -173,6 +184,21 @@ namespace StardewEmbodiment
                 Finish("失败：有人说话了，已停下（动作没做完，听完可以接着做）");
                 return;
             }
+            // 矿洞里做非战斗动作：怪进危险圈就提前中止，不等掉血再反应（每 4 帧 ~66ms 检查一次）。
+            // 例外：低血量跑路（walk_path）时不再打断，否则 P0/撤退会被怪反复“逼停”在矿洞里。
+            if (currentInterruptOnMonster && (currentTicks & 3) == 0)
+            {
+                bool fleeing = Safe(() => StardewValley.Game1.player.health <= StardewValley.Game1.player.maxHealth * 0.4f, false);
+                if (!(fleeing && currentName == "walk_path"))
+                {
+                    var danger = Safe(() => GameActions.NearestDangerMonster(), null);
+                    if (danger != null)
+                    {
+                        Finish($"失败：怪物逼近（{GameActions.MonsterName(danger)} 在 ({danger.TilePoint.X},{danger.TilePoint.Y})），已停下迎战");
+                        return;
+                    }
+                }
+            }
             // 非打怪动作途中掉血（被怪打了）：停下，让 AI 先清怪（结果后面会附上附近的怪）
             int health = currentStartHealth >= 0 ? Safe(() => StardewValley.Game1.player.health, currentStartHealth) : -1;
             if (currentStartHealth >= 0 && health < currentStartHealth)
@@ -201,7 +227,10 @@ namespace StardewEmbodiment
         public void Cancel(string reason)
         {
             if (current != null)
+            {
                 Finish("失败：" + reason);
+                Safe(() => { GameActions.CleanupToolLock(); return 0; }, 0);
+            }
         }
 
         /// <summary>从任意线程中止正在跑的动作（在主线程下一帧执行）；那时已经换成别的动作就不动它。</summary>
@@ -224,6 +253,10 @@ namespace StardewEmbodiment
             current = null;
             currentTcs = null;
             tcs?.TrySetResult(message);
+            // 被怪物逼近/掉血/超时打断的工具动作可能卡在 UsingTool/钓鱼状态：
+            // 立即解锁，下一次 fight 才能马上挥剑（CleanupToolLock 只处理确实锁着的工具）。
+            if (!string.IsNullOrEmpty(message) && message.StartsWith("失败"))
+                Safe(() => { GameActions.CleanupToolLock(); return 0; }, 0);
         }
     }
 }

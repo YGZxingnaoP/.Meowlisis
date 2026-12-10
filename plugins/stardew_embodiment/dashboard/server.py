@@ -21,6 +21,7 @@ from __future__ import annotations
 import argparse
 import json
 import sys
+import tempfile
 import threading
 import time
 import traceback
@@ -36,10 +37,24 @@ DASHBOARD_DIR = Path(__file__).resolve().parent
 INDEX_FILE = DASHBOARD_DIR / "index.html"
 sys.path.insert(0, str(PLUGIN))
 
-from agent.config import load_plugin_config
+from agent.config import load_plugin_config, load_plugin_config_raw
 
 _PLUGIN_CFG = load_plugin_config(PLUGIN)
-SAVE_NAME = _PLUGIN_CFG.save_name or "Test_453649310"
+_PLUGIN_CFG_RAW = load_plugin_config_raw(PLUGIN)
+
+# 两个日志路径都不可写时 main() 不会赋值；模块级先定义，避免 NameError
+_LOG_FP: Optional[Any] = None
+
+
+def _controller_config(save: str) -> Dict[str, Any]:
+    """把 config.yml 的完整嵌套配置透传给 controller（它内部会 StardewConfig.from_dict）。"""
+    cfg = dict(_PLUGIN_CFG_RAW or {})
+    game = dict(cfg.get("game") or {})
+    game["save_name"] = str(save or "")
+    cfg["game"] = game
+    return cfg
+
+SAVE_NAME = _PLUGIN_CFG.save_name or ""
 WT_ENDPOINT = _PLUGIN_CFG.wt_url or "http://127.0.0.1:8089/v1/chat/completions"
 MODEL_NAME = _PLUGIN_CFG.wt_model or "world-translator-v3"
 MD_ONNX = _PLUGIN_CFG.resolve_path(_PLUGIN_CFG.md_onnx_path, PLUGIN)
@@ -96,6 +111,32 @@ def _truncate_utf8(text: str, limit: int) -> Tuple[str, int]:
 # ---------------------------------------------------------------------------
 # 事件总线（内存环形缓冲 + 条件变量，供 /api/events 与 SSE 使用）
 # ---------------------------------------------------------------------------
+_EVENT_FP: Any = None
+_EVENT_LOCK = threading.Lock()
+
+
+def _event_log(ev: Dict[str, Any]) -> None:
+    """把事件流追加到 events.jsonl；工作区不可写时回落到临时目录。"""
+    global _EVENT_FP
+    with _EVENT_LOCK:
+        if _EVENT_FP is None:
+            for cand in (PLUGIN / "logs" / "events.jsonl",
+                         Path(tempfile.gettempdir()) / "stardew_dashboard" / "events.jsonl"):
+                try:
+                    cand.parent.mkdir(parents=True, exist_ok=True)
+                    _EVENT_FP = open(cand, "a", encoding="utf-8", buffering=1)  # noqa: SIM115
+                    break
+                except Exception:  # noqa: BLE001
+                    continue
+            if _EVENT_FP is None:
+                return
+        try:
+            _EVENT_FP.write(json.dumps(ev, ensure_ascii=False) + "\n")
+            _EVENT_FP.flush()
+        except Exception:  # noqa: BLE001
+            pass
+
+
 class EventBus:
     def __init__(self, max_events: int = MAX_EVENTS) -> None:
         self._events: List[Dict[str, Any]] = []
@@ -117,7 +158,8 @@ class EventBus:
             if len(self._events) > self._max:
                 del self._events[: len(self._events) - self._max]
             self._cond.notify_all()
-            return ev
+        _event_log(ev)  # 事件也落盘，便于事后定位卡住/循环
+        return ev
 
     @property
     def last_seq(self) -> int:
@@ -246,7 +288,7 @@ class Runtime:
                 executor.bind_move(MoveDecisionRunnerV3(rest, world, md))
                 self.bus.emit("status", {"level": "info", "msg": "MoveDecision v3 ONNX 已接入执行器"})
             else:
-                self.bus.emit("status", {"level": "warn", "msg": "MoveDecision v3 ONNX 不可用，执行器退回 Mod A*"})
+                self.bus.emit("status", {"level": "warn", "msg": "MoveDecision v3 ONNX 不可用：移动相关步骤会直接转交主 LLM（v3 执行层已禁用 Mod 内部寻路兜底）"})
 
             chat, llm_name = self._make_chat()
             self.llm_name = llm_name
@@ -257,8 +299,9 @@ class Runtime:
                 executor,
                 memory=PluginMemoryManager(),
                 llm_chat_fn=chat,
+                llm_raw_fn=getattr(chat, "raw", None),
                 poll_interval=0.5,
-                config={"save_name": self.save},
+                config=_controller_config(self.save),
             )
             self._install_hooks(ctl, wt, executor)
 
@@ -341,19 +384,32 @@ class Runtime:
         def chat(messages: List[Dict[str, Any]]) -> str:
             return self._chat(messages, client, model)
 
+        def raw_chat(messages: List[Dict[str, Any]]) -> str:
+            # 联机聊天快回：独立用途标记，不占宏规划轮次、不按 MacroPlanResponse 解析
+            return self._chat(messages, client, model, purpose="mp_quick_reply")
+
+        chat.raw = raw_chat  # type: ignore[attr-defined]
         return chat, name
 
-    def _chat(self, messages: List[Dict[str, Any]], client: Any, model: str) -> str:
-        with self._lock:
-            self._round += 1
-            round_id = self._round
-            reason = self._call_reason or "auto"
-            intent = self._call_intent or ""
-            self._llm_called_in_request = True
+    def _chat(self, messages: List[Dict[str, Any]], client: Any, model: str,
+              purpose: str = "") -> str:
         msgs = [
             {"role": str(m.get("role") or ""), "content": str(m.get("content") or "")}
             for m in (messages or [])
         ]
+        if not purpose:
+            # 面板只看 token/原文；日记与 UI 决策不是宏计划，不能按 MacroPlanResponse 判红
+            purpose = self._detect_purpose(msgs)
+        with self._lock:
+            if purpose:
+                # 快回/日记/UI 决策不新开轮次，避免打乱正在跑的宏规划轮次
+                round_id = self._round
+            else:
+                self._round += 1
+                round_id = self._round
+            reason = purpose or self._call_reason or "auto"
+            intent = self._call_intent or ""
+            self._llm_called_in_request = True
         approx_prompt = sum(estimate_tokens(m["content"]) for m in msgs)
         self.bus.emit(
             "llm_request",
@@ -361,6 +417,7 @@ class Runtime:
                 "round": round_id,
                 "model": model,
                 "reason": reason,
+                "purpose": purpose,
                 "user_intent": intent,
                 "n_messages": len(msgs),
                 "messages": msgs,
@@ -370,9 +427,23 @@ class Runtime:
         )
         t0 = time.time()
         try:
-            resp = client.chat.completions.create(
-                model=model, messages=msgs, temperature=0.4, max_tokens=900, timeout=25.0
-            )
+            try:
+                resp = client.chat.completions.create(
+                    model=model,
+                    messages=msgs,
+                    temperature=0.4,
+                    max_tokens=2048,
+                    timeout=35.0,
+                    extra_body={"thinking": {"type": "disabled"}},
+                )
+            except Exception as first_exc:
+                err_s = str(first_exc).lower()
+                if any(k in err_s for k in ("thinking", "extra_body", "unknown", "unsupported", "invalid")):
+                    resp = client.chat.completions.create(
+                        model=model, messages=msgs, temperature=0.4, max_tokens=2048, timeout=35.0
+                    )
+                else:
+                    raise
         except Exception as exc:  # noqa: BLE001
             elapsed = round(time.time() - t0, 3)
             self.bus.emit(
@@ -390,15 +461,27 @@ class Runtime:
             raise
 
         content = ""
+        finish_reason = ""
+        reasoning_chars = 0
         try:
-            content = resp.choices[0].message.content or ""
+            choice = resp.choices[0]
+            content = choice.message.content or ""
+            finish_reason = str(getattr(choice, "finish_reason", "") or "")
+            rc = getattr(choice.message, "reasoning_content", None)
+            if isinstance(rc, str):
+                reasoning_chars = len(rc)
         except Exception:  # noqa: BLE001
             content = ""
         usage = self._usage_dict(getattr(resp, "usage", None))
         elapsed = round(time.time() - t0, 3)
-        parsed, parse_errors = self._parse_macro(content)
+        if purpose:
+            # 快回输出是 {"reply": "..."}，不属于宏计划契约：不解析、不污染面板的“上次解析”
+            parsed, parse_errors = None, []
+        else:
+            parsed, parse_errors = self._parse_macro(content)
         with self._lock:
-            self._last_llm_valid = parsed is not None
+            if not purpose:
+                self._last_llm_valid = parsed is not None
             self.usage["calls"] += 1
             self.usage["elapsed_sec"] = round(self.usage["elapsed_sec"] + elapsed, 3)
             if usage.get("prompt_tokens") is not None:
@@ -414,16 +497,34 @@ class Runtime:
             {
                 "round": round_id,
                 "model": model,
+                "purpose": purpose,
                 "raw": content,
                 "parsed": parsed,
-                "parse_ok": parsed is not None,
+                "parse_ok": None if purpose else parsed is not None,
                 "parse_errors": parse_errors,
+                "finish_reason": finish_reason,
+                "reasoning_chars": reasoning_chars,
                 "usage": usage,
                 "approx_completion_tokens": estimate_tokens(content),
                 "elapsed_sec": elapsed,
             },
         )
         return content
+
+    @staticmethod
+    def _detect_purpose(msgs: List[Dict[str, Any]]) -> str:
+        """从第一条 system 提示词识别“不是宏计划”的调用：界面决策 / 睡前日记。
+
+        只看 system，不扫 user JSON：状态里本来就可能出现 diary/memory 字样，
+        扫 user 会把正常宏规划误判成日记。
+        """
+        system = next((str(m.get("content") or "") for m in msgs
+                       if str(m.get("role") or "") == "system"), "")
+        if "界面里做操作决策" in system:
+            return "ui_decision"
+        if "睡前写今天的记录" in system or ('"diary"' in system and "memory" in system):
+            return "night_diary"
+        return ""
 
     @staticmethod
     def _usage_dict(usage: Any) -> Dict[str, Optional[int]]:
@@ -602,6 +703,46 @@ class Runtime:
             return result
 
         executor.execute = execute
+
+        # 3b) 专项 capability（绕过 executor.execute 时也要发 exec 事件，方便面板看到出货/制作结果）
+        orig_gae = ctl._ground_and_execute
+
+        def ground_and_execute(step: Any) -> Any:
+            params = getattr(step, "params", None) if step is not None else None
+            cap = params.get("capability") if isinstance(params, dict) else None
+            if not cap or cap == "facility_batch":
+                return orig_gae(step)
+            step_dict = step.to_dict() if hasattr(step, "to_dict") else None
+            rt.bus.emit(
+                "exec",
+                {
+                    "round": rt._round,
+                    "phase": "start",
+                    "step": step_dict,
+                    "wt_summary": {
+                        "mode": "capability",
+                        "map": "",
+                        "area_type": "capability",
+                        "target_tile": [],
+                        "primitive": str(cap),
+                        "owner": "service",
+                        "move_strategy": "service",
+                    },
+                },
+            )
+            result = orig_gae(step)
+            rt.bus.emit(
+                "exec",
+                {
+                    "round": rt._round,
+                    "phase": "result",
+                    "step": step_dict,
+                    "result": result.to_dict() if hasattr(result, "to_dict") else result,
+                },
+            )
+            return result
+
+        ctl._ground_and_execute = ground_and_execute
 
         # 4) 计划：_apply_macro 之后记录整轮 plan + 队列
         orig_apply = ctl._apply_macro
@@ -1030,17 +1171,48 @@ class Runtime:
         self.bus.emit("status", {"level": "info", "msg": f"运行中指令：{text}"})
         return {"ok": True, "instruction": text}
 
+    def share(self, text: str = "", kind: str = "manual") -> Dict[str, Any]:
+        """手动触发一次主动分享；text 为空时用 live_context 里待分享的小事。"""
+        ctl = self.ctl
+        if ctl is None:
+            return {"ok": False, "reason": "controller 未装配完成"}
+        text = str(text or "").strip()
+        if not text:
+            pending = getattr(getattr(ctl, "live_context", None), "pending_share", None)
+            text = str(pending or "").strip()
+        if not text:
+            return {"ok": False, "reason": "没有可分享的内容：输入为空，当前也没有待分享的小事"}
+        try:
+            # 内部成功后会给 on_proactive_share 回调发 memory 事件，这里不要重复 emit
+            ok = bool(ctl.maybe_emit_proactive_share(str(kind or "manual"), text, force=True))
+        except Exception as exc:  # noqa: BLE001
+            return {"ok": False, "reason": f"{type(exc).__name__}: {exc}"}
+        if not ok:
+            return {"ok": False, "reason": str(getattr(ctl, "last_error", "") or "分享未送出")}
+        return {"ok": True, "shared": text}
+
     def _run_session(self, instruction: str, minutes: float, stop_evt: threading.Event) -> None:
         ctl = self.ctl
         try:
             ping = self.rest.ping()
             current_save = str(ping.get("save") or "")
-            if current_save != self.save:
+            # save_name 为空 = 用游戏当前已加载的存档；此时不要强制 /load
+            want_save = str(self.save or "").strip()
+            if not want_save:
+                try:
+                    if bool(self.rest.state().get("ready")):
+                        self.bus.emit(
+                            "status",
+                            {"level": "info", "msg": f"沿用游戏当前存档 {current_save or '（未读档）'}，不强制加载"},
+                        )
+                except Exception:  # noqa: BLE001
+                    pass
+            elif current_save != want_save:
                 self.bus.emit(
                     "status",
-                    {"level": "info", "msg": f"加载存档 {self.save}（当前：{current_save or '未读档'}）"},
+                    {"level": "info", "msg": f"加载存档 {want_save}（当前：{current_save or '未读档'}）"},
                 )
-                self.rest.load(self.save)
+                self.rest.load(want_save)
                 for _ in range(60):
                     if stop_evt.is_set():
                         break
@@ -1296,6 +1468,8 @@ class Handler(BaseHTTPRequestHandler):
                 res = self.runtime.start(data.get("instruction", ""), data.get("minutes", 3))
             elif path == "/api/instruct":
                 res = self.runtime.instruct(data.get("instruction", ""))
+            elif path == "/api/share":
+                res = self.runtime.share(data.get("text", ""), data.get("kind", "manual"))
             elif path == "/api/stop":
                 res = self.runtime.stop()
             else:
@@ -1311,6 +1485,31 @@ class Handler(BaseHTTPRequestHandler):
 # ---------------------------------------------------------------------------
 # 入口
 # ---------------------------------------------------------------------------
+class _Tee:
+    """把 stdout/stderr 同时写到控制台和日志文件，避免控制台最小化后什么都留不下。"""
+    def __init__(self, *streams: Any) -> None:
+        self._streams = streams
+
+    def write(self, data: str) -> int:
+        for s in self._streams:
+            try:
+                s.write(data)
+                s.flush()
+            except Exception:  # noqa: BLE001 - 日志写失败不能影响主流程
+                pass
+        return len(data)
+
+    def flush(self) -> None:
+        for s in self._streams:
+            try:
+                s.flush()
+            except Exception:  # noqa: BLE001
+                pass
+
+    def isatty(self) -> bool:
+        return False
+
+
 def main(argv: Optional[List[str]] = None) -> int:
     try:  # Windows 控制台默认 GBK 时中文可能炸
         sys.stdout.reconfigure(encoding="utf-8", errors="replace")  # type: ignore[attr-defined]
@@ -1318,10 +1517,32 @@ def main(argv: Optional[List[str]] = None) -> int:
     except Exception:  # noqa: BLE001
         pass
 
+    # 日志落盘：优先 plugins/../logs/dashboard.log；工作区不可写时回落到系统临时目录
+    global _LOG_FP
+    _log_path = None
+    for _cand in (PLUGIN / "logs" / "dashboard.log",
+                  Path(tempfile.gettempdir()) / "stardew_dashboard" / "dashboard.log"):
+        try:
+            _cand.parent.mkdir(parents=True, exist_ok=True)
+            _LOG_FP = open(_cand, "a", encoding="utf-8", buffering=1)  # noqa: SIM115
+            _log_path = _cand
+            break
+        except Exception:  # noqa: BLE001
+            continue
+    if _LOG_FP is not None:
+        _LOG_FP.write("\n" + "=" * 68 + "\n")
+        _LOG_FP.write(f"[dashboard] start {time.strftime('%Y-%m-%d %H:%M:%S')} argv={argv}\n")
+        _LOG_FP.write(f"[dashboard] log={_log_path}\n")
+        _LOG_FP.flush()
+        sys.stdout = _Tee(sys.stdout, _LOG_FP)  # type: ignore[assignment]
+        sys.stderr = _Tee(sys.stderr, _LOG_FP)  # type: ignore[assignment]
+        print(f"[dashboard] 日志: {_log_path}", flush=True)
+
     ap = argparse.ArgumentParser(description="星露谷数字人本地调试面板")
     ap.add_argument("--host", default="127.0.0.1", help="监听地址（默认只绑本机）")
     ap.add_argument("--port", type=int, default=8767, help="端口（默认 8767）")
-    ap.add_argument("--save", default=SAVE_NAME, help=f"存档名（默认 {SAVE_NAME}）")
+    ap.add_argument("--save", default=SAVE_NAME,
+                    help=f"存档名（默认取 config.yml 的 game.save_name；留空=沿用游戏当前存档）。当前={SAVE_NAME or '（空）'}")
     ap.add_argument("--wt-url", default=WT_ENDPOINT, help="WT v2 OpenAI 兼容端点")
     args = ap.parse_args(argv)
 

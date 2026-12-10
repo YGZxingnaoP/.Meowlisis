@@ -365,6 +365,8 @@ namespace StardewEmbodiment
             Exits.ClearCache();
             // 每次读档算新的一次游玩，时长重新计
             Session.Reset();
+            // 换存档后聊天缓冲要清空（否则旧存档的话会被当成新消息）
+            GameActions.ResetChat();
             // 读档会用存档里的选项覆盖 Game1.options
             RestorePauseOptionIfNeeded();
         }
@@ -588,6 +590,16 @@ namespace StardewEmbodiment
             MainThread.Tick(ready);
             if (ready)
                 FishingAssist.Tick(MainThread.IsBusy);
+
+            // 配置开了才自动收尾：卡住的剧情标记与夜间结算界面（默认关，留给角色自己处理）。
+            // 以前这两个方法只定义没调用，开了配置也不生效。
+            if (ready && aiPlaying && !MainThread.IsBusy)
+            {
+                if (Config.RecoverStuckEvents)
+                    Actions.RecoverStuckEvent(Monitor);
+                if (Config.AutoConfirmNightMenus)
+                    Actions.AutoConfirmNightMenus();
+            }
 
             // 内置 AI 玩到本次时长上限就自己停下（MCP 客户端那边靠工具的拒绝信息收尾）
             if (ready && Agent.Running && !MainThread.IsBusy && e.IsMultipleOf(60) && Session.Ended)

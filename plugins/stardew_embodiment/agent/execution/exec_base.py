@@ -99,10 +99,42 @@ class ExecutorBaseMixin:
             return resp
         return last or {"ok": False, "result": "动作重试耗尽"}
 
-    def _travel(self, dest_map: str, result: ExecResult, progress: Optional[ProgressFn]) -> bool:
-        """跨图前先出矿再交给 TravelMD。"""
+    def _shop_closed_reason(self, map_name: str) -> str:
+        """商店/服务地图当前不在营业时间时返回原因（空串表示可以去）。"""
+        if not map_name or self.world is None:
+            return ""
+        try:
+            hours = self.world.shop_hours(map_name)
+        except Exception:  # noqa: BLE001 - 没有营业信息就当全天可去
+            return ""
+        if not hours:
+            return ""
+        try:
+            now = int((self._meta().get("game") or {}).get("time") or 0)
+        except (TypeError, ValueError, StardewRestError):
+            return ""
+        open_t, close_t = int(hours[0]), int(hours[1])
+        if now < open_t or now >= close_t:
+            return (f"{map_name} 现在不营业（营业时间 {open_t // 100:02d}:{open_t % 100:02d}-"
+                    f"{close_t // 100:02d}:{close_t % 100:02d}），先去做别的或等到开门")
+        return ""
+
+    def _travel(self, dest_map: str, result: ExecResult, progress: Optional[ProgressFn],
+                exact_map: bool = False) -> bool:
+        """跨图前先出矿再交给 TravelMD。
+
+        exact_map=False 时，联机客机把 WT 的 "FarmHouse" 语义目的地路由回自己的小屋；
+        mp_visit_house 这类明确要去主机家的调用传 exact_map=True。
+        """
         if not dest_map:
             return False
+        if not exact_map:
+            try:
+                from ..social.mp_sync import get_mp_sync
+
+                dest_map = get_mp_sync().resolve_dest(dest_map)
+            except Exception:  # noqa: BLE001 - 联机层不可用时保持原样
+                pass
         if self._map(self._meta()) == dest_map:
             result.travel_legs.append(dest_map)
             return True
@@ -123,7 +155,7 @@ class ExecutorBaseMixin:
             result.message = "跨图需要 MoveDecision（executor.move_v3 未接入），已拒绝走模组内部寻路"
             return False
         self._wait_idle(30.0)
-        res = nav.travel(dest_map)
+        res = nav.travel(dest_map, exact=exact_map)
         result.steps += 1
         result.travel_legs.extend(list(res.get("legs") or [dest_map]))
         if res.get("ok") and self._map(self._meta()) == dest_map:
@@ -159,6 +191,13 @@ class ExecutorBaseMixin:
 
         if progress:
             progress(f"走向 ({x},{y})")
+        if not self._wait_idle(5.0):
+            p_now = self._player(self._meta())
+            if p_now.get("using_tool") or not p_now.get("can_move"):
+                result.needs_escalation = True
+                result.escalation_reason = "角色仍在工具/钓鱼锁定状态，拒绝带态移动"
+                result.message = "等待角色空闲超时（using_tool/不可移动），已中止走路"
+                return False
         if self.move_v3 is None or self.world is None:
             result.needs_escalation = True
             result.escalation_reason = "MoveDecision v3 未装配，拒绝使用 Mod 内部寻路"

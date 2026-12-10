@@ -97,6 +97,7 @@ class MoveDecisionRunnerV3:
              on_progress: Optional[Any] = None) -> Dict[str, Any]:
         """决策全部前置 + 一次连续执行：模型一次规划整段，Mod 按格驱动走完。"""
         self._cleared = set()
+        self._break_marks = {}
         goal_t = tuple(int(v) for v in (goal or target))
         try:
             gx, gy = goal_t
@@ -214,6 +215,7 @@ class MoveDecisionRunnerV3:
                     steps += 1
                     if cleared and front is not None:
                         map_obj.destructible[front[1], front[0]] = False
+                        map_obj.interactable[front[1], front[0]] = False
                         map_obj.break_cost[front[1], front[0]] = 0.0
                         map_obj.passable[front[1], front[0]] = True
                         self._cleared.add(front)
@@ -222,10 +224,10 @@ class MoveDecisionRunnerV3:
                             on_progress(f"破障成功 {front}")
                     else:
                         stuck += 1
-                        if front is not None and stuck >= 2:
+                        if front is not None and (not ok or stuck >= 2):
                             overlay.add(front)
                             if on_progress:
-                                on_progress(f"破障失败 {front}，标记为硬障碍")
+                                on_progress(f"破障未清空 {front}，标记为硬障碍绕开")
                 elif action == ACTION_INTERACT:
                     steps += 1
                     ok = self._interact_front(map_obj, px, py)

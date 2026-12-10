@@ -27,6 +27,11 @@ from .wt_taxonomy import KIND_TO_PRIMITIVES, LOCAL_PRIMITIVES, PRIMITIVE_REQUIRE
 class WTError(RuntimeError):
     """WT 链路基类异常：调用方必须显式处理，禁止吞掉后继续执行。"""
 
+# 区域型原语：target_tile 是区域中心/一角，越界时置空交给执行器按玩家位置补默认区域
+AREA_PRIMITIVES = frozenset({
+    "clear_area", "harvest", "water_crops", "till_area", "plant_seeds", "collect_forage",
+})
+
 class WTUnavailableError(WTError):
     """WT 模型未配置/不可达。"""
 
@@ -246,6 +251,18 @@ class WorldTranslatorV3Service:
         return []
 
     @staticmethod
+    def normalize_entity_id(hint_kind: str, entity_id: Any) -> Optional[str]:
+        """把 WT 的 target_entity_id 归一化：非实体意图只保留合法的 npc:/pet: ID。"""
+        eid = str(entity_id or "").strip()
+        if not eid:
+            return None
+        if str(hint_kind or "") in ("npc", "pet", "animal"):
+            return eid
+        if eid.startswith(("npc:", "pet:")):
+            return eid
+        return None
+
+    @staticmethod
     def _has_tool(ctx: Dict[str, Any], tool: str) -> bool:
         """判断玩家背包里是否真有指定工具。"""
         wanted = tool.lower()
@@ -335,6 +352,17 @@ class WorldTranslatorV3Service:
             raise WTUnavailableError(f"WT 模型调用失败: {type(exc).__name__}: {exc}") from exc
 
         out = self._parse_wt_json(raw, step.step_id)
+        # 商店/设施类目标：WT 会把 handler/action 写进 target_entity_id，
+        # 而跨图实体校验只认 npc:/pet:。非实体目标统一归一化成 None，避免连续误杀。
+        hint_kind = str(((wt_input.get("macro_step") or {}).get("target_hint") or {}).get("kind") or "")
+        out.destination.target_entity_id = self.normalize_entity_id(hint_kind, out.destination.target_entity_id)
+        cmd0 = str(out.arrival_action.primitive_cmd)
+        if (cmd0 == "fish" or cmd0 in AREA_PRIMITIVES) and out.destination.map_name \
+                and out.destination.target_tile is not None and self.world_index is not None:
+            size = self.world_index.map_size(str(out.destination.map_name))
+            tx, ty = out.destination.target_tile[0], out.destination.target_tile[1]
+            if size and not (0 <= int(tx) < size[0] and 0 <= int(ty) < size[1]):
+                out.destination.target_tile = None
         report = self.validate_output(wt_input, out)
         self.audit.record("wt_v3", raw, report.valid, report.errors, step.step_id)
         if not report.valid:

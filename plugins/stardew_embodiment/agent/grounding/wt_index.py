@@ -55,6 +55,13 @@ class GroundedWorldIndex:
             raise RuntimeError("GroundedWorldIndex 未注入 WorldData：禁止隐式加载全局单例")
         return self.world
 
+    def invalidate(self) -> None:
+        """联机热同步后清空按地图缓存的候选表（队友会随时建屋/放箱/收菜）。"""
+        self._object_cache.clear()
+        self._shop_cache.clear()
+        self._reach_cache.clear()
+        self._fishing_top_cache.clear()
+
     def known_maps(self) -> List[str]:
         """返回真实存在的地图名列表。"""
         return list(self._w().known_maps())

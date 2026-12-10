@@ -117,6 +117,7 @@ class Plugin(ToolboxPlugin):
         self.executor: Optional[StardewExecutorV2] = None
         self.share_bridge: Optional[ShareBridge] = None
         self.controller = StardewAgentController(memory=self.memory)
+        self.mp_sync_error = ""
         self._started = False
 
     def trigger_tools(self) -> List[TriggerTool]:
@@ -142,6 +143,9 @@ class Plugin(ToolboxPlugin):
         """重建世界索引、WT、执行器、分享桥与控制器。"""
         scfg = StardewConfig.from_dict(cfg)
         self.cfg = scfg
+        from .agent.social.mp_sync import configure_mp
+
+        configure_mp(scfg.multiplayer)
         self.rest = StardewRestClient(base_url=scfg.rest_url)
         self.world = get_world_data(scfg.world_data_dir or None)
         index = GroundedWorldIndex(self.world)
@@ -177,6 +181,7 @@ class Plugin(ToolboxPlugin):
             executor=self.executor,
             memory=self.memory,
             llm_chat_fn=llm_fn if scfg.llm_decision else None,
+            llm_raw_fn=llm_fn if scfg.llm_decision else None,
             poll_interval=scfg.poll_interval,
             config=cfg,
         )
@@ -268,6 +273,7 @@ class Plugin(ToolboxPlugin):
         self.controller.stop_thread()
         self._build_runtime(self.config)
         self.world.update_live(self._fetch_live())
+        self._sync_multiplayer_world()
         save = self.cfg.save_name
         state = self.rest.state()
         need_load = not bool(state.get("ready")) or (save and str(state.get("save") or "") != save)
@@ -286,6 +292,21 @@ class Plugin(ToolboxPlugin):
 
     def _fetch_live(self) -> Dict[str, Any]:
         return self.rest.npcs_and_pets()
+
+    def _sync_multiplayer_world(self) -> None:
+        """进档/重连后立刻热同步农场与全部小屋网格（单机自动跳过）。"""
+        self.mp_sync_error = ""
+        try:
+            from .agent.social.mp_sync import get_mp_sync
+
+            sync = get_mp_sync()
+            meta = self.rest.state().get("meta") or {}
+            sync.update(meta)
+            if sync.active:
+                sync.maybe_sync(self.rest, self.world, self.wt_service, meta, force=True)
+                self.mp_sync_error = sync.last_sync_error
+        except Exception as exc:  # noqa: BLE001 - 同步失败不能阻止开玩（单机也不该被影响）
+            self.mp_sync_error = f"{type(exc).__name__}: {exc}"
 
     def push_user_suggestion(self, text: str) -> None:
         self.controller.push_user_suggestion(text)
@@ -324,6 +345,7 @@ class Plugin(ToolboxPlugin):
         """插件状态声明：只做展示与元信息，不占用框架任何能力位（玩游戏不该静音/停弹幕）。"""
         snap = self.controller.snapshot()
         live = snap.get("live") or {}
+        mp = snap.get("multiplayer") or {}
         return {
             "title": f"星露谷 · {live.get('location') or '未连接'}",
             "caps": {},
@@ -335,6 +357,16 @@ class Plugin(ToolboxPlugin):
                 "queue": [s.get("intent_text") for s in snap.get("queue") or []],
                 "last_error": snap.get("last_error") or "",
                 "startup_error": getattr(self, "startup_error", ""),
+                "mp_sync_error": getattr(self, "mp_sync_error", ""),
+                "multiplayer": {
+                    "active": bool(mp.get("active")),
+                    "mode": mp.get("mode") or "",
+                    "is_host": bool(mp.get("is_host")),
+                    "home_map": mp.get("home_map") or "",
+                    "players": mp.get("players") or [],
+                    "houses": mp.get("houses") or [],
+                    "chat": mp.get("chat") or {},
+                },
             },
         }
 

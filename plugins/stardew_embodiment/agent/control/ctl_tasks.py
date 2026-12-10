@@ -10,6 +10,7 @@ from ..game_clock import clock_minutes, parse_window
 from ..grounding.wt_service import WTError
 from ..rest_client import StardewRestError
 from ..schemas_v2 import MacroPlanStep
+from .ctl_base import MINE_INTERIOR_RE
 
 class ControlTasksMixin:
     def _task_rejected(self, step: MacroPlanStep, reason: str) -> str:
@@ -25,8 +26,15 @@ class ControlTasksMixin:
         self._current_step_intent = step.intent_text
         params = step.params if isinstance(step.params, dict) else {}
         mine = params.get("mine")
-        leave_intent = any(k in step.intent_text for k in ("离开矿洞", "出矿", "回家", "撤退"))
-        if leave_intent and str(getattr(step.target_hint, "kind", "")) == "mine":
+        kind = str(getattr(step.target_hint, "kind", "") or "")
+        existing_cap = str(params.get("capability") or "").strip()
+        leave_intent = any(k in step.intent_text for k in ("离开矿洞", "出矿", "回地面", "出洞", "撤退"))
+        in_mine = bool(MINE_INTERIOR_RE.search(str(self.live_context.location or "")))
+        if in_mine and "回家" in step.intent_text:
+            leave_intent = True
+        # 已有 capability 不覆盖；kind=home 保留 executor._travel 的“先出矿再回家睡觉”完整链路，
+        # 其它“人在矿洞 + 想回地面”的意图（含 exploration）才改派 leave_mine。
+        if leave_intent and not existing_cap and kind != "home" and (kind == "mine" or in_mine):
             step.params = dict(params, capability="leave_mine")
             return "skipped"
         if not isinstance(mine, dict) and str(getattr(step.target_hint, "kind", "")) == "mine" and not leave_intent:
@@ -63,6 +71,7 @@ class ControlTasksMixin:
                 game_hours=min(6.0, max(0.5, float(mine.get("game_hours") or 3.0))),
                 progress=self._set_progress,
                 wt_guidance=wt_out.to_dict(),
+                should_stop=lambda: not self.playing,
             )
             self._task_stall = 0
             self._task_review_pending = False
@@ -294,17 +303,21 @@ class ControlTasksMixin:
                                       clock=self.live_context.clock, location=loc)
             self._refresh_snapshot(meta)
             return {"p0": self._p0_action, "action": "eat", "ok": bool(ack.get("ok"))}
-        if loc != "FarmHouse":
+        home = self.mp_home()
+        if loc != home:
             if self.executor is None:
                 return {"p0": self._p0_action, "action": "go_home", "ok": False, "error": "executor 未装配"}
-            ok = self.executor._travel("FarmHouse", res, self._set_progress)
+            ok = bool(self.executor._travel(home, res, self._set_progress, exact_map=True))
             self._refresh_snapshot(self.rest.state().get("meta") or {})
             if not ok:
                 self.last_error = f"P0 回家失败：{res.message[:160]}"
-            return {"p0": self._p0_action, "action": "go_home", "ok": bool(ok),
+            return {"p0": self._p0_action, "action": "go_home", "ok": ok,
                     "error": "" if ok else res.message[:160]}
+        # 联机时游戏不会因为在等别人就暂停：sleep 要留足「走回小屋 + 等全员上床」的时间
+        sleep_args = {"house": home} if self.mp.active else {}
+        sleep_timeout = 420.0 if self.mp.active else 300.0
         try:
-            ack = self.rest.command("sleep", {}, timeout=300.0)
+            ack = self.rest.command("sleep", sleep_args, timeout=sleep_timeout)
         except StardewRestError as exc:
             self.last_error = f"P0 睡觉失败：{exc}"
             return {"p0": self._p0_action, "action": "sleep", "ok": False, "error": str(exc)}

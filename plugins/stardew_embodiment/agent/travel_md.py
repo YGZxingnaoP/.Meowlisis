@@ -108,9 +108,16 @@ class TravelMD:
                 return {"ok": True, "reason": "arrived", "pos": stand, "result": res}
         return {"ok": False, "reason": "md_walk_failed"}
 
-    def travel(self, dest_map: str, max_legs: int = 10) -> Dict[str, Any]:
+    def travel(self, dest_map: str, max_legs: int = 10, exact: bool = False) -> Dict[str, Any]:
         if not dest_map:
             return {"ok": False, "reason": "缺少目标地图"}
+        if not exact:
+            try:
+                from .social.mp_sync import get_mp_sync
+
+                dest_map = get_mp_sync().resolve_dest(dest_map)
+            except Exception:  # noqa: BLE001 - 联机层不可用时按原地图走
+                pass
         legs: List[str] = []
         healed: List[str] = []
         degraded = False
@@ -343,7 +350,11 @@ class TravelMD:
         return None
 
     def _absolute_door(self, map_name: str, indoors: str) -> Optional[Tuple[int, int]]:
-        """用实时 buildings 数据把"门偏移"换算成绝对格：门 = 建筑原点 + (door_x, door_y)。"""
+        """把建筑门坐标统一成地图绝对格。
+
+        新版 Mod 导出的 door_x/door_y 已经是绝对格（建筑原点 + humanDoor）；
+        旧 datasets 里是相对偏移，这里用「门坐标是否落在建筑原点之前」做兼容判断。
+        """
         try:
             payload = self.rest.location_cached(map_name, 5.0)
         except StardewRestError:
@@ -354,7 +365,11 @@ class TravelMD:
             dx, dy = int(b.get("door_x") or -1), int(b.get("door_y") or -1)
             if dx < 0 or dy < 0:
                 continue
-            return (int(b.get("x") or 0) + dx, int(b.get("y") or 0) + dy)
+            bx, by = int(b.get("x") or 0), int(b.get("y") or 0)
+            if bx and by and (dx < bx or dy < by):
+                # 旧格式：door_x/door_y 是相对建筑左上角的偏移
+                return (bx + dx, by + dy)
+            return (dx, dy)
         return None
 
     def _door_stands(self, map_obj: Any, door: Tuple[int, int],

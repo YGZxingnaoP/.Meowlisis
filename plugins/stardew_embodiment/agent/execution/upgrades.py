@@ -23,6 +23,10 @@ def find_action_tile(rest: StardewRestClient, map_name: str, action: str) -> Opt
 def _goto_action(executor, rest: StardewRestClient, map_name: str, action: str,
                  result: ExecResult, progress: Optional[ProgressFn]) -> Optional[Tuple[int, int]]:
     if map_name != executor._map(executor._meta()):
+        closed = getattr(executor, "_shop_closed_reason", lambda _m: "")(map_name)
+        if closed:
+            result.message = closed
+            return None
         if not executor._travel(map_name, result, progress):
             return None
     tile = find_action_tile(rest, map_name, action)

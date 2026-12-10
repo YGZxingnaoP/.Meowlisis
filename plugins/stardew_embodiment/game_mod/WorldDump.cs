@@ -31,10 +31,12 @@ namespace StardewEmbodiment
         public static JsonArray BuildLocationList()
         {
             var arr = new JsonArray();
-            foreach (var loc in Game1.locations)
+            // 1.6 的联机小屋室内（Cabin*）与地窖是按需生成的独立 GameLocation，不一定在 Game1.locations 里；
+            // 用游戏自己的 ForEachLocation 才能保证多小屋存档的室内/地窖全部进入连通图。
+            Utility.ForEachLocation(loc =>
             {
                 if (loc == null)
-                    continue;
+                    return true;
                 var item = new JsonObject
                 {
                     ["name"] = loc.NameOrUniqueName ?? "",
@@ -46,7 +48,8 @@ namespace StardewEmbodiment
                     ["height"] = SafeHeight(loc),
                 };
                 arr.Add(item);
-            }
+                return true;
+            }, true, true);
             return arr;
         }
 
@@ -58,6 +61,29 @@ namespace StardewEmbodiment
         private static int SafeHeight(GameLocation loc)
         {
             try { return loc.Map?.Layers[0].LayerHeight ?? 0; } catch { return 0; }
+        }
+
+        /// <summary>建筑门的真实地图格（= 建筑原点 + humanDoor 偏移），和 Building.getPointForHumanDoor 一致。</summary>
+        internal static Point DoorPoint(Building b)
+        {
+            try
+            {
+                // 筒仓/水井这类没有门的建筑 humanDoor = (-1,-1)；
+                // 直接相加会算出 (tileX-1, tileY-1) 这种“看起来合法”的假门。
+                var hd = b.humanDoor.Value;
+                if (hd.X < 0 || hd.Y < 0)
+                    return new Point(-1, -1);
+            }
+            catch
+            {
+                return new Point(-1, -1);
+            }
+            try { return b.getPointForHumanDoor(); }
+            catch
+            {
+                try { return new Point(b.tileX.Value + b.humanDoor.Value.X, b.tileY.Value + b.humanDoor.Value.Y); }
+                catch { return new Point(-1, -1); }
+            }
         }
 
         public static JsonObject BuildLocation(GameLocation loc, bool includePassability)
@@ -408,6 +434,9 @@ namespace StardewEmbodiment
                     continue;
                 string indoors = null;
                 try { indoors = b.GetIndoorsName(); } catch { }
+                // humanDoor 是相对建筑左上角的偏移；多座小屋必须换算成地图绝对格，
+                // 否则所有小屋的门都会落在 (2,2) 同一格，Python 侧跨图会走错门。
+                Point door = DoorPoint(b);
                 arr.Add(new JsonObject
                 {
                     ["type"] = b.buildingType.Value ?? "",
@@ -415,8 +444,8 @@ namespace StardewEmbodiment
                     ["y"] = b.tileY.Value,
                     ["width"] = b.tilesWide.Value,
                     ["height"] = b.tilesHigh.Value,
-                    ["door_x"] = b.humanDoor.Value.X,
-                    ["door_y"] = b.humanDoor.Value.Y,
+                    ["door_x"] = door.X,
+                    ["door_y"] = door.Y,
                     ["indoors"] = indoors ?? "",
                     ["under_construction"] = b.isUnderConstruction(),
                 });
@@ -516,8 +545,16 @@ namespace StardewEmbodiment
                 }
                 catch
                 {
-                    dx = (int)(d.Chunks[0].position.Value.X + 32) / 64;
-                    dy = (int)(d.Chunks[0].position.Value.Y + 32) / 64;
+                    try
+                    {
+                        dx = (int)(d.Chunks[0].position.Value.X + 32) / 64;
+                        dy = (int)(d.Chunks[0].position.Value.Y + 32) / 64;
+                    }
+                    catch
+                    {
+                        dx = -1;
+                        dy = -1;
+                    }
                 }
                 arr.Add(new JsonObject
                 {

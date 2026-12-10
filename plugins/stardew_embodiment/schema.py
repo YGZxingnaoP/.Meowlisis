@@ -91,6 +91,29 @@ FIELDS = [
     {"key": "share.events.narrow_escape", "label": "提示事件：丝血逃生", "type": "check", "default": True},
     {"key": "share.events.milestone", "label": "提示事件：矿洞层数里程碑", "type": "check", "default": True},
 
+    # ---------------- 联机社交层（单机自动跳过） ----------------
+    {"key": "multiplayer.enabled", "label": "启用联机社交层", "type": "check", "default": True,
+     "help": "只在联机存档生效：队友/多小屋/聊天同步与 mp_* 能力；单机存档完全跳过"},
+    {"key": "multiplayer.default_mode", "label": "默认联机模式", "type": "select",
+     "options": [
+         {"value": "solo", "label": "自己玩（不打断长任务）"},
+         {"value": "hybrid", "label": "协作（默认，闲聊不打断）"},
+         {"value": "command", "label": "听指挥（有聊天就中断）"},
+     ],
+     "default": "hybrid"},
+    {"key": "multiplayer.quick_chat_reply", "label": "开启轻量聊天快回", "type": "check", "default": True,
+     "help": "队友说话时用独立预算回一句，不占用每日宏规划额度"},
+    {"key": "multiplayer.max_chat_replies_per_day", "label": "每日聊天快回上限", "type": "num", "default": 30,
+     "min": 1, "max": 500, "step": 1},
+    {"key": "multiplayer.world_sync_interval_sec", "label": "农场/多小屋热同步间隔（秒）", "type": "num", "default": 45,
+     "min": 5, "max": 600, "step": 5,
+     "help": "队友会随时建屋/放箱/收菜，联机时按这个周期重新拉取农场与全部小屋网格"},
+    {"key": "multiplayer.p0_sleep_clock", "label": "联机强制回家时间（HHMM）", "type": "num", "default": 2420,
+     "min": 2200, "max": 2550, "step": 10,
+     "help": "联机游戏不会暂停，提前回家等队友；默认 2420 = 00:20"},
+    {"key": "multiplayer.allow_propose", "label": "允许 AI 主动求婚", "type": "check", "default": False,
+     "help": "开启后 mp_propose 才能向队友递结婚戒指"},
+
     # ---------------- 调试与审计 ----------------
     {"key": "debug.audit_log", "label": "落盘 WT/LLM 审计日志", "type": "check", "default": False,
      "help": "将 WT/LLM 原始输出与校验结果追加写入 JSONL"},

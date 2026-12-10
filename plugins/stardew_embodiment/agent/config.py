@@ -90,6 +90,24 @@ class ShareConfig:
 
 
 @dataclass
+class MultiplayerConfig:
+    """联机社交层配置：单机存档下全部不生效（meta.multiplayer 为 null）。"""
+
+    enabled: bool = True
+    default_mode: str = "hybrid"
+    quick_chat_reply: bool = True
+    max_chat_replies_per_day: int = 30
+    world_sync_interval_sec: int = 45
+    p0_sleep_clock: int = 2420
+    allow_propose: bool = False
+
+    @property
+    def normalized_mode(self) -> str:
+        mode = str(self.default_mode or "hybrid").strip().lower()
+        return mode if mode in ("solo", "hybrid", "command") else "hybrid"
+
+
+@dataclass
 class StardewConfig:
     enabled: bool = False
     auto_start: bool = False
@@ -114,6 +132,7 @@ class StardewConfig:
     p0_sleep_clock: int = 2500
 
     share: ShareConfig = field(default_factory=ShareConfig)
+    multiplayer: MultiplayerConfig = field(default_factory=MultiplayerConfig)
 
     audit_log: bool = False
     audit_log_path: str = "data/audit.jsonl"
@@ -127,6 +146,7 @@ class StardewConfig:
         share = _dict(data, "share")
         share_events = _dict(share, "events")
         debug = _dict(data, "debug")
+        multiplayer = _dict(data, "multiplayer")
 
         def pick(section: Dict[str, Any], key: str, legacy_key: str = "") -> Any:
             if key in section and section[key] is not None:
@@ -157,6 +177,18 @@ class StardewConfig:
             events=events,
         )
 
+        mp_cfg = MultiplayerConfig(
+            enabled=_bool(multiplayer.get("enabled"), True),
+            default_mode=_str(multiplayer.get("default_mode"), "hybrid").lower() or "hybrid",
+            quick_chat_reply=_bool(multiplayer.get("quick_chat_reply"), True),
+            max_chat_replies_per_day=_int(multiplayer.get("max_chat_replies_per_day"), 30, 1, 500),
+            world_sync_interval_sec=_int(multiplayer.get("world_sync_interval_sec"), 45, 5, 600),
+            p0_sleep_clock=_int(multiplayer.get("p0_sleep_clock"), 2420, 2200, 2550),
+            allow_propose=_bool(multiplayer.get("allow_propose"), False),
+        )
+        if mp_cfg.default_mode not in ("solo", "hybrid", "command"):
+            mp_cfg.default_mode = "hybrid"
+
         return cls(
             enabled=_bool(data.get("enabled"), False),
             auto_start=_bool(data.get("auto_start"), False),
@@ -178,6 +210,7 @@ class StardewConfig:
             p0_energy_min=_int(agent.get("p0_energy_min"), 8, 0, 50),
             p0_sleep_clock=_int(agent.get("p0_sleep_clock"), 2500, 2200, 2550),
             share=share_cfg,
+            multiplayer=mp_cfg,
             audit_log=_bool(debug.get("audit_log"), False),
             audit_log_path=_str(debug.get("audit_log_path"), "data/audit.jsonl") or "data/audit.jsonl",
         )
@@ -189,17 +222,24 @@ class StardewConfig:
         return (base_dir or PLUGIN_ROOT) / p
 
 
-def load_plugin_config(plugin_dir: Optional[Path] = None) -> StardewConfig:
+def load_plugin_config_raw(plugin_dir: Optional[Path] = None) -> Dict[str, Any]:
+    """返回 config.yml 的原始嵌套字典。
+
+    StardewAgentController 内部用 StardewConfig.from_dict(self.config) 自行解析，
+    因此需要把完整配置以 raw dict 形态透传，而不是只给一两个键。
+    """
     root = Path(plugin_dir) if plugin_dir else PLUGIN_ROOT
     cfg_file = root / "config.yml"
-    raw: Dict[str, Any] = {}
-    if cfg_file.is_file():
-        try:
-            import yaml
+    if not cfg_file.is_file():
+        return {}
+    try:
+        import yaml
 
-            loaded = yaml.safe_load(cfg_file.read_text(encoding="utf-8-sig"))
-            if isinstance(loaded, dict):
-                raw = loaded
-        except Exception:
-            raw = {}
-    return StardewConfig.from_dict(raw)
+        loaded = yaml.safe_load(cfg_file.read_text(encoding="utf-8-sig"))
+        return loaded if isinstance(loaded, dict) else {}
+    except Exception:
+        return {}
+
+
+def load_plugin_config(plugin_dir: Optional[Path] = None) -> StardewConfig:
+    return StardewConfig.from_dict(load_plugin_config_raw(plugin_dir))

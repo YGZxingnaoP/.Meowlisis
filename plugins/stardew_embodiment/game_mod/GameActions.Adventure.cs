@@ -243,6 +243,44 @@ namespace StardewEmbodiment
                 .FirstOrDefault();
         }
 
+        /// <summary>
+        /// 矿洞里“正在逼近”的怪：地面怪 ≤ground 格且视线通畅，飞行怪 ≤glide 格；
+        /// 缩壳/打不动/已知走不到的怪不算。MainThread 每 4 帧用它做提前中止（不等掉血）。
+        /// </summary>
+        internal static Monster NearestDangerMonster(int ground = 3, int glide = 5)
+        {
+            try
+            {
+                if (!InDungeon || Loc == null)
+                    return null;
+                var me = Player.TilePoint;
+                Monster best = null;
+                int bestD = int.MaxValue;
+                foreach (var m in LiveMonsters(Loc))
+                {
+                    if (m.DamageToFarmer <= 0 || CannotHurt(m))
+                        continue;
+                    if (KnownUnreachable.Contains(m) || ShellClosed(m))
+                        continue;
+                    int d = Util.Manhattan(m.TilePoint, me);
+                    if (d > (m.isGlider.Value ? glide : ground))
+                        continue;
+                    if (!m.isGlider.Value && !HasDamageLineOfSight(m))
+                        continue;
+                    if (d < bestD)
+                    {
+                        bestD = d;
+                        best = m;
+                    }
+                }
+                return best;
+            }
+            catch
+            {
+                return null;
+            }
+        }
+
         /// <summary>上一次 fight 走不过去的怪：只要它还没贴到身边，提醒里就不再催 AI 去打。</summary>
         private static HashSet<Monster> KnownUnreachable = new();
 
@@ -333,12 +371,28 @@ namespace StardewEmbodiment
             if (!HasDamageLineOfSight(m))
                 return -1;
             var box = m.GetBoundingBox();
-            int primary = DirToward(Player.StandingPixel, box.Center);
+            // 飞行怪（蝙蝠/飞蛇）冲得快：按速度外推 6 帧，提前朝“将要到达的位置”起手，避免先吃一口再挥
+            Rectangle? predicted = null;
+            if (m.isGlider.Value)
+            {
+                try
+                {
+                    float vx = m.xVelocity, vy = m.yVelocity;
+                    if (Math.Abs(vx) > 0.02f || Math.Abs(vy) > 0.02f)
+                    {
+                        int ox = (int)Math.Round(vx * 6), oy = (int)Math.Round(vy * 6);
+                        predicted = new Rectangle(box.X + ox, box.Y + oy, box.Width, box.Height);
+                    }
+                }
+                catch { }
+            }
+            var aim = predicted ?? box;
+            int primary = DirToward(Player.StandingPixel, aim.Center);
             int facing = Player.FacingDirection;
             try
             {
                 // 先试正对着的方向，再试另一条轴上靠近它的方向（怪在斜角时两边都可能砍得到）
-                int dx = box.Center.X - Player.StandingPixel.X, dy = box.Center.Y - Player.StandingPixel.Y;
+                int dx = aim.Center.X - Player.StandingPixel.X, dy = aim.Center.Y - Player.StandingPixel.Y;
                 int secondary = primary is 1 or 3 ? (dy < 0 ? 0 : 2) : (dx > 0 ? 1 : 3);
                 foreach (int dir in new[] { primary, secondary })
                 {
@@ -348,7 +402,7 @@ namespace StardewEmbodiment
                     for (int frame = 0; frame <= 5; frame++)
                     {
                         var area = weapon.getAreaOfEffect((int)at.X, (int)at.Y, dir, ref t1, ref t2, Player.GetBoundingBox(), frame);
-                        if (area.Intersects(box))
+                        if (area.Intersects(box) || (predicted is Rectangle pb && area.Intersects(pb)))
                             return dir;
                     }
                 }
@@ -494,9 +548,26 @@ namespace StardewEmbodiment
                 if (chasing != null && (chasing.Health <= 0 || !Loc.characters.Contains(chasing) || unreachable.Contains(chasing)
                                         || st.Immune.Contains(chasing) || Util.Manhattan(chasing.TilePoint, me) > radius + 10))
                     chasing = null;
-                var target = chasing ?? LiveMonsters(Loc)
+                // 近身优先：贴脸 ≤2 格或高速飞行怪 ≤4 格先打（被围殴时不能绕去追远处萨满）；
+                // 其次治疗怪；再普通怪；缩壳蟹（不主动打人）最后。
+                var immediate = LiveMonsters(Loc)
+                    .Where(m => !unreachable.Contains(m) && !st.Immune.Contains(m) && !ShellClosed(m)
+                                && (Util.Manhattan(m.TilePoint, me) <= 2
+                                    || (m.isGlider.Value && Util.Manhattan(m.TilePoint, me) <= 4)))
+                    .OrderBy(m => Util.Manhattan(m.TilePoint, me))
+                    .FirstOrDefault();
+                if (immediate != null)
+                    chasing = null;
+                var target = immediate ?? chasing ?? LiveMonsters(Loc)
                     .Where(m => !unreachable.Contains(m) && !st.Immune.Contains(m) && Util.Manhattan(m.TilePoint, me) <= radius)
-                    .OrderBy(m => IsHealer(m) ? 0 : ShellClosed(m) ? 2 : 1) // 缩壳的岩石蟹不动也不打人，放到最后
+                    .OrderBy(m =>
+                    {
+                        int d = Util.Manhattan(m.TilePoint, me);
+                        if (d <= 2 || (m.isGlider.Value && d <= 4)) return 0;
+                        if (IsHealer(m)) return 1;
+                        if (ShellClosed(m)) return 3;
+                        return 2;
+                    })
                     .ThenBy(m => Vector2.Distance(m.GetBoundingBox().Center.ToVector2(), Player.StandingPixel.ToVector2()))
                     .FirstOrDefault();
                 if (target == null)
@@ -575,8 +646,10 @@ namespace StardewEmbodiment
                     }
                     if (block > 1)
                     {
-                        foreach (var s in WalkPath(clearPath.Take(Math.Min(block, 4)).ToList(), walk))
-                            yield return s;
+                        // 战斗微步：路线由 FindPath 给出，执行走 WalkTilesModel（不调用被禁用的 WalkPath）
+                        foreach (var s in WalkTilesModel(clearPath.Take(Math.Min(block, 4)).ToList()))
+                            if (s is not ActionResult)
+                                yield return s;
                         walk.Succeed();
                         continue;
                     }
@@ -612,8 +685,46 @@ namespace StardewEmbodiment
                     }
                     continue;
                 }
-                foreach (var s in WalkPath(path.Take(Math.Min(path.Count, 4)).ToList(), walk))
-                    yield return s;
+                // 极短距战斗微步追击：只在怪 6 格内探路 + WalkTilesModel 执行（矿洞里也不做长距离 A* 追怪）。
+                // 之前这里用的是被硬禁用的 WalkPath()，导致 fight 一步不走、一剑不挥（原地对峙）。
+                bool microStep = Util.Manhattan(target.TilePoint, me) <= 6;
+                if (!microStep)
+                {
+                    // 远处（>6 格）：多半会自己走过来，等一会儿；等太久就放弃
+                    waited.TryGetValue(target, out int wFar);
+                    if (wFar < 240)
+                    {
+                        waited[target] = wFar + 15;
+                        foreach (var s in WaitTicks(15))
+                            yield return s;
+                    }
+                    else
+                    {
+                        unreachable.Add(target);
+                        everUnreachable.Add(target);
+                    }
+                    continue;
+                }
+                var beforeTile = Player.TilePoint;
+                foreach (var s in WalkTilesModel(path.Take(Math.Min(path.Count, 4)).ToList()))
+                    if (s is not ActionResult)
+                        yield return s;
+                walk.Succeed();
+                if (Player.TilePoint == beforeTile)
+                {
+                    waited.TryGetValue(target, out int wNear);
+                    waited[target] = wNear + 15;
+                    if (wNear + 15 >= 240)
+                    {
+                        unreachable.Add(target);
+                        everUnreachable.Add(target);
+                    }
+                    else
+                    {
+                        foreach (var s in WaitTicks(10))
+                            yield return s;
+                    }
+                }
             }
             o.Succeed();
         }
@@ -632,13 +743,28 @@ namespace StardewEmbodiment
             }
             var st = new FightStats();
             var o = new Outcome();
-            foreach (var s in FightInner(Math.Clamp(radius, 2, 40), Math.Clamp(minHealthPercent, 10, 90) / 100f,
-                                         Math.Clamp(maxSeconds, 5, 120), st, o))
+            // 深层怪单口伤害高：40 层后吃药线提到 50%，骷髅洞穴(121+)/火山地牢提到 60%，
+            // 避免 40–45% 被飞蛇/木乃伊两口秒掉。
+            float minHp = Math.Clamp(minHealthPercent, 10, 90) / 100f;
+            int mineLevel = Loc is MineShaft shaft ? shaft.mineLevel : 0;
+            bool volcano = Loc != null && Loc.GetType().Name.Contains("Volcano");
+            if (volcano || mineLevel >= 121)
+                minHp = Math.Max(minHp, 0.60f);
+            else if (mineLevel >= 40)
+                minHp = Math.Max(minHp, 0.50f);
+            foreach (var s in FightInner(Math.Clamp(radius, 2, 40), minHp,
+                                         Math.Clamp(maxSeconds, 2, 120), st, o))
                 yield return s;
             int left = LiveMonsters(Loc).Count(m => Util.Manhattan(m.TilePoint, Player.TilePoint) <= radius);
             string msg = $"挥了 {st.Swings} 下，打倒 {st.Kills} 只，吃了 {st.Eaten} 次东西，生命 {Player.health}/{Player.maxHealth}，附近还剩 {left} 只";
             var blocked = st.Unreachable.Where(m => m.Health > 0 && Loc.characters.Contains(m)).ToList();
             var immune = st.Immune.Where(m => m.Health > 0 && Loc.characters.Contains(m)).ToList();
+            // 一剑没挥、一只没杀，附近却还有能打的怪：不能谎报成功，否则外层会一直原地重试。
+            // 但不能覆盖 FightInner 已经写好的失败（没有武器 / 血低没食物“赶紧撤退”），
+            // 否则 _auto_defense 看不到撤退提示、不会触发 P0。
+            // 缩壳/免疫的怪不算“能打”，避免岩石蟹/装甲虫把正常结果判成失败。
+            if (o.Ok && st.Swings == 0 && st.Kills == 0 && left > immune.Count)
+                o.Fail($"!未挥剑且未命中附近怪物（可能够不着或被挡住），附近还有 {left - immune.Count} 只");
             KnownUnreachable = new HashSet<Monster>(blocked.Concat(immune));
             if (blocked.Count > 0)
                 msg += $"。够不着：{string.Join("、", blocked.Take(4).Select(m => $"{MonsterName(m)}({m.TilePoint.X},{m.TilePoint.Y})"))}"

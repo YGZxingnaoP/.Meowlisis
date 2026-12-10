@@ -21,6 +21,25 @@ MINE_MILESTONES = (5, 10, 20, 40, 60, 80, 100, 120)
 DEFAULT_STATE_FILE = Path(__file__).resolve().parents[2] / "data" / "moments_state.json"
 
 
+def safe_interior_maps() -> set:
+    """「跑进室内就安全」的地点集合：单机标准室内 + 联机时自己的/队友的小屋。"""
+    safe = {"Mine", "Mountain", "Farm", "FarmHouse", "Town", "Hospital"}
+    try:
+        from ..social.mp_sync import get_mp_sync
+
+        mp = get_mp_sync()
+        if mp.active:
+            if mp.home_map:
+                safe.add(mp.home_map)
+            for h in mp.houses():
+                name = str(h.get("map") or "")
+                if name:
+                    safe.add(name)
+    except Exception:  # noqa: BLE001 - 联机状态读不到不影响判定
+        pass
+    return safe
+
+
 def _atomic_write(path: Path, payload: Dict[str, Any]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp = tempfile.mkstemp(prefix=path.name + ".", suffix=".tmp", dir=str(path.parent))
@@ -222,7 +241,7 @@ class MomentDetector:
                     self._danger_max_hp = max_health
                     if in_mine or not self._danger_location:
                         self._danger_location = loc
-                elif self._in_danger and not in_mine and health > 0 and loc in ("Mine", "Mountain", "Farm", "FarmHouse", "Town", "Hospital"):
+                elif self._in_danger and not in_mine and health > 0 and loc in safe_interior_maps():
                     min_hp = self._danger_min_hp or health
                     max_hp = self._danger_max_hp or max_health
                     origin = self._danger_location or "矿洞"

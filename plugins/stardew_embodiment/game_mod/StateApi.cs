@@ -297,9 +297,7 @@ namespace StardewEmbodiment
                     {
                         await mod.MainThread.Invoke(() =>
                         {
-                            GameLocation loc = string.IsNullOrWhiteSpace(name)
-                                ? Game1.currentLocation
-                                : GameActions.ResolveLocation(name);
+                            GameLocation loc = ResolveLocationExact(name);
                             if (loc != null)
                                 dump = WorldDump.BuildLocation(loc, withPass);
                             return 0;
@@ -619,7 +617,9 @@ namespace StardewEmbodiment
                     {
                         await mod.MainThread.Invoke(() =>
                         {
-                            text = mod.Observer.Build();
+                            // 只读快照：聊天由 meta.multiplayer.chat_inbox 提供，
+                            // 这里不能 TakeChat（否则每次 /state 轮询都会把聊天吞掉）
+                            text = mod.Observer.Build(consumeChat: false);
                             meta = BuildMeta();
                             return 0;
                         }).ConfigureAwait(false);
@@ -704,6 +704,40 @@ namespace StardewEmbodiment
             {
                 return "";
             }
+        }
+
+        /// <summary>
+        /// 按真实地点名精确查图（含 1.6 按需生成的小屋室内 / 地窖）。
+        /// /world/location 是 MD/TravelMD 的“真实网格”来源，绝不能做 FarmHouse→自己小屋 的语义重定向，
+        /// 否则客机会把自己的小屋网格覆盖到 world._maps["FarmHouse"]，串门拿到错地图。
+        /// </summary>
+        private static GameLocation ResolveLocationExact(string name)
+        {
+            if (string.IsNullOrWhiteSpace(name))
+                return Game1.currentLocation;
+            name = name.Trim();
+            var direct = Game1.getLocationFromName(name);
+            if (direct != null)
+                return direct;
+            GameLocation found = null;
+            try
+            {
+                Utility.ForEachLocation(loc =>
+                {
+                    if (loc == null)
+                        return true;
+                    if (string.Equals(loc.NameOrUniqueName, name, StringComparison.OrdinalIgnoreCase)
+                        || string.Equals(loc.Name, name, StringComparison.OrdinalIgnoreCase)
+                        || string.Equals(loc.DisplayName, name, StringComparison.OrdinalIgnoreCase))
+                    {
+                        found = loc;
+                        return false;
+                    }
+                    return true;
+                }, true, true);
+            }
+            catch { }
+            return found;
         }
 
         /// <summary>给插件做结构化判断用的少量字段：时间、体力、金币、背包格子、位置、天气。</summary>
@@ -900,13 +934,15 @@ namespace StardewEmbodiment
             }
             catch { }
 
-            // 宠物可能在农舍/农场，不在当前地图：扫一遍所有地点，方便主动去找它
+            // 宠物可能在农舍/农场/联机小屋，不在当前地图：扫一遍所有地点（含小屋室内），方便主动去找它
             try
             {
-                foreach (var loc in Game1.locations)
+                Utility.ForEachLocation(loc =>
                 {
+                    if (pets.Count >= 8)
+                        return false;
                     if (loc == null || loc == Game1.currentLocation || loc.characters == null)
-                        continue;
+                        return true;
                     foreach (var npc in loc.characters)
                     {
                         if (npc is not Pet)
@@ -923,9 +959,8 @@ namespace StardewEmbodiment
                         if (pets.Count >= 8)
                             break;
                     }
-                    if (pets.Count >= 8)
-                        break;
-                }
+                    return true;
+                }, true, true);
             }
             catch { }
 
@@ -976,7 +1011,7 @@ namespace StardewEmbodiment
             }
             catch { }
 
-            return new JsonObject
+            var result = new JsonObject
             {
                 ["game"] = gm,
                 ["player"] = player,
@@ -987,6 +1022,152 @@ namespace StardewEmbodiment
                 ["pets"] = pets,
                 ["animals"] = animals,
                 ["forageables"] = forageables,
+            };
+            JsonObject mp = null;
+            try { mp = BuildMultiplayer(); } catch { mp = null; }
+            if (mp != null)
+                result["multiplayer"] = mp;
+            return result;
+        }
+
+        /// <summary>
+        /// 联机状态面：单机返回 null（零开销，不增加状态体积）；联机时给主 LLM/社交层提供
+        /// 队友、多小屋（稳定语义 ID）、未读聊天与“等所有人就绪”对话框。
+        /// </summary>
+        private JsonObject BuildMultiplayer()
+        {
+            if (!StardewModdingAPI.Context.IsMultiplayer)
+                return null;
+            var me = Game1.player;
+            string homeMap = "";
+            try { homeMap = Utility.getHomeOfFarmer(me)?.NameOrUniqueName ?? ""; } catch { }
+            bool separateWallets = false;
+            try { separateWallets = me?.team?.useSeparateWallets?.Value ?? false; } catch { }
+
+            var players = new JsonArray();
+            try
+            {
+                foreach (var f in Game1.getOnlineFarmers())
+                {
+                    if (f == null)
+                        continue;
+                    bool inBed = false;
+                    try { inBed = f.isInBed.Value; } catch { }
+                    players.Add(new JsonObject
+                    {
+                        ["name"] = f.Name ?? "",
+                        ["is_host"] = f.IsMainPlayer,
+                        ["is_me"] = f.IsLocalPlayer,
+                        ["map"] = f.currentLocation?.NameOrUniqueName ?? "",
+                        ["pos"] = new JsonArray(f.TilePoint.X, f.TilePoint.Y),
+                        ["in_bed"] = inBed,
+                        ["health"] = f.health,
+                        ["max_health"] = f.maxHealth,
+                    });
+                }
+            }
+            catch { }
+
+            var houses = new JsonArray();
+            try
+            {
+                var farm = Game1.getFarm();
+                var hostHouse = Game1.getLocationFromName("FarmHouse") as FarmHouse;
+                if (hostHouse != null)
+                {
+                    Point door = new Point(-1, -1);
+                    try
+                    {
+                        var hb = farm?.buildings?.FirstOrDefault(b => b != null && !b.isCabin
+                            && string.Equals(b.GetIndoorsName(), hostHouse.NameOrUniqueName, StringComparison.OrdinalIgnoreCase));
+                        if (hb != null)
+                            door = WorldDump.DoorPoint(hb);
+                    }
+                    catch { }
+                    int up = -1;
+                    try { up = hostHouse.upgradeLevel; } catch { }
+                    houses.Add(HouseJson("host_house", Game1.MasterPlayer?.Name ?? "主机", hostHouse,
+                        door, hostHouse.NameOrUniqueName == homeMap, up));
+                }
+                int cabinIdx = 0;
+                if (farm?.buildings != null)
+                {
+                    foreach (var b in farm.buildings)
+                    {
+                        if (b == null || !b.isCabin)
+                            continue;
+                        cabinIdx++;
+                        GameLocation indoors = null;
+                        try
+                        {
+                            // 用已加载的地点，不要 GetIndoors()：后者可能在状态查询里现场生成小屋室内
+                            string indoorsName = b.GetIndoorsName();
+                            if (!string.IsNullOrWhiteSpace(indoorsName))
+                                indoors = Game1.getLocationFromName(indoorsName);
+                        }
+                        catch { }
+                        var cabin = indoors as Cabin;
+                        string owner = "";
+                        try { owner = cabin?.owner?.Name ?? ""; } catch { }
+                        if (string.IsNullOrWhiteSpace(owner))
+                        {
+                            try { owner = (cabin?.farmhandReference?.Value)?.Name ?? ""; } catch { }
+                        }
+                        int upgraded = -1;
+                        try { upgraded = (indoors as FarmHouse)?.upgradeLevel ?? -1; } catch { }
+                        houses.Add(HouseJson("cabin_" + cabinIdx, owner, indoors as FarmHouse,
+                            WorldDump.DoorPoint(b), indoors != null && indoors.NameOrUniqueName == homeMap, upgraded));
+                    }
+                }
+            }
+            catch { }
+
+            JsonObject readyCheck = new JsonObject { ["active"] = false };
+            try
+            {
+                if (Game1.activeClickableMenu is ReadyCheckDialog ready)
+                {
+                    readyCheck = new JsonObject
+                    {
+                        ["active"] = true,
+                        ["check"] = ready.checkName ?? "",
+                        ["cancelable"] = ready.isCancelable(),
+                        ["hint"] = GameActions.ReadyCheckHint(ready),
+                    };
+                }
+            }
+            catch { }
+
+            var chatInbox = new JsonObject
+            {
+                ["seq"] = GameActions.ChatSeq,
+                ["unread"] = GameActions.PeekChat(6),
+                ["awaiting_reply"] = GameActions.AwaitingReply,
+            };
+
+            return new JsonObject
+            {
+                ["is_host"] = Game1.IsMasterGame,
+                ["mode"] = GameActions.Mode,
+                ["home_map"] = homeMap,
+                ["separate_wallets"] = separateWallets,
+                ["players"] = players,
+                ["houses"] = houses,
+                ["chat_inbox"] = chatInbox,
+                ["ready_check"] = readyCheck,
+            };
+        }
+
+        private static JsonObject HouseJson(string id, string owner, FarmHouse house, Point door, bool isMine, int upgraded)
+        {
+            return new JsonObject
+            {
+                ["id"] = id,
+                ["owner"] = owner ?? "",
+                ["map"] = house?.NameOrUniqueName ?? "",
+                ["door"] = new JsonArray(door.X, door.Y),
+                ["is_mine"] = isMine,
+                ["upgraded"] = upgraded,
             };
         }
 

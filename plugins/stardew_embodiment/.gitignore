@@ -1,26 +1,35 @@
-﻿# ===== 本地生成数据（大文件，不入库）=====
+# ===== 本地生成数据（大文件，不入库）=====
 datasets/
-datasets/movedecision_real/
-datasets/wt_v2_sft/
-datasets/movedecision_v3/
 checkpoints/
 artifacts/
+outputs/
+logs/
+data/
+
+# ===== 模型权重（体积大，统一托管在 HuggingFace / Release）=====
+# 基座 GGUF、LoRA adapter、MD ONNX 都不进 git；仓库只保留训练/导出脚本与门禁报告
+*.gguf
+*.safetensors
+*.onnx
+*.pt
+*.pth
+*.ckpt
+*.bin
 
 # ===== Mod 构建产物 =====
 game_mod/bin/
 game_mod/obj/
-
-# ===== 运行时数据 / 日志 / 抓取记录 =====
-data/
-outputs/
-logs/
+game_mod/.vs/
 
 # ===== 本机工具链 / 推理缓存 =====
 tools/llama.cpp/
 .venv/
+.build-home/
+.nuget/
 
-# ===== Python 缓存 =====
+# ===== 运行时缓存 =====
 __pycache__/
 *.py[cod]
 .pytest_cache/
 .mypy_cache/
+dashboard/.cache/

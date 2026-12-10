@@ -10,6 +10,7 @@ from ..executor_v2 import ExecResult
 from ..game_clock import clock_minutes, parse_window, time_brief
 from ..grounding.wt_taxonomy import VALID_TARGET_KINDS
 from ..rest_client import StardewRestError
+from ..social.mp_sync import get_mp_sync
 from ..schemas_v2 import (
     MacroPlanResponse,
     MacroPlanStep,
@@ -24,6 +25,39 @@ MAIN_LLM_TIMEOUT_SEC = 45.0
 TARGET_KIND_ENUM = "|".join(sorted(VALID_TARGET_KINDS))
 
 class ControlPlanningMixin:
+    def _multiplayer_protocol(self) -> str:
+        """联机时给主 LLM 的 4~6 行社交协议；单机返回空串（0 Token 增加）。"""
+        mp = get_mp_sync()
+        if not mp.active:
+            return ""
+        players = "、".join(
+            f"{p.get('name')}{'（主机）' if p.get('is_host') else ''}"
+            f"@{p.get('map')}{tuple(p.get('pos') or [])}"
+            f"{'（在床上）' if p.get('in_bed') else ''}"
+            for p in mp.players()
+        ) or "（只有你）"
+        houses = "；".join(
+            f"{h.get('id')}：{h.get('owner') or '?'}，{h.get('map') or '未加载'}，门{tuple(h.get('door') or [])}"
+            + ("（你的）" if h.get("is_mine") else "")
+            for h in mp.houses()
+        ) or "（还没读到房子）"
+        role = "主机" if mp.is_host else "客机（农场工人）"
+        home_note = (
+            "FarmHouse 是你自己的家。"
+            if mp.is_host or not mp.home_map or mp.home_map == "FarmHouse"
+            else "FarmHouse 是主机家，不是你家。"
+        )
+        return (
+            "\n【联机社交协议】\n"
+            f"- 当前存档是联机；你是{role}，联机模式={mp.mode}，你的家={mp.home_map or '未知'}。\n"
+            f"- 在线队友：{players}。\n"
+            f"- 多小屋：{houses}。{home_note}\n"
+            "- 队友/聊天/串门/借床/集合/跟随/求婚一律用 goal_type=\"capability\" + params={\"capability\":\"mp_*\"}；"
+            "在别人屋里要出门用 capability=\"go_map\"、params={\"map\":\"Farm\"}；不要让 WT 去处理队友。\n"
+            "- 和队友说话必须调用 mp_say（写在 thought 里对方看不到）；别人跟你说什么要先回应。\n"
+            "- 联机时游戏不为你的思考/界面暂停：别用长 wait 空转，睡觉提前回自己小屋（mp_sleep）。\n"
+        )
+
     def _state_brief(self) -> Dict[str, Any]:
         """构建主 LLM 的状态简报（含真实错误清单）。"""
         try:
@@ -35,7 +69,19 @@ class ControlPlanningMixin:
         game = meta.get("game") or {}
         player = meta.get("player") or {}
         inv_items = [i for i in (meta.get("inventory") or []) if i.get("name")]
-        inventory = [str(i.get("name")) for i in inv_items]
+        inv_counts: Dict[str, int] = {}
+        inv_is_tool: Dict[str, bool] = {}
+        for i in inv_items:
+            nm = str(i.get("name") or "")
+            if not nm:
+                continue
+            inv_counts[nm] = inv_counts.get(nm, 0) + max(1, int(i.get("count") or 1))
+            if i.get("is_tool"):
+                inv_is_tool[nm] = True
+        inventory = [
+            (nm if inv_is_tool.get(nm) and cnt == 1 else f"{nm}x{cnt}")
+            for nm, cnt in inv_counts.items()
+        ][:36]
         seeds = [
             {"id": str(i.get("id") or ""), "name": str(i.get("name")), "count": int(i.get("count") or 0)}
             for i in inv_items
@@ -117,6 +163,26 @@ class ControlPlanningMixin:
             except Exception as exc:
                 errors.append(f"reachable_maps 读取失败：{type(exc).__name__}: {exc}")
         menu = meta.get("menu") or {}
+        mp = get_mp_sync()
+        multiplayer_brief = None
+        if mp.active:
+            multiplayer_brief = {
+                "is_host": mp.is_host,
+                "mode": mp.mode,
+                "home_map": mp.home_map,
+                "players": [
+                    {"name": p.get("name"), "is_host": p.get("is_host"),
+                     "map": p.get("map"), "pos": p.get("pos"), "in_bed": p.get("in_bed")}
+                    for p in mp.players()
+                ],
+                "houses": [
+                    {"id": h.get("id"), "owner": h.get("owner"), "map": h.get("map"),
+                     "door": h.get("door"), "is_mine": h.get("is_mine")}
+                    for h in mp.houses()
+                ],
+                "chat_inbox": mp.chat(),
+                "ready_check": mp.ready_check(),
+            }
         memory_block: Dict[str, Any] = {}
         if self.memory is not None:
             for key, fn_name in (("today", "today_events"), ("summaries", "active_summaries")):
@@ -157,12 +223,13 @@ class ControlPlanningMixin:
             "survival_notice": str(getattr(self, "_survival_notice", "") or ""),
             "inventory_slots": int(player.get("inventory_slots") or 12),
             "used_slots": int(player.get("used_slots") or 0),
-            "inventory": inventory[:14],
+            "inventory": inventory,
             "seeds": seeds,
             "free_slots": max(0, int(player.get("inventory_slots") or 12) - int(player.get("used_slots") or 0)),
             "has_rod": player.get("has_rod"),
             "nearby_npcs": npcs,
             "pets": pets,
+            "multiplayer": multiplayer_brief,
             "reachable_maps": reach,
             "farm": farm_brief,
             "machines": machines[:12],
@@ -240,7 +307,13 @@ class ControlPlanningMixin:
             "  制作/料理/进食/取物：craft(recipe,count?)、cook(recipe,count?)、eat(item)、take_items(items)；\n"
             "  建设/养殖/升级：build(building)、upgrade_house、upgrade_tool(tool?)、buy_animal(animal)、care_animals(door?)、place_item(item)；\n"
             "  社交/收集/城镇：give_gift(npc,item)、gift_info(npc)、donate_museum、donate_bundles(check_only?)、crack_geodes(item?)、quest_board(accept?)、check_crab_pots；\n"
-            "  出货/节日/设施：ship_all、festival_action(action=enter|greet|start|leave|grange)、facility_batch(action)。\n"
+            "  出货/节日/设施：ship_items(items=[物品名,...])、ship_all、festival_action(action=enter|greet|start|leave|grange)、facility_batch(action)。\n"
+            "  战斗：fight(radius?,max_seconds?)；矿洞里没在挖矿任务时被怪贴脸会先自动自卫，你也可以主动调它清怪。\n"
+            "  矿洞出洞：leave_mine。人在矿洞里要回地面时直接 capability=\"leave_mine\"，不要用 exploration/travel_to 在矿洞里原地打转。\n"
+            "  节日：普通节日进场用 festival_action(action=enter)；冬日夜市（冬 15–17 日 17:00 后）不是阻塞节日，"
+            "直接 capability=\"go_map\"、params={\"map\":\"Beach\"} 去海滩即可，不要用 festival_action。\n"
+            "出货规则：指定出货某几样东西用 goal_type=\"capability\"、params={\"capability\":\"ship_items\",\"items\":[\"沙丁鱼\",\"木材\"]}；全部非工具出货用 capability=\"ship_all\"。\n"
+            "睡觉规则：未到 20:00 且体力 > 40 时不要规划 home/sleep 步骤，除非用户明确要求。\n"
             "价格/材料没有现成数据时自己估、自己记在 notes；猜错就按游戏失败结果自己承担、自己改。\n"
             "时间：state.game_clock 是游戏刻 HH:MM；现实换算见 real_time_note。要限时就把 stop_condition 写成 "
             "'by 17:00'（游戏刻），本地会做可行性检查。\n"
@@ -257,6 +330,11 @@ class ControlPlanningMixin:
             "硬约束：不写坐标；location_hint=unknown 可以；只能写 state 里真实存在的地名/人名/动物名；"
             "thought≤40字、mood≤4字、plan_steps≤3（最多5），intent_text≤20字；不要解释 JSON。"
         )
+        # 单机时 0 Token 增加：只有 meta.multiplayer 非空才追加联机协议
+        protocol = self._multiplayer_protocol()
+        if protocol:
+            system = system + protocol
+        loop_guard = str(getattr(self, "_loop_guard_notice", "") or "")
         user = {
             "state": brief,
             "notes": str(getattr(self.memory, "notes", "") if self.memory is not None else ""),
@@ -265,6 +343,8 @@ class ControlPlanningMixin:
             "recent_results": [r for r in [self.last_result.to_dict() if self.last_result else None] if r],
             "recent_activities": list(getattr(self, "_recent_activities", []))[-8:],
         }
+        if loop_guard:
+            user["loop_guard"] = loop_guard
         messages = [{"role": "system", "content": system},
                     {"role": "user", "content": json.dumps(user, ensure_ascii=False)}]
         approx_prompt = (len(str(system)) + len(json.dumps(user, ensure_ascii=False))) // 2
@@ -273,7 +353,7 @@ class ControlPlanningMixin:
         except Exception as exc:
             self.last_error = f"主 LLM 调用失败：{type(exc).__name__}: {exc}"
             self.live_context.current_activity = "主 LLM 调用失败，保留现场，不本地兜底"
-            self._idle_until = time.time() + 60.0
+            self._idle_until = time.time() + 15.0
             self.ledger.record_main_llm(approx_prompt, 0)
             self.active_step = None
             return
@@ -404,9 +484,28 @@ class ControlPlanningMixin:
             return
         if key == self._last_escalation and now < self._escalate_until:
             self.active_step = None
+            self.macro_queue.clear()
+            self._idle_until = max(float(getattr(self, "_idle_until", 0.0) or 0.0), self._escalate_until)
             return
+        streaks = getattr(self, "_fail_streaks", None)
+        if not isinstance(streaks, dict):
+            streaks = self._fail_streaks = {}
+        short_key = key[:80]
+        streak = int(streaks.get(short_key, 0)) + 1
+        streaks[short_key] = streak
         self._last_escalation = key
-        self._escalate_until = now + 20.0
+        cooldown = 20.0 if streak == 1 else (45.0 if streak == 2 else 90.0)
+        self._escalate_until = now + cooldown
+        if streak >= 2:
+            self._loop_guard_notice = (
+                f"警告：同类受阻已连续发生 {streak} 次（{short_key}）。严禁重复相同步骤，"
+                "请改用 capability（如 ship_items/ship_all/go_shop）或切换其他行动目标。"
+            )
+        else:
+            self._loop_guard_notice = ""
+        if streak >= 4:
+            self._sticky_user_goal = ""
+            self._sticky_user_ts = 0.0
         if self.memory is not None:
             try:
                 self.memory.add_short_term(f"执行受阻：{key}"[:200], source="stardew_v2")

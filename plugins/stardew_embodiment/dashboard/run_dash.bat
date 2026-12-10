@@ -1,4 +1,7 @@
 @echo off
 chcp 65001 >nul
-cd /d "D:\.Meowlisis"
-start "" /min "D:\.Meowlisis\runtime\311\python.exe" "D:\.Meowlisis\plugins\stardew_embodiment\dashboard\server.py"
+set "SCRIPT_DIR=%~dp0"
+pushd "%SCRIPT_DIR%..\..\.." >nul
+set "ROOT=%CD%"
+popd >nul
+start "" /min "%ROOT%\runtime\311\python.exe" "%ROOT%\plugins\stardew_embodiment\dashboard\server.py"

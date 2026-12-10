@@ -82,7 +82,9 @@ namespace StardewEmbodiment
             if (!Running)
                 return;
             cts?.Cancel();
-            mod.MainThread.Cancel("AI 已停止");
+            // 走 CancelCurrent：Stop 可能在后台线程（连续失败）被调用，
+            // 直接 Cancel 会在非主线程 Dispose 协程并改游戏状态。
+            mod.MainThread.CancelCurrent("AI 已停止");
             IsThinking = false;
             mod.Hud.SetStatus("AI 已停止：" + reason);
             mod.Monitor.Log("AI 已停止：" + reason, LogLevel.Info);

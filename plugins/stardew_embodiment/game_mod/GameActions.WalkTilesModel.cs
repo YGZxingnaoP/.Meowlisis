@@ -31,6 +31,17 @@ namespace StardewEmbodiment
                 yield return ActionResult.Fail(why);
                 yield break;
             }
+            if (Player.UsingTool || (Player.CurrentTool is StardewValley.Tools.FishingRod fr && (fr.isFishing || fr.inUse())))
+            {
+                CleanupToolLock();
+                foreach (var s in WaitTicks(4))
+                    yield return s;
+                if (Player.UsingTool || !Player.CanMove)
+                {
+                    yield return ActionResult.Fail("角色仍在工具/钓鱼状态，拒绝移动");
+                    yield break;
+                }
+            }
             var loc = Loc;
             if (Player.isInBed.Value)
             {
@@ -116,35 +127,48 @@ namespace StardewEmbodiment
             var lastPos = Player.Position;
             int guard = 0;
             int maxTicks = 120 + 90 * path.Count;
-            while (Player.controller != null && guard++ < maxTicks)
+            try
             {
-                if (Game1.activeClickableMenu != null) break;
-                if (Game1.currentLocation != loc) break;
-                // 卡住判定：连续 4 帧零位移
-                if (guard % 4 == 0)
+                while (Player.controller != null && guard++ < maxTicks)
                 {
-                    if ((Player.Position - lastPos).Length() < 0.01f)
+                    if (Game1.activeClickableMenu != null) break;
+                    if (Game1.currentLocation != loc) break;
+                    // 卡住判定：连续 4 帧零位移
+                    if (guard % 4 == 0)
                     {
-                        if (Player.TilePoint != path[path.Count - 1])
+                        if ((Player.Position - lastPos).Length() < 0.01f)
                         {
-                            // 等一等再判（推 NPC/被冻住）
-                            for (int w = 0; w < 4; w++) yield return null;
-                            if ((Player.Position - lastPos).Length() < 0.01f)
+                            if (Player.TilePoint != path[path.Count - 1])
                             {
-                                Player.controller = null;
-                                Player.Halt();
-                                yield return ActionResult.Fail($"只走到 ({Player.TilePoint.X},{Player.TilePoint.Y})，卡在 ({path[path.Count - 1].X},{path[path.Count - 1].Y}) 前");
-                                yield break;
+                                // 等一等再判（推 NPC/被冻住）
+                                for (int w = 0; w < 4; w++) yield return null;
+                                if ((Player.Position - lastPos).Length() < 0.01f)
+                                {
+                                    Player.controller = null;
+                                    Player.Halt();
+                                    yield return ActionResult.Fail($"只走到 ({Player.TilePoint.X},{Player.TilePoint.Y})，卡在 ({path[path.Count - 1].X},{path[path.Count - 1].Y}) 前");
+                                    yield break;
+                                }
                             }
                         }
+                        lastPos = Player.Position;
                     }
-                    lastPos = Player.Position;
+                    yield return null;
+                    if (Player.TilePoint.X % 8 == 0 && marks.Count < 40)
+                        marks.Add($"{sw.Elapsed.TotalSeconds:F2}s@{Player.TilePoint.X},{Player.TilePoint.Y}");
                 }
-                yield return null;
-                if (Player.TilePoint.X % 8 == 0 && marks.Count < 40)
-                    marks.Add($"{sw.Elapsed.TotalSeconds:F2}s@{Player.TilePoint.X},{Player.TilePoint.Y}");
             }
-            Player.controller = null;
+            finally
+            {
+                // 被掉血/怪物逼近/取消强行 Dispose 时也必须撤掉逐格控制器并停住，
+                // 否则角色会顶着受伤继续把剩余路径走完（往怪堆里撞）。
+                if (Player != null)
+                {
+                    if (Player.controller == controller)
+                        Player.controller = null;
+                    Player.Halt();
+                }
+            }
             var me = Player.TilePoint;
             var end = path[path.Count - 1];
             // 收尾到格心，避免停在格边界

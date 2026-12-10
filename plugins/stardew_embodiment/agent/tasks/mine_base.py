@@ -26,6 +26,8 @@ class MineTaskBase:
     game_hours: float = 3.0
     progress: Optional[Any] = None
     wt_guidance: Optional[Dict[str, Any]] = None
+    # 控制层注入：返回 True 表示玩家点了停止，跨图/等待循环里要立刻放弃
+    should_stop: Optional[Any] = None
     started_ts: float = field(default_factory=time.time)
     started_clock: int = 0
     floors_done: int = 0
@@ -42,12 +44,34 @@ class MineTaskBase:
     _floor_rocks: int = 0
     _ore_baseline: int = 0
     _reviewed: bool = False
+    # 打不动/够不着的怪：坐标 -> 忽略到期时间（time.time()）
+    _combat_ignore: Dict[Tuple[int, int], float] = field(default_factory=dict)
+    _combat_stall: int = 0
+    # 0.08s tick 下别把 /state 和整图 JSON 拉爆：短 TTL 缓存，动作后主动失效
+    _meta_cache: Any = None
+    _payload_cache: Any = None
+
+    def _stopping(self) -> bool:
+        """玩家点了停止？长任务在跨图/等待循环里必须消费它。"""
+        cb = self.should_stop
+        if not callable(cb):
+            return False
+        try:
+            return bool(cb())
+        except Exception:  # noqa: BLE001 - 停止检查失败按“继续”处理
+            return False
 
     def _meta(self) -> Dict[str, Any]:
+        now = time.time()
+        cache = getattr(self, "_meta_cache", None)
+        if cache and (now - cache[0]) <= 0.15:
+            return dict(cache[1])
         try:
-            return dict((self.rest.state().get("meta") or {}))
+            meta = dict((self.rest.state().get("meta") or {}))
         except StardewRestError:
             return {}
+        self._meta_cache = (now, meta)
+        return dict(meta)
 
     def _map(self, meta: Optional[Dict[str, Any]] = None) -> str:
         meta = meta or self._meta()
@@ -115,10 +139,15 @@ class MineTaskBase:
         max_real = game_minutes_to_real_seconds(self.game_hours * 60) * 2.0 + 60
         return (time.time() - self.started_ts) > max_real
 
-    def _payload(self, map_name: str) -> Dict[str, Any]:
+    def _payload(self, map_name: str, max_age: float = 0.0) -> Dict[str, Any]:
+        now = time.time()
+        cache = getattr(self, "_payload_cache", None)
+        if cache and cache[0] == map_name and (now - cache[1]) <= max_age:
+            return cache[2]
         try:
             payload = self.rest.location(map_name)
             if payload:
+                self._payload_cache = (map_name, now, payload)
                 return payload
         except StardewRestError:
             pass
@@ -231,6 +260,8 @@ class MineTaskBase:
             if not self.executor._walk_to(stand, result, self.progress):
                 self.blocked_tiles.add(tile)
                 return False
+        # 刚走完必须读新位置：0.15s 的 meta 缓存会让短距离走路拿到走之前的坐标，误判“没走到”
+        self._meta_cache = None
         me = self._pos()
         if abs(tile[0] - me[0]) + abs(tile[1] - me[1]) > 1:
             self.blocked_tiles.add(tile)
@@ -245,11 +276,20 @@ class MineTaskBase:
                 self.started_clock = self._clock(meta)
                 self._ore_baseline = self._ore_count(meta)
             return True
+        if self._stopping():
+            result.message = "收到停止信号，取消进矿"
+            return False
         if cur != "Mine":
             self._say("先去矿洞入口")
             if not self.executor._travel("Mine", result, self.progress):
                 return False
+        if self._stopping():
+            result.message = "收到停止信号，取消进矿"
+            return False
         if not self.executor._ensure_at_mine_entrance(result, self.progress):
+            return False
+        if self._stopping():
+            result.message = "收到停止信号，取消进矿"
             return False
         self._say("进入矿洞")
         before = self._map()
@@ -264,17 +304,28 @@ class MineTaskBase:
         except Exception:
             entry = None
         if entry is not None:
-            self._walk_adjacent("Mine", entry, result)
+            if not self._walk_adjacent("Mine", entry, result):
+                result.message = result.message or "走不到矿洞入口"
+                return False
+            if self._stopping():
+                result.message = "收到停止信号，取消进矿"
+                return False
             self.executor._command("interact", {"x": entry[0], "y": entry[1]}, timeout=60.0)
         else:
             result.message = "找不到 Mine 入口动作格（Action=Mine）"
             return False
         dead = time.time() + 25
         while time.time() < dead:
+            if self._stopping():
+                result.message = "收到停止信号，取消进矿"
+                return False
             cur = self._map()
             if self.level_of(cur) and cur != before:
                 break
             time.sleep(0.5)
+        if self._stopping():
+            result.message = "收到停止信号，取消进矿"
+            return False
         if not self.level_of(self._map()):
             result.message = "没能进入矿洞（interact 入口格没反应）"
             return False

@@ -17,6 +17,12 @@ class MineTask(MineCombatMixin, MineTaskBase):
         if not meta:
             result.message = "读不到游戏状态"
             return result
+        if self._stopping():
+            self.done, self.stop_reason = True, "收到停止信号"
+            result.ok = True
+            result.action = "stopped"
+            result.message = self.stop_reason
+            return result
         clock = self._clock(meta)
         player = meta.get("player") or {}
         energy = int(player.get("energy") or 0)
@@ -68,16 +74,23 @@ class MineTask(MineCombatMixin, MineTaskBase):
             result.action = "leave_mine"
             return result
 
-        payload = self._payload(self._map(meta))
-        tiles = self._tiles(payload)
-        me = self._pos(meta)
-
+        # 先处理身边的怪/吃东西，再拉全图：打怪路径完全不碰 /world/location 的全图序列化
         if self._attack_adjacent(result):
             return result
         if self._eat_if_hurt(result):
             return result
-        if self._engage_nearby(result, radius=(12 if took_damage else 2)):
+        if self._engage_nearby(result, radius=(10 if took_damage else 4)):
             return result
+        if self._stopping():
+            self.done, self.stop_reason = True, "收到停止信号"
+            result.ok = True
+            result.action = "stopped"
+            result.message = self.stop_reason
+            return result
+
+        payload = self._payload(self._map(meta), max_age=0.4)
+        tiles = self._tiles(payload)
+        me = self._pos(meta)
 
         down = (tiles.get(LADDER) or []) + (tiles.get(SHAFT) or [])
         down = [t for t in down if t not in self.blocked_tiles]
@@ -85,16 +98,22 @@ class MineTask(MineCombatMixin, MineTaskBase):
             down.sort(key=lambda t: abs(t[0] - me[0]) + abs(t[1] - me[1]))
             if self._descend(down[0], result):
                 return result
+            if self._should_counter(result):
+                return self._counter_attack(result)
 
         stones = self._reachable(self._map(meta), payload, self._rock_tiles(payload))
         for _, stone, _ in stones[:4]:
             if self._mine(stone, result):
                 return result
+            if self._should_counter(result):
+                return self._counter_attack(result)
 
         boulders = [t for t in self._boulder_tiles(payload) if t not in self.blocked_boulders]
         for _, tile, _ in self._reachable(self._map(meta), payload, boulders)[:2]:
             if self._mine(tile, result, boulder=True):
                 return result
+            if self._should_counter(result):
+                return self._counter_attack(result)
             self.blocked_boulders.add(tile)
 
         if self._attack_adjacent(result):
@@ -103,6 +122,8 @@ class MineTask(MineCombatMixin, MineTaskBase):
         if down:
             if self._descend(down[0], result):
                 return result
+            if self._should_counter(result):
+                return self._counter_attack(result)
         self.done = True
         self.stop_reason = "这一层没有可走到的梯子/石头/怪，先离开再换层"
         self._leave(result)

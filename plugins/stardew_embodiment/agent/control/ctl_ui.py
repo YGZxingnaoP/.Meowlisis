@@ -17,6 +17,14 @@ class ControlUIMixin:
     def _handle_ui(self, menu: Dict[str, Any], meta: Dict[str, Any]) -> Dict[str, Any]:
         """处理当前游戏界面：优先交主 LLM 决策。"""
         ui_type = str(menu.get("type") or "")
+        # 联机「等所有人就绪」对话框：绝对不能交给主 LLM，更不能 close_menu
+        # （关掉会把人从床上/节日里踢出来，取消全队就绪）。只更新状态文案，静待跨天或全员进入。
+        if ui_type == "ReadyCheckDialog":
+            ready = (meta.get("multiplayer") or {}).get("ready_check") or {}
+            hint = str(ready.get("hint") or "正在等其他玩家准备好")
+            self.live_context.current_activity = "正在等待队友就绪：" + hint[:90]
+            self._ui_wait_count = 0
+            return {"ui": ui_type, "waiting": True, "reason": "mp_ready_check", "hint": hint}
         seq = int(menu.get("menu_seq") or 0)
         self.live_context.current_activity = f"正在处理界面：{ui_type}"
         if ui_type == "Dialogue":
@@ -234,7 +242,10 @@ class ControlUIMixin:
 
     def _decide_ui(self, menu: Dict[str, Any], ui_type: str, last_chance: bool = False) -> List[Dict[str, Any]]:
         """调用主 LLM 决定界面动作，失败返回空并由上层保留现场。"""
-        if self.llm_chat_fn is None or not self._can_ui_llm():
+        if self.llm_chat_fn is None:
+            return []
+        if not self._can_ui_llm():
+            self.last_error = "主 LLM 日预算已用尽：界面保持原样，不再重试（等预算恢复或由玩家处理）"
             return []
         state = self._state_brief()
         ui_state = {k: state.get(k) for k in (
@@ -281,21 +292,24 @@ class ControlUIMixin:
         messages = [{"role": "system", "content": system},
                     {"role": "user", "content": json.dumps(user, ensure_ascii=False)}]
         timeout = UI_DECISION_TIMEOUT_SEC if menu.get("type") == "ShippingMenu" else UI_LLM_TIMEOUT_SEC
+        approx = (len(system) + len(json.dumps(user, ensure_ascii=False))) // 2
         pool = concurrent.futures.ThreadPoolExecutor(max_workers=1)
         try:
             future = pool.submit(self.llm_chat_fn, messages)
             raw = future.result(timeout=timeout)
         except concurrent.futures.TimeoutError:
+            # 失败也要记账：否则同一界面会每 tick 重发一次 45s 请求，永远烧不完
+            self.ledger.record_main_llm(approx, 0)
             self.last_error = f"界面决策 LLM 超过 {timeout:.0f}s 硬超时"
             self.audit.record("ui_decision", f"<timeout {timeout}s>", False, ["timeout"], str(menu.get("menu_seq") or ""))
             return []
         except Exception as exc:
+            self.ledger.record_main_llm(approx, 0)
             self.last_error = f"界面决策 LLM 失败：{type(exc).__name__}: {exc}"
             self.audit.record("ui_decision", f"<error {exc}>", False, [str(exc)], str(menu.get("menu_seq") or ""))
             return []
         finally:
             pool.shutdown(wait=False, cancel_futures=True)
-        approx = (len(system) + len(json.dumps(user, ensure_ascii=False))) // 2
         if not str(raw or "").strip():
             self.last_error = "界面决策 LLM 返回空 content（疑似 reasoning 耗尽）"
             self.audit.record("ui_decision", "", False, ["empty content"], str(menu.get("menu_seq") or ""))

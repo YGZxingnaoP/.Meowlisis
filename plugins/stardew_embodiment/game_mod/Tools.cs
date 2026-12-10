@@ -271,8 +271,14 @@ namespace StardewEmbodiment
             Add("upgrade_house", "找 Robin 升级农舍：第一次 10000g+450木材，升级后有厨房（可以 cook）和冰箱。", 240,
                 j => () => a.UpgradeHouse());
 
-            Add("sleep", "回家上床睡觉，结束这一天（会自动走回农舍）。体力恢复，作物生长。必须在凌晨2点前睡觉，否则会晕倒并损失金钱。会等到第二天早上（结算界面确认完）才返回。", 420,
-                j => () => a.Sleep());
+            Add("sleep", "回家上床睡觉，结束这一天（会自动走回自己的农舍/小屋）。体力恢复，作物生长。联机时可以传 house 借睡别人的房子。必须在凌晨2点前睡觉，否则会晕倒并损失金钱。会等到第二天早上（结算界面确认完）才返回。", 420,
+                j => () => a.Sleep(OptStr(j, "house")),
+                P("house", "string", "要睡的房子内部名（联机借睡时用，可省略=自己家）", false));
+
+            Add("rest_in_bed", "联机专属：白天走到床上躺着回体力，不结束这一天（不点睡觉）。体力略有恢复，游戏时间照常走。", 320,
+                j => () => a.RestInBed(OptStr(j, "house"), OptInt(j, "seconds") ?? 60),
+                P("house", "string", "哪座房子的床（可省略=自己家）", false),
+                P("seconds", "integer", "躺多少秒（10~300），默认 60", false));
 
             Add("watch_tv", "回家看电视：走到电视前打开，选频道（默认天气预报），看一会儿再关掉。节目内容会写进结果。", 240,
                 j => () => a.WatchTv(OptStr(j, "channel")),
@@ -299,11 +305,13 @@ namespace StardewEmbodiment
                 P("seconds", "integer", "最多等几秒，默认 60", false));
 
             Add("follow", "联机时跟着别的玩家走，换地图也会跟过去，有人说话、出现剧情或界面就停下。只有联机时能用。", 620,
-                j => () => a.Follow(OptInt(j, "seconds") ?? 120),
+                j => () => a.Follow(OptStr(j, "player"), OptInt(j, "seconds") ?? 120),
+                P("player", "string", "跟哪个玩家（可省略=主机/第一个队友）", false),
                 P("seconds", "integer", "跟多少秒（10~600），默认 120", false));
 
             Add("propose", "联机时拿结婚戒指向别的玩家求婚：自动走到对方旁边，对方的窗口里会弹问题，等对方回答（最多 2 分钟）。背包里要有结婚戒指。先用 say 说一声。只有联机时能用。", 180,
-                j => () => a.Propose());
+                j => () => a.Propose(OptStr(j, "player")),
+                P("player", "string", "向哪个玩家求婚（可省略=主机/第一个队友）", false));
 
             Schema = BuildSchema();
             Schema.Add(Fn("update_notes", "覆盖写入你的长期笔记（会在每一步提示给你）：写下当前目标、计划、重要发现（商店位置、NPC喜好、已开垦区域坐标等）。保持简洁，200字以内。",
@@ -399,6 +407,34 @@ namespace StardewEmbodiment
                 return string.IsNullOrEmpty(mod.LastScreenshotError)
                     ? "成功：截图已保存 " + mod.LastScreenshotPath
                     : "失败：截图出错 " + mod.LastScreenshotError;
+            }
+
+            if (name == "say")
+            {
+                // 说话不占用动作槽：AI 在钓鱼/走路/挖矿时也能回队友，
+                // 不会被 MainThread 的“上一个动作还在执行”拒绝（联机快回依赖这一点）。
+                string text = OptStr(args, "text") ?? "";
+                string said;
+                if (!StardewModdingAPI.Context.IsWorldReady)
+                {
+                    said = "失败：游戏世界未就绪";
+                }
+                else
+                {
+                    try { said = await main.Invoke(() => GameActions.SayNow(text)).ConfigureAwait(false); }
+                    catch (Exception ex) { said = "失败：说话失败 " + ex.Message; }
+                }
+                try
+                {
+                    ModEntry.Instance?.Api?.PushEvent("ActionResult", new JsonObject
+                    {
+                        ["cmd"] = "say",
+                        ["ok"] = said.StartsWith("成功"),
+                        ["result"] = said.Length > 800 ? said.Substring(0, 800) : said,
+                    });
+                }
+                catch { }
+                return said;
             }
 
             if (!specs.TryGetValue(name, out var spec))

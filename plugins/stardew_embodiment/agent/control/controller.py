@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import json
 import time
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Optional
 
 from ..executor_v2 import ExecResult
 from ..grounding.wt_service import WTError
@@ -34,6 +34,7 @@ class StardewAgentController(
 
         meta = state.get("meta") or {}
         self._refresh_snapshot(meta)
+        self._mp_tick(meta)
         self._poll_events()
         now = time.time()
         if self.world is not None and now - self._live_refresh_ts > 20.0:
@@ -57,12 +58,25 @@ class StardewAgentController(
         self._ui_seq_done = 0
         self._ui_wait_count = 0
 
+        # 过场动画（event_up）但没有菜单：不调主 LLM、不擅自 skip_event，静待动画结束。
+        # 节日期间 eventUp 也为真，但那时要能继续 festival greet/start，不能当动画等。
+        # 卡住超过 2 分钟才放行，避免 eventUp 残留把控制循环永久挂住。
+        is_festival = bool((meta.get("game") or {}).get("festival"))
+        if bool(player.get("event_up")) and not is_festival:
+            if not self._event_wait_ts:
+                self._event_wait_ts = time.time()
+            if time.time() - self._event_wait_ts < 120.0:
+                self.live_context.current_activity = "正在观看剧情动画，等它播完"
+                return {"event_waiting": True}
+        else:
+            self._event_wait_ts = 0.0
+
         p0 = None
-        if health <= max_health * self.p0_health_ratio:
+        if health <= max_health * self._health_ratio(meta):
             p0 = "health_critical"
         elif energy <= self.p0_energy_min:
             p0 = "energy_depleted"
-        elif clock >= self.p0_sleep_clock:
+        elif clock >= self._sleep_clock():
             p0 = "past_midnight"
         if p0:
             now = time.time()
@@ -76,6 +90,11 @@ class StardewAgentController(
 
         if self._p0_action:
             return self._p0_step()
+
+        # 矿洞里身边有怪、又没在跑 MineTask：先短时自卫（规划/切界面期间不能原地挨打）
+        defense = self._auto_defense(meta)
+        if defense is not None:
+            return defense
 
         ui_replan = str(getattr(self, "_ui_replan_reason", "") or "")
         if ui_replan:
@@ -130,6 +149,11 @@ class StardewAgentController(
 
         result = self._ground_and_execute(step)
         self.last_result = result
+        if result.final_map:
+            self.live_context.location = str(result.final_map)
+        if not self.playing:
+            self.active_step = None
+            return {"stopped": True, "step": step.step_id, "result": result.to_dict()}
         did_action = bool(result.ok and result.action not in ("", "none"))
 
         tries = getattr(self, "_reground_tries", None)
@@ -155,6 +179,8 @@ class StardewAgentController(
         elif did_action:
             step.status = "completed"
             self._clear_sticky_if_done(step.intent_text)
+            self._fail_streaks = {}
+            self._loop_guard_notice = ""
             self.active_step = None
             self.live_context.current_activity = f"完成：{step.intent_text}"
             self._record_action_event(step, result)
@@ -175,6 +201,89 @@ class StardewAgentController(
             self._escalate(result)
         return {"step": step.step_id, "result": result.to_dict()}
 
+    # ───────────────────────── 战斗自卫 / 矿洞红线 ─────────────────────────
+
+    def _has_healing_food(self, meta: Dict[str, Any]) -> bool:
+        for it in (meta.get("inventory") or []):
+            try:
+                if int(it.get("edible") or 0) > 0 and int(it.get("count") or 0) > 0:
+                    return True
+            except (TypeError, ValueError):
+                continue
+        return False
+
+    def _health_ratio(self, meta: Dict[str, Any]) -> float:
+        """矿洞里没有回血食物时，把撤退线从 25% 提前到 35%，给跑到出口留时间。"""
+        base = float(self.p0_health_ratio)
+        loc = str(((meta.get("player") or {}).get("location")) or "")
+        if MINE_INTERIOR_RE.search(loc) and not self._has_healing_food(meta):
+            base = max(base, 0.35)
+        return base
+
+    @staticmethod
+    def _nearby_threats(meta: Dict[str, Any], radius: int) -> List[Dict[str, Any]]:
+        player = meta.get("player") or {}
+        try:
+            me = (int(player.get("tile_x") or 0), int(player.get("tile_y") or 0))
+        except (TypeError, ValueError):
+            return []
+        out: List[Dict[str, Any]] = []
+        for n in (meta.get("npcs") or []):
+            if not n.get("monster") or n.get("threat") is False or n.get("shell_closed"):
+                continue
+            try:
+                mx, my = int(n.get("x")), int(n.get("y"))
+            except (TypeError, ValueError):
+                continue
+            if abs(mx - me[0]) + abs(my - me[1]) <= radius:
+                out.append(n)
+        return out
+
+    def _auto_defense(self, meta: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+        """矿洞里身边有怪、又没有 MineTask 在跑：先短时自卫。"""
+        if self.task is not None:
+            return None
+        loc = str(((meta.get("player") or {}).get("location")) or "")
+        if not MINE_INTERIOR_RE.search(loc):
+            return None
+        threats = self._nearby_threats(meta, 3)
+        if not threats:
+            return None
+        now = time.time()
+        fails = int(self._defense_fail or 0)
+        # 打不到就逐步退避，别把控制循环全耗在够不着的怪上
+        gap = 3.0 if fails <= 0 else min(20.0, 5.0 * fails)
+        if now - float(self._defense_ts or 0.0) < gap:
+            return None
+        self._defense_ts = now
+        player = meta.get("player") or {}
+        try:
+            health = int(player.get("health") or 0)
+            max_health = max(1, int(player.get("max_health") or 1))
+        except (TypeError, ValueError):
+            health, max_health = 0, 1
+        if health <= max_health * self._health_ratio(meta) and not self._has_healing_food(meta):
+            self._p0_interrupt("health_critical")
+            return {"auto_defense": "retreat", "reason": "矿洞内没回血食物且血量过低"}
+        self.live_context.current_activity = f"矿洞里被 {len(threats)} 只怪贴近，先自卫"
+        try:
+            ack = self.rest.command("fight", {"radius": 5, "min_health_percent": 40, "max_seconds": 10},
+                                    timeout=30.0)
+        except StardewRestError as exc:
+            self.last_error = f"矿洞自卫失败：{exc}"
+            return {"auto_defense": "error", "error": str(exc)}
+        text = str(ack.get("result") or "")
+        if ack.get("ok"):
+            self._defense_fail = 0
+        else:
+            self._defense_fail = fails + 1
+        if not ack.get("ok") and ("没有武器" in text or "没有能回血的食物" in text or "赶紧撤退" in text):
+            # 打不了又跑不掉：直接进 P0 撤退，别站在怪旁边等死
+            self._p0_interrupt("health_critical")
+            return {"auto_defense": "retreat", "reason": text[:160]}
+        return {"auto_defense": bool(ack.get("ok")), "n": len(threats),
+                "result": text[:220]}
+
     def _ground_step(self, step: MacroPlanStep):
         """真正调用 WT（模型或确定性），返回 (wt_out, report, meta)。"""
         if self.wt is None or self.world is None:
@@ -183,6 +292,14 @@ class StardewAgentController(
         player = meta.get("player") or {}
         game = meta.get("game") or {}
         cur = str(player.get("location") or "")
+        # 联机透明边界：客机在自己小屋时喂给 WT 的当前地图临时当作 FarmHouse；
+        # 在别人屋里没有单机语义，直接拒绝走 WT（由主 LLM 用 mp_* 处理）。
+        wt_cur = cur
+        if self.mp.active:
+            mapped, boundary = self.mp.wt_map(cur)
+            if not mapped:
+                raise WTError(boundary)
+            wt_cur = mapped
         pos = (int(player.get("tile_x") or 0), int(player.get("tile_y") or 0))
         inv = [i for i in (meta.get("inventory") or []) if i.get("name")]
         tools = [str(i.get("name") or "") for i in inv if i.get("is_tool")]
@@ -191,6 +308,8 @@ class StardewAgentController(
             tools = [str(i.get("name") or "") for i in inv if any(k in str(i.get("name") or "").lower() for k in tool_kw)]
         local_objs: List[Dict[str, Any]] = []
         if self.world is not None:
+            # 本地物体必须用真实所在地图（客机在自己的小屋里就是小屋），
+            # 不能用喂给 WT 的 FarmHouse 镜像，否则拿到的会是主机农舍的箱子/电视。
             grid_payload = self.world.map_payload(cur) or {}
             scored_objs = []
             for o in (grid_payload.get("objects") or []):
@@ -212,6 +331,9 @@ class StardewAgentController(
             local_ents.append({"id": f"npc:{e.get('name')}", "kind": "npc", "name": e.get("name"),
                                "position": [e.get("x"), e.get("y")], "map": e.get("location")})
         local_ents = [e for e in local_ents if str(e.get("map") or "") == cur]
+        raw_free = max(0, int(player.get("inventory_slots") or 12) - int(player.get("used_slots") or 0))
+        step_kind = str(getattr(getattr(step, "target_hint", None), "kind", "") or "")
+        wt_free = max(1, raw_free) if step_kind in ("shipping_bin", "chest", "shop") else raw_free
         extra = {
             "has_rod": player.get("has_rod"),
             "money": player.get("money"),
@@ -219,7 +341,7 @@ class StardewAgentController(
             "max_energy": player.get("max_energy"),
             "health": player.get("health"),
             "max_health": player.get("max_health"),
-            "free_slots": max(0, int(player.get("inventory_slots") or 12) - int(player.get("used_slots") or 0)),
+            "free_slots": wt_free,
             "is_festival": game.get("festival"),
             "menu": (meta.get("menu") or {}).get("type") or "",
         }
@@ -227,7 +349,7 @@ class StardewAgentController(
         extra["in_mine"] = bool(mine_match)
         extra["mine_level"] = int(mine_match.group(1)) if mine_match else 0
         wt_out, report = self.wt.ground_step(
-            step, cur, pos,
+            step, wt_cur, pos,
             "rain" if game.get("raining") else ("snow" if game.get("snowing") else "sun"),
             int(game.get("time") or 600), tools, local_objs, local_ents, extra,
         )
@@ -278,6 +400,14 @@ class StardewAgentController(
             detail = "；".join(str(e) for e in report.errors[:4])
             return ExecResult(ok=False, mode="wt_invalid", needs_escalation=True,
                               escalation_reason=f"WT 校验失败：{detail}")
+        # 出 WT：客机拿到的 “FarmHouse” 必须落回自己的小屋（真正去主机家走 mp_visit_house）。
+        if self.mp.active:
+            logical = str(wt_out.destination.map_name or "")
+            real = self.mp.resolve_dest(logical)
+            if real != logical:
+                wt_out.destination.map_name = real
+                # 小屋和农舍布局不一定完全一致，坐标交给游戏侧重新找
+                wt_out.destination.target_tile = None
         self.live_context.current_activity = self._describe_grounding(wt_out)
         result = self.executor.execute(wt_out, step, on_progress=self._set_progress)
         if wt_out.arrival_action.execution_owner == "local_primitive" and result.ok:

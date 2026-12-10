@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 from .grounding.wt_index import GroundedWorldIndex
-from .grounding.wt_reference import resolve_reference
 from .grounding.wt_schema import (
     WT_V2_JSON_SCHEMA,
     WT_V2_SYSTEM_PROMPT,
@@ -19,7 +18,6 @@ __all__ = [
     "GroundedWorldIndex",
     "WorldTranslatorV3Service",
     "WorldTranslatorV2Service",
-    "resolve_reference",
     "valid_maps_for_input",
     "WT_V2_JSON_SCHEMA",
     "WT_V2_SYSTEM_PROMPT",

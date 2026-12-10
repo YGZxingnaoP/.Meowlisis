@@ -158,18 +158,65 @@ def check_crab_pots(executor, location: str = "") -> ExecResult:
     return _run(executor, "check_crab_pots", "check_crab_pots", args, timeout=240.0)
 
 
+def ship_items(executor, rest: StardewRestClient, items: Any,
+               progress: Optional[ProgressFn] = None) -> ExecResult:
+    moved = ExecResult(mode="ship_items", action="ship_items")
+    if isinstance(items, str):
+        raw = [p.strip() for p in items.replace("，", ",").replace("、", ",").replace("；", ",").split(",") if p.strip()]
+    elif isinstance(items, (list, tuple)):
+        raw = [str(x).strip() for x in items if str(x).strip()]
+    else:
+        raw = []
+    if not raw:
+        return _fail(moved, "ship_items 缺少要出货的物品列表 items")
+    if not executor._ensure_at_shipping_bin(moved, progress):
+        return _fail(moved, moved.message or "走不到农场发货箱")
+    meta_now = rest.state().get("meta") or {}
+    bag_names = list(dict.fromkeys(
+        str(i.get("name")) for i in (meta_now.get("inventory") or [])
+        if not i.get("is_tool") and int(i.get("count") or 0) > 0 and i.get("name")
+    ))
+    # 先精确匹配，再允许长度≥2 的子串；避免"石"误命中"石头/石英"导致误发货
+    targets = list(dict.fromkeys(n for n in bag_names if n in raw))
+    if not targets:
+        targets = list(dict.fromkeys(
+            n for n in bag_names if any(len(q) >= 2 and q in n for q in raw)
+        ))
+    if not targets:
+        return _fail(moved, f"背包里没有匹配 {raw} 的可出货物品（现有：{bag_names[:16]}）")
+    failed = []
+    shipped = 0
+    for name in targets:
+        a = executor._command("ship_items", {"item": name}, timeout=300.0)
+        moved.steps += 1
+        if progress:
+            progress(f"发货 {name}：{str(a.get('result'))[:80]}")
+        if a.get("ok"):
+            shipped += 1
+        else:
+            failed.append(f"{name}:{str(a.get('result') or a.get('error') or '')[:80]}")
+    if failed:
+        return _fail(moved, f"已放进 {shipped}/{len(targets)} 种；失败：" + "；".join(failed))
+    moved.ok = True
+    moved.message = f"已把 {', '.join(targets)} 放进发货箱"
+    return moved
+
+
 def ship_all(executor, rest: StardewRestClient, progress: Optional[ProgressFn] = None) -> ExecResult:
     moved = ExecResult(mode="ship_all", action="ship_items")
     if not executor._ensure_at_shipping_bin(moved, progress):
         return _fail(moved, moved.message or "走不到农场发货箱")
     meta_now = rest.state().get("meta") or {}
-    names = [str(i.get("name")) for i in (meta_now.get("inventory") or [])
-             if not i.get("is_tool") and int(i.get("count") or 0) > 0]
+    names = list(dict.fromkeys(
+        str(i.get("name")) for i in (meta_now.get("inventory") or [])
+        if not i.get("is_tool") and int(i.get("count") or 0) > 0 and i.get("name")
+    ))
     if not names:
         return _fail(moved, "背包里没有可出货的非工具物品")
     failed = []
     for name in names:
         a = executor._command("ship_items", {"item": name}, timeout=300.0)
+        moved.steps += 1
         if not a.get("ok"):
             failed.append(f"{name}:{str(a.get('result') or a.get('error') or '')[:80]}")
     if failed:
@@ -190,9 +237,25 @@ def festival_action(executor, action: str = "enter") -> ExecResult:
     return res
 
 
+def fight_monsters(executor, radius: int = 8, max_seconds: int = 20) -> ExecResult:
+    """专项战斗能力：主 LLM/MineTask 之外的矿洞自卫。"""
+    radius = max(2, min(40, int(radius or 8)))
+    seconds = max(2, min(120, int(max_seconds or 20)))
+    return _run(executor, "fight", "fight",
+                {"radius": radius, "min_health_percent": 40, "max_seconds": seconds},
+                timeout=float(seconds) + 30.0)
+
+
 def run_service(cap: str, params: Dict[str, Any], executor, rest: StardewRestClient,
                 world: Any, progress: Optional[ProgressFn] = None) -> ExecResult:
     c = str(cap or "").strip()
+    if c.startswith("mp_"):
+        from ..social.mp_services import run_mp_service
+
+        return run_mp_service(c, params, executor, rest, world, progress)
+    if c == "fight":
+        return fight_monsters(executor, int(params.get("radius") or 8),
+                              int(params.get("max_seconds") or 20))
     if c == "craft":
         return craft_item(executor, str(params.get("recipe") or params.get("item") or ""), int(params.get("count") or 1))
     if c == "cook":
@@ -229,6 +292,8 @@ def run_service(cap: str, params: Dict[str, Any], executor, rest: StardewRestCli
         return quest_board(executor, bool(params.get("accept")), progress)
     if c == "check_crab_pots":
         return check_crab_pots(executor, str(params.get("location") or ""))
+    if c == "ship_items":
+        return ship_items(executor, rest, params.get("items") or params.get("item"), progress)
     if c == "ship_all":
         return ship_all(executor, rest, progress)
     if c in ("festival_action", "festival", "festival_join"):

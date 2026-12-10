@@ -32,9 +32,18 @@ class ControlEventsMixin:
         c.health = int(player.get("health") or 0)
         c.max_health = int(player.get("max_health") or 0)
         c.money = int(player.get("money") or 0)
+        if prev_health > 0 and c.health < prev_health:
+            # 刚挨打：矿洞 tick 会临时压到 20ms，尽快拔剑
+            self._damage_ts = time.time()
+        # 安全室内：单机 FarmHouse；联机时还有自己的小屋与所有队友小屋
+        safe_homes = {"FarmHouse"}
+        if getattr(self, "mp", None) is not None and self.mp.active:
+            if self.mp.home_map:
+                safe_homes.add(self.mp.home_map)
+            safe_homes.update(str(h.get("map")) for h in self.mp.houses() if h.get("map"))
         knocked = bool(player.get("passed_out")) or (
             prev_health > 0 and prev_max_health > 0 and prev_health < prev_max_health * 0.4
-            and "FarmHouse" in c.location and prev_day and c.day_stamp != prev_day)
+            and c.location in safe_homes and prev_day and c.day_stamp != prev_day)
         if prev_day and c.day_stamp != prev_day:
             try:
                 self._night_summary(day_stamp=prev_day, weather=prev_weather,
@@ -128,7 +137,11 @@ class ControlEventsMixin:
                 self.last_error = f"重大时刻回调失败：{type(exc).__name__}: {exc}"
 
     def _poll_events(self) -> None:
-        """轮询游戏事件并触发睡前总结。"""
+        """轮询游戏事件并触发睡前总结（高 tick 频率下最多每秒一次，避免 REST 抢主线程）。"""
+        now = time.time()
+        if now - float(getattr(self, "_events_ts", 0.0) or 0.0) < 1.0:
+            return
+        self._events_ts = now
         try:
             events = self.rest.events()
         except StardewRestError as exc:

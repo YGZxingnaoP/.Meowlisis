@@ -8,7 +8,6 @@ _LAZY = {
     "GroundedWorldIndex": (".wt_index", "GroundedWorldIndex"),
     "WorldTranslatorV3Service": (".wt_service", "WorldTranslatorV3Service"),
     "WorldTranslatorV2Service": (".wt_service", "WorldTranslatorV3Service"),
-    "resolve_reference": (".wt_reference", "resolve_reference"),
     "WT_V2_JSON_SCHEMA": (".wt_schema", "WT_V2_JSON_SCHEMA"),
     "WT_V2_SYSTEM_PROMPT": (".wt_schema", "WT_V2_SYSTEM_PROMPT"),
     "WT_V3_SYSTEM_PROMPT": (".wt_schema", "WT_V3_SYSTEM_PROMPT"),

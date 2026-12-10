@@ -33,9 +33,9 @@ namespace StardewEmbodiment
         public static JsonObject BuildWaterTileProbe(int maxSpotsPerLocation = 24)
         {
             var byLocation = new JsonObject();
-            foreach (var loc in Game1.locations)
+            Utility.ForEachLocation(loc =>
             {
-                if (loc?.Map == null) continue;
+                if (loc?.Map == null) return true;
                 int w = Pathfinder.MapWidth(loc);
                 int h = Pathfinder.MapHeight(loc);
                 var spots = new List<(int x, int y, int dir, int clear)>();
@@ -69,7 +69,7 @@ namespace StardewEmbodiment
                     }
                 }
 
-                if (spots.Count == 0) continue;
+                if (spots.Count == 0) return true;
 
                 var picked = new List<(int x, int y, int dir, int clear)>();
                 foreach (var s in spots.OrderByDescending(v => v.clear))
@@ -91,7 +91,8 @@ namespace StardewEmbodiment
                     });
                 }
                 byLocation[loc.NameOrUniqueName] = arr;
-            }
+                return true;
+            }, true, true);
 
             return new JsonObject
             {
@@ -219,9 +220,11 @@ namespace StardewEmbodiment
             var nodes = new JsonArray();
             var edges = new JsonArray();
 
-            foreach (var loc in Game1.locations)
+            // includeInteriors=true：1.6 的联机小屋室内（Cabin*）与地窖是独立地点，
+            // 不能只扫 Game1.locations，否则多小屋存档的室内不会进连通图。
+            Utility.ForEachLocation(loc =>
             {
-                if (loc?.Map == null) continue;
+                if (loc?.Map == null) return true;
                 string name = loc.NameOrUniqueName;
                 nodes.Add(new JsonObject
                 {
@@ -252,18 +255,20 @@ namespace StardewEmbodiment
                     string indoors;
                     try { indoors = b.GetIndoorsName(); } catch { continue; }
                     if (string.IsNullOrWhiteSpace(indoors)) continue;
+                    Point door = WorldDump.DoorPoint(b);
                     edges.Add(new JsonObject
                     {
                         ["from"] = name,
-                        ["from_x"] = b.humanDoor.Value.X,
-                        ["from_y"] = b.humanDoor.Value.Y,
+                        ["from_x"] = door.X,
+                        ["from_y"] = door.Y,
                         ["to"] = indoors,
                         ["to_x"] = -1,
                         ["to_y"] = -1,
                         ["kind"] = "building_door",
                     });
                 }
-            }
+                return true;
+            }, true, true);
 
             return new JsonObject
             {

@@ -171,6 +171,13 @@ plugins/stardew_agent/.build-home/
 plugins/stardew_agent/.nuget/
 plugins/stardew_embodiment/artifacts/
 plugins/stardew_embodiment/__pycache__/
+plugins/stardew_embodiment/checkpoints/
+plugins/stardew_embodiment/datasets/
+plugins/stardew_embodiment/game_mod/bin/
+plugins/stardew_embodiment/game_mod/obj/
+plugins/stardew_embodiment/logs/
+plugins/stardew_embodiment/data/
+plugins/stardew_embodiment/tools/llama.cpp/
 
 
 # 屏幕录制/视频备份（本地媒体不入库）

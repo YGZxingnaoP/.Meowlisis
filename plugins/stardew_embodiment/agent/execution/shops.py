@@ -63,6 +63,13 @@ def go_shop(executor, rest: StardewRestClient, shop: str,
         result.escalation_reason = f"未知商店 {map_name!r}，可选：{', '.join(SHOP_ACTIONS)}"
         return result
     if map_name != executor._map(executor._meta()):
+        closed = getattr(executor, "_shop_closed_reason", lambda _m: "")(map_name)
+        if closed:
+            result.ok = False
+            result.needs_escalation = True
+            result.message = closed
+            result.escalation_reason = closed
+            return result
         if not executor._travel(map_name, result, progress):
             return result
     counter = str(counter or "general").strip().lower()

@@ -1,7 +1,7 @@
 # 星露谷数字人 · 本地调试面板（dashboard）
 
 真实运行 `stardew_embodiment` 插件，并把**每一轮决策**可视化：主 LLM 的 system / user prompt、
-原始输出、解析后的 JSON、WT v2 的输入输出、执行器逐条进度、token 与成本。
+原始输出、解析后的 JSON、WT v3.1 的输入输出、执行器逐条进度、token 与成本。
 
 - 只读复用 `agent/` 下的现有逻辑，**没有修改** `agent/`、`game_mod/`、`train/` 里的任何文件；
 - 本目录只有三个文件：`server.py`、`index.html`、`README.md`；
@@ -16,10 +16,11 @@ Python 用工作区自带的 `runtime\311\python.exe`（不是系统 python）�
 ```powershell
 cd D:\.Meowlisis
 
-# 1) WT v2 本地推理服务（OpenAI 兼容，端口 8089；用 r3 adapter 效果最好）
+# 1) WT v3.1 本地推理服务（OpenAI 兼容，端口 8089）
 runtime\311\python.exe plugins\stardew_embodiment\tools\wt_server.py `
-    --base plugins\stardew_embodiment\checkpoints\Qwen3-1.7B `
-    --adapter plugins\stardew_embodiment\checkpoints\wt_v2_lora_r3 `
+    --base plugins\stardew_embodiment\checkpoints\Qwen3-1.7B-GGUF `
+    --gguf plugins\stardew_embodiment\checkpoints\Qwen3-1.7B-GGUF\Qwen3-1.7B-Q8_0.gguf `
+    --gguf-lora plugins\stardew_embodiment\checkpoints\wt_v31_lora_cloud\model\wt31-lora.gguf `
     --port 8089
 
 # 2) 调试面板（端口 8767，只绑 127.0.0.1）
@@ -32,10 +33,11 @@ runtime\311\python.exe plugins\stardew_embodiment\dashboard\server.py
 主 LLM），装配完成后顶部徽标显示「已就绪」。点「开始」时：
 
 1. 先真实探测游戏 `/ping`（标题界面也返回 ok），调不通就**直接拒绝**并写一条 `error` 事件（不会假装开始）；
-2. 当前存档不是 `Test_453649310` 时调用 `/load` 加载它，并等 `/state.ready=true`；
+2. 当前存档和 `--save` 指定的存档不一致时调用 `/load` 加载它，并等 `/state.ready=true`
+   （`--save` 默认取 `config.yml` 的 `game.save_name`；留空则沿用游戏当前存档）；
 3. `controller.start_playing()` → 把指令 `push_user_suggestion()` → 按设定分钟数运行，到点自动停。
 
-可选参数：`--port 8767`、`--host 127.0.0.1`、`--save Test_453649310`、
+可选参数：`--port 8767`、`--host 127.0.0.1`、`--save <存档名>`、
 `--wt-url http://127.0.0.1:8089/v1/chat/completions`。
 
 ## 二、端口与进程

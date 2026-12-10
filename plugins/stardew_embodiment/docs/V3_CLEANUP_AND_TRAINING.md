@@ -1,5 +1,13 @@
 # WT v3 清理与训练手册
 
+> **状态：历史文档。** 本文是 v3 时期的清理与训练记录，其中提到的
+> `build_wt_v3_dataset.py`、`gen_wt_v3_intents.py`、`eval_wt_v3_gates.py`、
+> `run_v3_gpu.sh`、`grounding/wt_reference.py` 均已在 v3.1 清理中删除。
+> 现行入口：
+> - 训练/门禁 → `train/wt/cloud/train_wt_v3_distill.py`、`train/wt/common/eval_wt_v31_gates.py`
+> - 数据管线 → `scripts/tools/build_wt_v31_dataset.py`、`scripts/tools/gen_wt_v31_intents.py`
+> - 本次训练结果与复现命令 → `checkpoints/wt_v31_lora_cloud/README.md`
+
 ## 1. 已删除的兜底与静默改写
 
 | 位置 | 删除内容 | 原因 |

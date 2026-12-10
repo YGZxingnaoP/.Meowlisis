@@ -33,7 +33,11 @@ namespace StardewEmbodiment
             "o石头/矿 w杂草 /树枝 *可捡的采集品 ?远古斑点(用锄头挖) X物品/机器/箱子 &机器有产物可收取 R大型障碍(大树桩/大石头) " +
             "T树 t小树苗 S树桩 F果树 b灌木 \"草 _地板/小路 =空耕地(干) :空耕地(已浇水) v作物(需浇水) c作物(已浇水/不需浇水) !作物可收获 d枯死作物 f家具 L矿洞下楼梯 H矿洞竖井";
 
-        public string Build()
+        /// <param name="consumeChat">
+        /// 是否把新的队友聊天从待处理队列里取走。内置 AI（Agent）与 MCP 的 get_state 需要取走；
+        /// Python 插件的 /state 只读快照（聊天由 meta.multiplayer.chat_inbox 提供），取走会让主 LLM 永远收不到。
+        /// </param>
+        public string Build(bool consumeChat = true)
         {
             var sb = new StringBuilder();
             var player = Game1.player;
@@ -88,7 +92,7 @@ namespace StardewEmbodiment
                     sb.AppendLine(romance);
                 if (GameActions.OtherPlayersLine() is string others)
                     sb.AppendLine(others);
-                if (GameActions.TakeChat() is string chat)
+                if (consumeChat && GameActions.TakeChat() is string chat)
                     sb.AppendLine(chat);
             });
 
