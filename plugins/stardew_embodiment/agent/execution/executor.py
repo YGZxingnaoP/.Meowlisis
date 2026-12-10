@@ -132,6 +132,12 @@ class StardewExecutorV2(ExecutorBaseMixin, ExecutorPrimitivesMixin, ExecutorPlac
                 result.needs_escalation = True
                 result.escalation_reason = f"到了 {dest_map} 但追不到 {entity_name or '目标实体'}，交主 LLM"
                 return finish()
+            # NPC 会走：track 结束后用它的实时坐标交互，不能用 WT 当初的静态 tile
+            live = self._live_entity(entity_name) or self._find_entity(self._meta(), kind, entity_name)
+            if live:
+                pos = live.get("position") or [live.get("x"), live.get("y")]
+                if isinstance(pos, (list, tuple)) and len(pos) >= 2 and pos[0] is not None:
+                    tile = (int(pos[0]), int(pos[1]))
             result.ok = self._run_primitive(wt, step, result, progress, target_tile=tile, target_name=entity_name)
             self._apply_owner(wt, result)
             return finish()

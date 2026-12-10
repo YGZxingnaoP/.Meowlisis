@@ -355,6 +355,130 @@ def main() -> int:
     check("capability 不被矿洞任务截走",
           cap_result == "skipped" and cap_step.params.get("capability") == "fight")
 
+    # 17) 显式 location_hint 未到达：先跨图，不把错误地图交给 WT
+    class _TravelExec:
+        def __init__(self):
+            self.dests = []
+
+        def _travel(self, dest, result, progress):
+            self.dests.append(dest)
+            result.message = f"到达 {dest}"
+            result.steps = 1
+            return True
+
+    class _TownWorld:
+        @staticmethod
+        def known_maps():
+            return ["Beach", "Town", "Farm"]
+
+    travel_exec = _TravelExec()
+    travel_ctl = StardewAgentController(rest=_Rest(META_MINE), world=_TownWorld(), wt_service=object(),
+                                       executor=travel_exec, memory=None, llm_chat_fn=None, config={})
+    travel_ctl.live_context.location = "Beach"
+    town_step = MacroPlanStep(step_id="s1", intent_text="去镇上找 NPC 聊天",
+                              goal_type="location_activity",
+                              target_hint=TargetHint(kind="npc", location_hint="Town"))
+    travel_res = travel_ctl._ground_and_execute(town_step)
+    check("跨图目标先走到 location_hint",
+          travel_res.mode == "travel_keep" and travel_exec.dests == ["Town"],
+          f"mode={travel_res.mode} dests={travel_exec.dests}")
+
+    # 18) 跨图 NPC：meta.npcs 只在当前地图，_track 必须回退到全局 NPC 表并实时更新坐标
+    class _NpcRest:
+        def npcs_and_pets(self):
+            return {"npcs": [{"name": "Pierre", "location": "SeedShop", "x": 10, "y": 20}], "pets": []}
+
+    class _TrackExec:
+        rest = _NpcRest()
+
+        def __init__(self):
+            self.map = "Farm"
+            self.pos = (20, 20)
+            self.traveled = []
+
+        def _meta(self):
+            return {"player": {"location": self.map, "tile_x": self.pos[0], "tile_y": self.pos[1]}}
+
+        def _find_entity(self, *args):
+            return None
+
+        def _live_entity(self, name):
+            return {"name": name, "map": "SeedShop", "position": [10, 20]}
+
+        def _travel(self, dest, result, progress):
+            self.traveled.append(dest)
+            self.map = dest
+            self.pos = (9, 21)
+            return True
+
+        def _pos(self, meta):
+            return self.pos
+
+        def _map(self, meta):
+            return self.map
+
+        def _adjacent_stand(self, map_name, tile):
+            return (10, 21)
+
+        def _walk_to(self, stand, result, progress):
+            self.pos = stand
+            return True
+
+    track_exec = _TrackExec()
+    track_result = ExecResult()
+    tracked = ExecutorBaseMixin._track(track_exec, "npc", "Pierre", track_result, None)
+    check("跨图 NPC 能追到实时坐标",
+          tracked and track_exec.traveled == ["SeedShop"] and track_exec.pos == (10, 21),
+          f"tracked={tracked} traveled={track_exec.traveled} pos={track_exec.pos}")
+
+    # 19) WT 只给静态 tile 时，NPC 也要被改写成按名字追踪
+    npc_step = MacroPlanStep(step_id="s1", intent_text="找 Pierre 对话",
+                             goal_type="entity_interaction",
+                             target_hint=TargetHint(kind="npc", name="Pierre", location_hint="unknown"))
+    npc_wt = WTOutputV2(
+        schema_version=3, map="SeedShop", destination_resolution_mode="cross_map_known_entity",
+        semantic_intent={},
+        destination=DestinationSpec(map_name="SeedShop", area_type="npc_area", target_tile=(10, 20),
+                                    target_entity_id="npc:Pierre"),
+        move_strategy="cross_map_then_act",
+        arrival_action=ArrivalActionSpec(execution_owner="local_primitive",
+                                         primitive_cmd="interact", primitive_args={}),
+        relevant_objects=[], dynamic_entities_summary=[],
+        environment_summary={"target_accessibility": "unknown"},
+        needs_escalation={"required": False, "reason": ""},
+    )
+    talk_ctl.live_context.location = "Farm"
+    talk_ctl._ensure_npc_tracking(npc_wt, npc_step, {"npcs": []})
+    check("NPC 静态目标改写成追踪",
+          npc_wt.move_strategy == "cross_map_then_track"
+          and npc_wt.destination.target_entity_id == "npc:Pierre",
+          f"strategy={npc_wt.move_strategy} entity={npc_wt.destination.target_entity_id}")
+
+    # 20) 泛化“找个人聊聊”：用当前地图最近的 NPC 补名字
+    generic_step = MacroPlanStep(step_id="s2", intent_text="去镇上找个人聊聊",
+                                 goal_type="entity_interaction",
+                                 target_hint=TargetHint(kind="npc", name=None, location_hint="Town"))
+    generic_wt = WTOutputV2(
+        schema_version=3, map="Town", destination_resolution_mode="exact_local_entity",
+        semantic_intent={},
+        destination=DestinationSpec(map_name="Town", area_type="npc_area", target_tile=(12, 8)),
+        move_strategy="move_to_tile",
+        arrival_action=ArrivalActionSpec(execution_owner="local_primitive",
+                                         primitive_cmd="explore", primitive_args={}),
+        relevant_objects=[], dynamic_entities_summary=[],
+        environment_summary={"target_accessibility": "unknown"},
+        needs_escalation={"required": False, "reason": ""},
+    )
+    talk_ctl.live_context.location = "Town"
+    talk_ctl._ensure_npc_tracking(generic_wt, generic_step,
+                                  {"npcs": [{"name": "Penny", "location": "Town", "x": 14, "y": 8}],
+                                   "player": {"tile_x": 12, "tile_y": 8}})
+    check("泛化找 NPC 补成最近的人",
+          generic_wt.destination.target_entity_id == "npc:Penny"
+          and generic_wt.move_strategy == "track_entity"
+          and generic_wt.destination.target_tile is None,
+          f"entity={generic_wt.destination.target_entity_id} strategy={generic_wt.move_strategy}")
+
     passed = sum(1 for r in results if r)
     print(f"\n结果：{passed}/{len(results)} 通过")
     return 0 if passed == len(results) else 1

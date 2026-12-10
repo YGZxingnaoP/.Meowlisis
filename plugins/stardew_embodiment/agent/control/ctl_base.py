@@ -181,6 +181,7 @@ class ControlBaseMixin:
         self._damage_ts = 0.0
         self._events_ts = 0.0
         self._map_refresh_ts = 0.0
+        self._wt_reject_streak: Dict[tuple, int] = {}
 
     def start_playing(self, save: Optional[str] = None) -> Dict[str, Any]:
         info: Dict[str, Any] = {"ok": False}

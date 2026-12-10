@@ -247,7 +247,7 @@ class ExecutorBaseMixin:
         return None
 
     def _track(self, kind: str, name: str, result: ExecResult, progress: Optional[ProgressFn],
-               max_rounds: int = 6) -> bool:
+               max_rounds: int = 10) -> bool:
         """追踪动态实体：每轮重读实时坐标 → MD 走过去 → 再重读，贴近到 1 格才算追到。"""
         if not name:
             return False
@@ -256,6 +256,9 @@ class ExecutorBaseMixin:
         for round_i in range(max_rounds):
             meta = self._meta()
             ent = self._find_entity(meta, kind, name)
+            if not ent:
+                # meta.npcs 只包含当前地图；跨图追人必须查一次全局 NPC 表
+                ent = self._live_entity(name)
             if not ent and kind in ("pet", "animal"):
                 pet = self._live_pet(name)
                 ent = {"map": pet["map"], "position": list(pet["tile"])} if pet else None
@@ -301,7 +304,14 @@ class ExecutorBaseMixin:
         for ent in list(payload.get("pets") or []) + list(payload.get("npcs") or []):
             nm = str(ent.get("name") or ent.get("display") or "").strip().lower()
             if key and (key in nm or nm in key):
-                return ent
+                out = dict(ent)
+                if not out.get("map"):
+                    out["map"] = out.get("location") or out.get("map_name") or ""
+                if not out.get("position") and out.get("x") is not None:
+                    out["position"] = [out.get("x"), out.get("y")]
+                if not out.get("position") and isinstance(out.get("tile"), (list, tuple)):
+                    out["position"] = list(out["tile"])
+                return out
         return None
 
     def _apply_owner(self, wt: WTOutputV2, result: ExecResult) -> ExecResult:

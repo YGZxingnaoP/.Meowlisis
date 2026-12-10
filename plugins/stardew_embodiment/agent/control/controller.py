@@ -156,6 +156,15 @@ class StardewAgentController(
             return {"stopped": True, "step": step.step_id, "result": result.to_dict()}
         did_action = bool(result.ok and result.action not in ("", "none"))
 
+        # 显式 location_hint 还没到：先按 LLM 指定地图走过去，下一 tick 再在同一张图接地。
+        # 否则 WT 会跨图乱选（日志里 Town 的 npc/shop 被选成 Farm），被校验反复拒收。
+        if str(getattr(result, "mode", "")) == "travel_keep":
+            step.status = "active"
+            self.active_step = step
+            hint = str(getattr(step.target_hint, "location_hint", "") or "")
+            self.live_context.current_activity = f"先前往 {hint}，到达后继续：{step.intent_text}"
+            return {"step": step.step_id, "result": result.to_dict(), "travel_keep": True}
+
         tries = getattr(self, "_reground_tries", None)
         if tries is None:
             tries = self._reground_tries = {}
@@ -350,6 +359,41 @@ class StardewAgentController(
         return {"auto_defense": bool(ack.get("ok")), "n": len(threats),
                 "result": text[:220]}
 
+    def _ensure_npc_tracking(self, wt_out: Any, step: MacroPlanStep, meta: Dict[str, Any]) -> None:
+        """NPC 是会走动的：把名字解析成 npc:<name>，强制 track_entity / cross_map_then_track。
+
+        WT 有时只给静态 target_tile；那样执行器走到原地人已经走了，永远交互不到。
+        有名字就用名字追；名字为空（“去镇上找个人聊聊”）就用当前地图最近的 NPC。
+        """
+        name = str(getattr(getattr(step, "target_hint", None), "name", "") or "").strip()
+        entity = str(getattr(wt_out.destination, "target_entity_id", "") or "")
+        if not name and entity.startswith("npc:"):
+            name = entity.split(":", 1)[1].strip()
+        cur = str(getattr(self.live_context, "location", "") or "")
+        if not name:
+            player = meta.get("player") or {}
+            pos = (int(player.get("tile_x") or 0), int(player.get("tile_y") or 0))
+            npcs = [n for n in (meta.get("npcs") or [])
+                    if str(n.get("location") or "") == cur and n.get("x") is not None]
+            npcs.sort(key=lambda n: abs(int(n["x"]) - pos[0]) + abs(int(n["y"]) - pos[1]))
+            if not npcs:
+                return
+            name = str(npcs[0].get("name") or "").strip()
+            if not name:
+                return
+            wt_out.destination.map_name = cur
+            wt_out.destination.target_tile = None
+            wt_out.move_strategy = "track_entity"
+        if not name:
+            return
+        wt_out.destination.target_entity_id = f"npc:{name}"
+        wt_out.arrival_action.execution_owner = "local_primitive"
+        wt_out.arrival_action.primitive_cmd = "interact"
+        wt_out.arrival_action.primitive_args = dict(wt_out.arrival_action.primitive_args or {}, npc=name)
+        dest_map = str(wt_out.destination.map_name or "")
+        wt_out.move_strategy = ("track_entity" if not dest_map or dest_map == cur
+                                else "cross_map_then_track")
+
     def _ground_step(self, step: MacroPlanStep):
         """真正调用 WT（模型或确定性），返回 (wt_out, report, meta)。"""
         if self.wt is None or self.world is None:
@@ -426,6 +470,13 @@ class StardewAgentController(
         )
         self.ledger.wt_calls += 1
         self._last_wt = wt_out.to_dict()
+        if report.valid:
+            try:
+                self._wt_reject_streak.pop(
+                    (str(step.intent_text), str(getattr(step.target_hint, "kind", "") or ""),
+                     str(getattr(step.target_hint, "location_hint", "") or "")), None)
+            except Exception:  # noqa: BLE001
+                pass
         if not report.valid:
             self.audit.record("wt_v2_validate", json.dumps(wt_out.to_dict(), ensure_ascii=False),
                               False, report.errors, step.step_id)
@@ -439,6 +490,20 @@ class StardewAgentController(
         cap = (step.params or {}).get("capability") if isinstance(step.params, dict) else None
         if self.wt is None:
             return ExecResult(ok=False, needs_escalation=True, escalation_reason="WT 未装配，拒绝绕过语义接地执行")
+        # 跨图目标：LLM 明确给了 location_hint 时先走到那张图，避免 WT 在错误地图上
+        # 选到 Farm 之类的候选，然后被 location_hint 校验拒收。
+        hint = str(getattr(step.target_hint, "location_hint", "") or "")
+        cur = str(getattr(self.live_context, "location", "") or "")
+        if (hint and hint != "unknown" and hint != cur and step.goal_type != "capability"
+                and self.world is not None and hint in self.world.known_maps()):
+            travel = ExecResult(ok=True, mode="travel_keep", message=f"先前往 {hint}")
+            if self.executor._travel(hint, travel, self._set_progress):
+                return travel
+            if not travel.escalation_reason:
+                travel.escalation_reason = f"无法前往 LLM 指定的 {hint}：{travel.message or '寻路失败'}"
+            travel.ok = False
+            travel.needs_escalation = True
+            return travel
         if cap and cap != "facility_batch":
             from ..execution.services import run_service
 
@@ -463,11 +528,18 @@ class StardewAgentController(
         except WTError as exc:
             detail = "；".join(getattr(exc, "errors", [])[:4]) or str(exc)
             self.audit.record("wt_v3_reject", str(exc), False, getattr(exc, "errors", [str(exc)]), step.step_id)
+            hint_text = str(getattr(step.target_hint, "location_hint", "") or "")
+            key = (str(step.intent_text), str(getattr(step.target_hint, "kind", "") or ""), hint_text)
+            n = int(getattr(self, "_wt_reject_streak", {}).get(key, 0)) + 1
+            self._wt_reject_streak[key] = n
             loc = str(getattr(self.live_context, "location", "") or "")
             hint = ""
             if loc:
                 hint = (f"（当前在 {loc}；这里可能没有这个目标/商店。不要重复同一目标："
                         "可以 go_map 离开、用 area_exploration 逛，或换一个目标）")
+            if n >= 2:
+                hint += (f"；同一目标已经连续被 WT 拒收 {n} 次，禁止再发相同的 target_hint，"
+                         "请改用 go_map 先去目标地图，或改成 area_exploration/别的目标")
             return ExecResult(ok=False, mode="wt_reject", needs_escalation=True,
                               escalation_reason=f"WT 拒收：{detail}{hint}")
         if epoch != self.plan_epoch:
@@ -476,6 +548,8 @@ class StardewAgentController(
             detail = "；".join(str(e) for e in report.errors[:4])
             return ExecResult(ok=False, mode="wt_invalid", needs_escalation=True,
                               escalation_reason=f"WT 校验失败：{detail}")
+        if str(getattr(step.target_hint, "kind", "") or "") == "npc":
+            self._ensure_npc_tracking(wt_out, step, meta)
         # 出 WT：客机拿到的 “FarmHouse” 必须落回自己的小屋（真正去主机家走 mp_visit_house）。
         if self.mp.active:
             logical = str(wt_out.destination.map_name or "")
