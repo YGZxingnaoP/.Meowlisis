@@ -362,12 +362,4 @@ class ExecutorBaseMixin:
                 cand = (tile[0] + dx, tile[1] + dy)
                 if standable(*cand):
                     return cand
-        for radius in (2,):
-            for dy in range(-radius, radius + 1):
-                for dx in range(-radius, radius + 1):
-                    if max(abs(dx), abs(dy)) != radius:
-                        continue
-                    cand = (tile[0] + dx, tile[1] + dy)
-                    if standable(*cand):
-                        return cand
         return None

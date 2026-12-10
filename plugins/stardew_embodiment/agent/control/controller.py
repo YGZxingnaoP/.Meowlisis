@@ -463,8 +463,13 @@ class StardewAgentController(
         except WTError as exc:
             detail = "；".join(getattr(exc, "errors", [])[:4]) or str(exc)
             self.audit.record("wt_v3_reject", str(exc), False, getattr(exc, "errors", [str(exc)]), step.step_id)
+            loc = str(getattr(self.live_context, "location", "") or "")
+            hint = ""
+            if loc:
+                hint = (f"（当前在 {loc}；这里可能没有这个目标/商店。不要重复同一目标："
+                        "可以 go_map 离开、用 area_exploration 逛，或换一个目标）")
             return ExecResult(ok=False, mode="wt_reject", needs_escalation=True,
-                              escalation_reason=f"WT 拒收：{detail}")
+                              escalation_reason=f"WT 拒收：{detail}{hint}")
         if epoch != self.plan_epoch:
             return ExecResult(ok=False, mode="stale", message="计划已被更高优先级打断，丢弃旧决策")
         if not report.valid:

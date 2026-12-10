@@ -2311,6 +2311,15 @@ namespace StardewEmbodiment
             int maxSeconds = Context.IsMultiplayer ? 400 : 180;
             for (int i = 0; i < maxSeconds * 60; i++)
             {
+                // 技能升级提示（“钓鱼升到 4 级”这种非选职业）只是通知：自动点掉。
+                // 不点的话第二天会卡在这个菜单上，Sleep 要一直等到超时。
+                if (Game1.activeClickableMenu is LevelUpMenu info && !info.isProfessionChooser)
+                {
+                    try { info.okButtonClicked(); } catch { }
+                    foreach (var s in WaitTicks(10))
+                        yield return s;
+                    continue;
+                }
                 if (Game1.activeClickableMenu is NamingMenu)
                 {
                     yield return ActionResult.Success("夜里有新生命要起名（孩子或者刚出生的动物）。用 set_name 起个名字，起完不用再 sleep");

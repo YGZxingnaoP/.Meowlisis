@@ -357,6 +357,13 @@ class WorldTranslatorV3Service:
         hint_kind = str(((wt_input.get("macro_step") or {}).get("target_hint") or {}).get("kind") or "")
         out.destination.target_entity_id = self.normalize_entity_id(hint_kind, out.destination.target_entity_id)
         cmd0 = str(out.arrival_action.primitive_cmd)
+        # 探索类目标落到不存在/临时地图（例如夜市里的 Temp）时，收敛为探索当前地图：
+        # 不是替玩家决定玩法，只是把“未知地图上的 explore”变成合法动作，避免无意义拒收。
+        if cmd0 == "explore" and out.destination.map_name and self.world_index is not None:
+            if self.world_index.map_size(str(out.destination.map_name)) is None:
+                out.map = current_map
+                out.destination.map_name = current_map
+                out.destination.target_tile = (int(player_pos[0]), int(player_pos[1]))
         if (cmd0 == "fish" or cmd0 in AREA_PRIMITIVES) and out.destination.map_name \
                 and out.destination.target_tile is not None and self.world_index is not None:
             size = self.world_index.map_size(str(out.destination.map_name))
