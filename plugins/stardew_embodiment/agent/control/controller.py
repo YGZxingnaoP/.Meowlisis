@@ -203,6 +203,72 @@ class StardewAgentController(
 
     # ───────────────────────── 战斗自卫 / 矿洞红线 ─────────────────────────
 
+    # 会改变地形/作物的动作：做完要重新拉当前地图，否则 WT 的树木/石块候选会一直是旧数据
+    _MAP_ACTIONS = frozenset({
+        "chop_tree", "mine_rock", "clear_area", "harvest", "till_area",
+        "plant_seeds", "collect_forage", "use_tool", "water_crops",
+    })
+
+    def _refresh_current_map(self, map_name: str = "", min_interval: float = 1.0) -> bool:
+        """把当前地图的实时网格写回 WorldData，并清空 WT/作物缓存。
+
+        单机没有联机热同步，砍掉的树仍留在 datasets 的静态树木表里；不刷新的话 WT 会
+        反复把同一棵已经不存在的树当成目标，执行器只能对空地挥斧头。
+        """
+        if self.world is None:
+            return False
+        name = str(map_name or self.live_context.location or "")
+        if not name:
+            return False
+        now = time.time()
+        if now - float(getattr(self, "_map_refresh_ts", 0.0) or 0.0) < min_interval:
+            return False
+        try:
+            payload = self.rest.location(name, passability=True)
+        except StardewRestError:
+            return False
+        if not isinstance(payload, dict) or not payload:
+            return False
+        self._map_refresh_ts = now
+        try:
+            from ..perception.world_index import MapInfo
+
+            self.world._maps[name] = payload
+            self.world.locations[name] = MapInfo(
+                name=name,
+                display=str(payload.get("display") or ""),
+                type=str(payload.get("type") or ""),
+                outdoors=bool(payload.get("outdoors")),
+                width=int(payload.get("width") or 0),
+                height=int(payload.get("height") or 0),
+            )
+            self.world._crop_index = None
+            self.world._forage_index = None
+            self.world._farm_plots_cache.clear()
+        except Exception:  # noqa: BLE001 - 刷新失败不能打穿控制循环
+            pass
+        index = getattr(self.wt, "world_index", None) if self.wt is not None else None
+        if index is not None:
+            try:
+                index.invalidate()
+            except Exception:  # noqa: BLE001
+                pass
+        try:
+            self.rest.clear_location_cache()
+        except Exception:  # noqa: BLE001
+            pass
+        return True
+
+    def _after_action_refresh(self, result: Any) -> None:
+        """地形动作完成后刷新当前地图；矿洞里 MineTask 自己每次读实时图，跳过。"""
+        action = str(getattr(result, "action", "") or "")
+        if action not in self._MAP_ACTIONS:
+            return
+        loc = str(getattr(self.live_context, "location", "") or "")
+        if MINE_INTERIOR_RE.search(loc):
+            return
+        self._refresh_current_map(min_interval=0.5)
+
     def _has_healing_food(self, meta: Dict[str, Any]) -> bool:
         for it in (meta.get("inventory") or []):
             try:
@@ -300,6 +366,11 @@ class StardewAgentController(
             if not mapped:
                 raise WTError(boundary)
             wt_cur = mapped
+        # 树/石/作物/采集类目标：WT 的候选来自 WorldData；单机没有热同步，
+        # 先刷新当前地图，避免拿已经砍掉的树当目标（执行器会对着空地挥斧头）。
+        step_kind = str(getattr(getattr(step, "target_hint", None), "kind", "") or "")
+        if step_kind in ("tree", "rock", "crop", "forage", "debris") and self.world is not None:
+            self._refresh_current_map(cur, min_interval=2.0)
         pos = (int(player.get("tile_x") or 0), int(player.get("tile_y") or 0))
         inv = [i for i in (meta.get("inventory") or []) if i.get("name")]
         tools = [str(i.get("name") or "") for i in inv if i.get("is_tool")]
@@ -410,6 +481,10 @@ class StardewAgentController(
                 wt_out.destination.target_tile = None
         self.live_context.current_activity = self._describe_grounding(wt_out)
         result = self.executor.execute(wt_out, step, on_progress=self._set_progress)
+        try:
+            self._after_action_refresh(result)
+        except Exception:  # noqa: BLE001 - 刷新失败不能影响动作结果
+            pass
         if wt_out.arrival_action.execution_owner == "local_primitive" and result.ok:
             self.ledger.local_primitives += 1
         if result.searched:

@@ -180,6 +180,7 @@ class ControlBaseMixin:
         self._event_wait_ts = 0.0
         self._damage_ts = 0.0
         self._events_ts = 0.0
+        self._map_refresh_ts = 0.0
 
     def start_playing(self, save: Optional[str] = None) -> Dict[str, Any]:
         info: Dict[str, Any] = {"ok": False}
@@ -287,12 +288,45 @@ class ControlBaseMixin:
             raise RuntimeError("游戏状态缺少 game.time，无法判断时间")
         return parse_clock(time_raw)
 
+    _PRAISE_WORDS = (
+        "真棒", "太棒", "棒", "厉害", "不错", "好耶", "加油", "牛逼", "牛", "666",
+        "可以", "行", "嗯", "谢谢", "辛苦", "干得好", "做得好", "太好了", "可爱", "乖",
+        "爱你", "喜欢", "优秀", "漂亮", "好的", "收到", "明白", "ok", "okay", "行吧",
+    )
+    _ACTION_WORDS = (
+        "去", "来", "帮", "砍", "种", "挖", "钓", "买", "卖", "做", "收", "浇", "睡",
+        "回", "走", "一起", "别", "停", "等", "找", "给", "拿", "放", "修", "升", "节",
+        "矿", "农", "箱子", "木", "石头", "水", "鸡", "牛", "猪", "task", "plan",
+    )
+
+    @classmethod
+    def _is_praise_or_ack(cls, text: str) -> bool:
+        """纯夸奖/应声（真棒、加油、好的、嗯…）不算新指令，不能打断当前计划。"""
+        raw = str(text or "").strip().lower()
+        if not raw or len(raw) > 12:
+            return False
+        compact = "".join(ch for ch in raw if ch.isalnum() or "\u4e00" <= ch <= "\u9fff")
+        if not compact:
+            return False
+        if any(w in compact for w in cls._ACTION_WORDS):
+            return False
+        return any(w in compact for w in cls._PRAISE_WORDS)
+
     def push_user_suggestion(self, text: str) -> None:
         text = str(text or "").strip()
+        if not text:
+            return
+        # “真棒/加油/好的”只是情绪反馈：保留当前任务继续干，不重新规划、不清计划队列。
+        # 否则一次夸奖会触发 40 秒的 LLM 调用并让角色站着不动。
+        if self._is_praise_or_ack(text):
+            self._last_praise = text
+            self.live_context.current_activity = f"收到夸奖（{text[:12]}），继续手头的事"
+            if self.active_step is None and self.task is None:
+                self._idle_until = 0.0
+            return
         self.pending_user_intent = text
-        if text:
-            self._sticky_user_goal = text
-            self._sticky_user_ts = time.time()
+        self._sticky_user_goal = text
+        self._sticky_user_ts = time.time()
         self._idle_until = 0.0
         self._cancel_task()
 

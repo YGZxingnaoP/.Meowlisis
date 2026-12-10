@@ -199,6 +199,11 @@ class ExecutorPrimitivesMixin:
                 call_args["x"], call_args["y"] = int(tile[0]), int(tile[1])
             elif args.get("x") is not None and args.get("y") is not None:
                 call_args["x"], call_args["y"] = int(args["x"]), int(args["y"])
+            else:
+                result.needs_escalation = True
+                result.escalation_reason = (f"{cmd} 没有目标坐标（WT 没给 target_tile）：不能对空气使用工具，"
+                                            "请重新规划一个真实目标")
+                return False
         elif cmd == "plant_seeds":
             meta_s = self._meta()
             bag_seeds = [

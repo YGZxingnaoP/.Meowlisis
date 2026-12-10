@@ -148,6 +148,10 @@ class ControlTasksMixin:
                                 escalation_reason=f"任务异常：{exc}")
         self.last_result = result
         try:
+            self._after_action_refresh(result)
+        except Exception:  # noqa: BLE001 - 刷新失败不能影响任务推进
+            pass
+        try:
             self._refresh_snapshot(self.rest.state().get("meta") or {})
         except StardewRestError as exc:
             self.last_error = f"任务推进后刷新快照失败：{exc}"

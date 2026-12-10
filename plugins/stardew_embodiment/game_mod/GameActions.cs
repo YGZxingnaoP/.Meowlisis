@@ -992,6 +992,14 @@ namespace StardewEmbodiment
                 yield break;
             }
             string before = TileName(target);
+            // 斧头/镐子/镰刀/武器对空地没有任何作用：直接失败，避免挥空 10 下浪费体力，
+            // 也避免把“空地→空地”当成功让 WT 反复选同一棵已经不存在的树。
+            if ((before ?? "空地") == "空地"
+                && (Player.Items[idx] is Axe or Pickaxe or MeleeWeapon))
+            {
+                yield return ActionResult.Fail($"({x},{y}) 现在是空地，没有可作用的树/石头/物体（可能已经被清理过）");
+                yield break;
+            }
             times = Math.Clamp(times, 1, 30);
             int used = 0;
             for (int i = 0; i < times; i++)
@@ -1006,6 +1014,13 @@ namespace StardewEmbodiment
                     break;
             }
             string after = TileName(target) ?? "空地";
+            // 目标格本来就是空地：树/石头可能早就被清掉了。不能报“成功”，
+            // 否则上层会以为砍到了，反复对空地挥工具。
+            if ((before ?? "空地") == "空地" && after == "空地")
+            {
+                yield return ActionResult.Fail($"({x},{y}) 现在是空地，没有可作用的树/石头/物体（可能已经被清理过），这次工具挥空了");
+                yield break;
+            }
             string msg = $"对 ({x},{y}) 使用 {Player.Items[idx]?.DisplayName} {used} 次，目标从“{before ?? "空地"}”变为“{after}”，剩余体力 {(int)Player.Stamina}";
             // 砍倒树/敲碎石头后把掉落物捡起来（树要倒地后才掉木头，多等一会儿）
             if (before != null && after != before && o.Ok && !Blocked(out _))

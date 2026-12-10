@@ -26,6 +26,7 @@ from agent.schemas_v2 import (  # noqa: E402
 )
 from agent.tasks.mine_combat import MineCombatMixin  # noqa: E402
 from agent.tasks.mine_task import MineTask  # noqa: E402
+from agent.world_data import WorldData  # noqa: E402
 
 META_MINE = {
     "game": {"year": 1, "season": "winter", "day": 15, "time": 1745},
@@ -59,6 +60,15 @@ class _Rest:
     def command(self, tool, args=None, timeout=None, raise_on_error=False):
         self.cmds.append((tool, dict(args or {}), timeout))
         return {"ok": True, "result": "成功：ok"}
+
+    def get(self, path, timeout=None, raise_on_error=True):
+        return {"ok": True}
+
+    def location(self, name, passability=True):
+        return {}
+
+    def clear_location_cache(self):
+        pass
 
 
 class _Combat(MineCombatMixin):
@@ -262,6 +272,79 @@ def main() -> int:
         Runtime._detect_purpose([{"role": "system", "content": "你在星露谷的界面里做操作决策。只输出 JSON"}]) == "ui_decision"
         and Runtime._detect_purpose([{"role": "system", "content": '你是星露谷角色本人，睡前写今天的记录。只输出 JSON：{"diary":"..."}'}]) == "night_diary"
     ))
+
+    # 12) 夸奖/应声不重规划；真指令仍重规划
+    talk_ctl = StardewAgentController(rest=_Rest(META_MINE), world=None, wt_service=None, executor=None,
+                                     memory=None, llm_chat_fn=None, config={})
+    talk_ctl.playing = True
+    talk_ctl.task = object()
+    talk_ctl.push_user_suggestion("真棒")
+    check("纯夸奖不打断当前任务",
+          talk_ctl.pending_user_intent is None and talk_ctl.task is not None,
+          f"pending={talk_ctl.pending_user_intent}")
+    talk_ctl.task = None
+    talk_ctl.push_user_suggestion("去砍树")
+    check("真指令仍会重规划", talk_ctl.pending_user_intent == "去砍树")
+
+    # 13) 地形动作后刷新当前地图（避免 WT 继续选已经砍掉的树）
+    class _MapRest(_Rest):
+        def __init__(self, meta, payload):
+            super().__init__(meta)
+            self.payload = payload
+            self.cleared = 0
+
+        def location(self, name, passability=True):
+            return dict(self.payload)
+
+        def clear_location_cache(self):
+            self.cleared += 1
+
+    world = WorldData()
+    map_rest = _MapRest(META_MINE, {"width": 80, "height": 65, "outdoors": True,
+                                    "type": "Farm", "display": "农场"})
+    map_ctl = StardewAgentController(rest=map_rest, world=world, wt_service=None, executor=None,
+                                    memory=None, llm_chat_fn=None, config={})
+    refreshed = map_ctl._refresh_current_map("Farm", min_interval=0)
+    check("地形动作后可刷新当前地图",
+          refreshed and world._maps.get("Farm", {}).get("width") == 80 and map_rest.cleared == 1,
+          f"map={world._maps.get('Farm')}")
+
+    # 14) chop_tree 没有坐标时直接升级，不向 Mod 发空坐标
+    prim2 = _FarmPrim()
+    wt_no = WTOutputV2(
+        schema_version=3, map="Farm", destination_resolution_mode="exact_local_entity",
+        semantic_intent={},
+        destination=DestinationSpec(map_name="Farm", area_type="resource_area", target_tile=None),
+        move_strategy="none",
+        arrival_action=ArrivalActionSpec(execution_owner="local_primitive",
+                                         primitive_cmd="chop_tree", primitive_args={}),
+        relevant_objects=[], dynamic_entities_summary=[],
+        environment_summary={"target_accessibility": "unknown"},
+        needs_escalation={"required": False},
+    )
+    no_coord_ok = prim2._run_primitive(wt_no, None, ExecResult(), None)
+    check("chop_tree 无坐标直接升级", (not no_coord_ok) and not prim2.cmds)
+
+    # 15) 刷新后 WT 的树木候选要跟着变（不再指向已经砍掉的那棵）
+    from agent.grounding.wt_index import GroundedWorldIndex
+
+    old_world = WorldData()
+    old_world._maps["Farm"] = {
+        "width": 80, "height": 65, "terrain_features": [{"type": "Tree", "x": 13, "y": 21}],
+        "objects": [], "furniture": [],
+    }
+    live_rest = _MapRest(META_MINE, {
+        "width": 80, "height": 65, "terrain_features": [{"type": "Tree", "x": 30, "y": 40}],
+        "objects": [], "furniture": [], "type": "Farm", "display": "农场",
+    })
+    live_ctl = StardewAgentController(rest=live_rest, world=old_world, wt_service=None, executor=None,
+                                     memory=None, llm_chat_fn=None, config={})
+    live_ctl._refresh_current_map("Farm", min_interval=0)
+    idx = GroundedWorldIndex(old_world)
+    cands = idx._resource_candidates("tree", "Farm", {"Farm": 0})
+    check("刷新后 WT 树木候选指向新树",
+          bool(cands) and cands[0]["target_tile"] == [30, 40],
+          str(cands[:1]))
 
     passed = sum(1 for r in results if r)
     print(f"\n结果：{passed}/{len(results)} 通过")
