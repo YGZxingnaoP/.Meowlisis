@@ -346,6 +346,15 @@ def main() -> int:
           bool(cands) and cands[0]["target_tile"] == [30, 40],
           str(cands[:1]))
 
+    # 16) capability 带 kind=mine 时不能被 _start_task 误判成 MineTask
+    cap_step = MacroPlanStep(step_id="s1", intent_text="清掉附近的绿色史莱姆",
+                             goal_type="capability",
+                             target_hint=TargetHint(kind="mine", location_hint="unknown"),
+                             params={"capability": "fight", "radius": 6, "max_seconds": 20})
+    cap_result = talk_ctl._start_task(cap_step)
+    check("capability 不被矿洞任务截走",
+          cap_result == "skipped" and cap_step.params.get("capability") == "fight")
+
     passed = sum(1 for r in results if r)
     print(f"\n结果：{passed}/{len(results)} 通过")
     return 0 if passed == len(results) else 1

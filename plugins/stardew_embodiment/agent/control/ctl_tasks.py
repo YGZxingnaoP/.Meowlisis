@@ -28,6 +28,10 @@ class ControlTasksMixin:
         mine = params.get("mine")
         kind = str(getattr(step.target_hint, "kind", "") or "")
         existing_cap = str(params.get("capability") or "").strip()
+        # capability 直接走 run_service，绝不能再被下面的“kind=mine → 启动 MineTask”分支截走；
+        # 否则 fight/leave_mine 这类能力会带着 kind='mine' 被送进 WT，触发 clear_area 拒收循环。
+        if existing_cap and existing_cap != "facility_batch":
+            return "skipped"
         leave_intent = any(k in step.intent_text for k in ("离开矿洞", "出矿", "回地面", "出洞", "撤退"))
         in_mine = bool(MINE_INTERIOR_RE.search(str(self.live_context.location or "")))
         if in_mine and "回家" in step.intent_text:

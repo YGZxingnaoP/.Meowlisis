@@ -594,7 +594,7 @@ class Runtime:
 
         def ground_step(*args: Any, **kwargs: Any) -> Any:
             step = args[0] if args else kwargs.get("step")
-            step_dict = step.to_dict() if hasattr(step, "to_dict") else None
+            step_dict = step.to_dict(include_runtime=True) if hasattr(step, "to_dict") else None
             with rt._lock:
                 rt._wt_inflight += 1
             t0 = time.time()
@@ -637,7 +637,7 @@ class Runtime:
         orig_execute = executor.execute
 
         def execute(wt_out: Any, step: Any = None, on_progress: Any = None) -> Any:
-            step_dict = step.to_dict() if hasattr(step, "to_dict") else None
+            step_dict = step.to_dict(include_runtime=True) if hasattr(step, "to_dict") else None
             step_id = (step_dict or {}).get("step_id", "")
 
             def progress(text: Any) -> None:
@@ -712,7 +712,7 @@ class Runtime:
             cap = params.get("capability") if isinstance(params, dict) else None
             if not cap or cap == "facility_batch":
                 return orig_gae(step)
-            step_dict = step.to_dict() if hasattr(step, "to_dict") else None
+            step_dict = step.to_dict(include_runtime=True) if hasattr(step, "to_dict") else None
             rt.bus.emit(
                 "exec",
                 {
@@ -771,8 +771,8 @@ class Runtime:
                     "thought": getattr(ctl.macro, "thought", "") if ctl.macro else "",
                     "mood": getattr(ctl.macro, "mood", "") if ctl.macro else "",
                     "complex_action": getattr(ctl.macro, "complex_action", None) if ctl.macro else None,
-                    "steps": [s.to_dict() for s in (ctl.macro.plan_steps if ctl.macro else [])],
-                    "queue": [s.to_dict() for s in ctl.macro_queue],
+                    "steps": [s.to_dict(include_runtime=True) for s in (ctl.macro.plan_steps if ctl.macro else [])],
+                    "queue": [s.to_dict(include_runtime=True) for s in ctl.macro_queue],
                     "epoch": ctl.plan_epoch,
                 },
             )
@@ -916,8 +916,8 @@ class Runtime:
                     "thought": str(getattr(resp, "thought", "") or ""),
                     "mood": str(getattr(resp, "mood", "") or ""),
                     "complex_action": getattr(resp, "complex_action", None),
-                    "steps": [s.to_dict() for s in (getattr(resp, "plan_steps", []) or [])],
-                    "queue": [s.to_dict() for s in (ctl.macro_queue if ctl is not None else [])],
+                    "steps": [s.to_dict(include_runtime=True) for s in (getattr(resp, "plan_steps", []) or [])],
+                    "queue": [s.to_dict(include_runtime=True) for s in (ctl.macro_queue if ctl is not None else [])],
                     "epoch": getattr(ctl, "plan_epoch", 0) if ctl is not None else 0,
                 },
             )
@@ -988,7 +988,7 @@ class Runtime:
         truncated = original > WT_INPUT_LIMIT_BYTES
         payload: Dict[str, Any] = {
             "round": self._round,
-            "step": step.to_dict() if hasattr(step, "to_dict") else None,
+            "step": step.to_dict(include_runtime=True) if hasattr(step, "to_dict") else None,
             "bytes": original,
             "limit_bytes": WT_INPUT_LIMIT_BYTES,
             "truncated": truncated,
