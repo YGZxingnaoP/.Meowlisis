@@ -12,7 +12,7 @@ import json
 import threading
 from typing import Any, Dict, List, Optional
 
-from .mp_sync import get_mp_sync
+from .mp_sync import get_mp_sync, is_auto_server_broadcast
 
 _REQUEST_KEYWORDS = (
     "帮我", "帮忙", "过来", "来一下", "来这", "一起", "集合", "汇合", "等我", "等我一下",
@@ -52,7 +52,13 @@ class MpDirector:
         lines = sync.drain_new_chat()
         if not lines:
             return
-        text = "\n".join(lines)
+        # 过滤挂机服务器自动脚本公告（如 !event / !sleep 倒计时），避免误当真人指令打断或对着脚本回话。
+        human_lines = [ln for ln in lines if not is_auto_server_broadcast(ln)]
+        if not human_lines:
+            sync.mark_chat_replied()
+            self.last_note = f"忽略挂机服广播：{lines[-1][:80]}"
+            return
+        text = "\n".join(human_lines)
         self.last_note = text[:400]
         mode = sync.mode
         if mode == "command":
@@ -63,7 +69,7 @@ class MpDirector:
         if mode == "hybrid" and self._looks_like_request(text):
             controller.pending_user_intent = f"队友在游戏聊天里找你：{text}。先判断要不要放下手里的事"
             return
-        self._maybe_quick_reply(controller, lines)
+        self._maybe_quick_reply(controller, human_lines)
 
     @staticmethod
     def _looks_like_request(text: str) -> bool:
@@ -122,6 +128,7 @@ class MpDirector:
             ack = controller.rest.command("say", {"text": reply[:120]}, timeout=30.0)
             if ack.get("ok"):
                 self.quick_replies_today += 1
+                sync.mark_chat_replied()
                 self.last_note = f"快回队友：{reply[:60]}"
                 try:
                     controller.ledger.main_llm_calls += 1

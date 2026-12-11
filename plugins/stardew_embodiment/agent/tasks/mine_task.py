@@ -7,6 +7,23 @@ from .mine_base import LADDER, SHAFT, MineTaskBase
 from .mine_combat import MineCombatMixin
 
 class MineTask(MineCombatMixin, MineTaskBase):
+    def _finish_and_leave(self, result: ExecResult) -> ExecResult:
+        left = bool(self._leave(result))
+        result.action = "leave_mine"
+        if left:
+            self.stop_reason += "；已离开矿洞"
+            result.ok = True
+            result.message = self.stop_reason
+        else:
+            detail = str(result.message or "").strip()
+            fail_msg = f"尝试离开矿洞失败：{detail}" if detail else "尝试离开矿洞失败，仍在矿层"
+            self.stop_reason += f"；{fail_msg}"
+            result.ok = False
+            result.needs_escalation = True
+            result.escalation_reason = fail_msg[:300]
+            result.message = self.stop_reason
+        return result
+
     def step(self) -> ExecResult:
         result = ExecResult(mode="mine_task")
         if self.done:
@@ -67,12 +84,7 @@ class MineTask(MineCombatMixin, MineTaskBase):
         elif clock >= 2300:
             self.done, self.stop_reason = True, "已经 23:00，该回去了"
         if self.done:
-            self._leave(result)
-            self.stop_reason += "；已尝试离开矿洞"
-            result.ok = True
-            result.message = self.stop_reason
-            result.action = "leave_mine"
-            return result
+            return self._finish_and_leave(result)
 
         # 先处理身边的怪/吃东西，再拉全图：打怪路径完全不碰 /world/location 的全图序列化
         if self._attack_adjacent(result):
@@ -126,8 +138,4 @@ class MineTask(MineCombatMixin, MineTaskBase):
                 return self._counter_attack(result)
         self.done = True
         self.stop_reason = "这一层没有可走到的梯子/石头/怪，先离开再换层"
-        self._leave(result)
-        result.ok = True
-        result.action = "leave_mine"
-        result.message = self.stop_reason
-        return result
+        return self._finish_and_leave(result)

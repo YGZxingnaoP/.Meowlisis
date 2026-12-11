@@ -768,6 +768,23 @@ namespace StardewEmbodiment
                 ["weather_tomorrow"] = Game1.weatherForTomorrow ?? "",
                 ["luck"] = me?.DailyLuck ?? 0.0,
             };
+            try
+            {
+                var fest = Knowledge.TodaysFestival();
+                if (fest != null)
+                {
+                    gm["festival_info"] = new JsonObject
+                    {
+                        ["name"] = fest.Name ?? "",
+                        ["location"] = fest.Location ?? "",
+                        ["start"] = fest.Start,
+                        ["end"] = fest.End,
+                        ["open"] = fest.EnteringStartsFestival,
+                        ["active"] = Game1.CurrentEvent is { isFestival: true },
+                    };
+                }
+            }
+            catch { }
             var player = new JsonObject
             {
                 ["name"] = me?.Name ?? "",
@@ -1017,6 +1034,7 @@ namespace StardewEmbodiment
                 ["player"] = player,
                 ["inventory"] = inventory,
                 ["farm"] = farm,
+                ["chests"] = BuildChests(),
                 ["menu"] = MenuInfo(),
                 ["npcs"] = npcs,
                 ["pets"] = pets,
@@ -1028,6 +1046,72 @@ namespace StardewEmbodiment
             if (mp != null)
                 result["multiplayer"] = mp;
             return result;
+        }
+
+        private static JsonArray BuildChests()
+        {
+            var arr = new JsonArray();
+            var seenLoc = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            var locs = new List<GameLocation>();
+
+            void AddLoc(GameLocation loc)
+            {
+                if (loc == null) return;
+                string name = loc.NameOrUniqueName ?? loc.Name ?? "";
+                if (!string.IsNullOrEmpty(name) && seenLoc.Add(name))
+                    locs.Add(loc);
+            }
+
+            try
+            {
+                AddLoc(Game1.currentLocation);
+                AddLoc(Game1.getFarm());
+                AddLoc(Utility.getHomeOfFarmer(Game1.player));
+                AddLoc(Game1.getLocationFromName("FarmHouse"));
+                foreach (var loc in locs)
+                {
+                    if (loc.objects == null) continue;
+                    string mapName = loc.NameOrUniqueName ?? loc.Name ?? "";
+                    foreach (var pair in loc.objects.Pairs)
+                    {
+                        if (pair.Value is not StardewValley.Objects.Chest chest) continue;
+                        if (!chest.playerChest.Value || chest.giftbox.Value) continue;
+                        var itemsArr = new JsonArray();
+                        var rawItems = chest.GetItemsForPlayer().Where(i => i != null).ToList();
+                        var grouped = new Dictionary<string, int>();
+                        var order = new List<string>();
+                        foreach (var it in rawItems)
+                        {
+                            string nm = it.DisplayName ?? it.Name ?? "";
+                            if (string.IsNullOrEmpty(nm)) continue;
+                            if (!grouped.ContainsKey(nm))
+                            {
+                                grouped[nm] = 0;
+                                order.Add(nm);
+                            }
+                            grouped[nm] += Math.Max(1, it.Stack);
+                        }
+                        foreach (var nm in order.Take(24))
+                        {
+                            int cnt = grouped[nm];
+                            itemsArr.Add(JsonValue.Create(cnt > 1 ? $"{nm}x{cnt}" : nm));
+                        }
+                        arr.Add(new JsonObject
+                        {
+                            ["map"] = mapName,
+                            ["x"] = (int)pair.Key.X,
+                            ["y"] = (int)pair.Key.Y,
+                            ["used"] = rawItems.Count,
+                            ["capacity"] = chest.GetActualCapacity(),
+                            ["items"] = itemsArr,
+                        });
+                        if (arr.Count >= 8)
+                            return arr;
+                    }
+                }
+            }
+            catch { }
+            return arr;
         }
 
         /// <summary>

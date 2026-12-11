@@ -30,6 +30,46 @@ namespace StardewEmbodiment
             Game1.CurrentEvent is { isFestival: true } ev && ev.playerControlSequence
             && Game1.activeClickableMenu == null && !Game1.isWarping && !Game1.fadeToBlack;
 
+        /// <summary>
+        /// 节日临时地图（Temp）专用贴近原语：节日地图不在静态 WorldData 中且处于 eventUp，
+        /// 无法走 MoveDecision，因此仅在 festivalWalk &amp;&amp; FestivalFreeRoam() 时允许用
+        /// Pathfinder + WalkPathTiled 逐格移动到目标相邻格。绝不影响普通地图的禁寻路约束。
+        /// </summary>
+        private IEnumerable<object> GoAdjacentFestival(Point target, Outcome o)
+        {
+            if (!festivalWalk || !FestivalFreeRoam())
+            {
+                o.Fail("当前不在可自由走动的节日状态");
+                yield break;
+            }
+            var me = Player.TilePoint;
+            if (Util.Manhattan(me, target) <= 1 && me != target)
+            {
+                SnapToTile(me);
+                Face(target);
+                o.Succeed();
+                yield break;
+            }
+            var stands = Pathfinder.AdjacentStandTiles(Loc, target);
+            if (stands.Count == 0)
+                stands = Pathfinder.NearestStandTiles(Loc, target, 1).Where(p => p != target).ToList();
+            if (stands.Count == 0)
+            {
+                o.Fail($"({target.X},{target.Y}) 周围没有可站格");
+                yield break;
+            }
+            var path = Pathfinder.FindPath(Loc, me, stands, 8000);
+            if (path == null)
+            {
+                o.Fail($"节日期间找不到通往 ({target.X},{target.Y}) 的路");
+                yield break;
+            }
+            foreach (var s in WalkPathTiled(path, o))
+                yield return s;
+            if (o.Ok)
+                Face(target);
+        }
+
         /// <summary>把对话框一页页点完；遇到选择题用 pick 选（返回 -1 表示不选、停下）。最多 maxTicks 帧。</summary>
         private static IEnumerable<object> ClickThroughDialogue(Func<DialogueBox, int> pick, int maxTicks = 900)
         {
@@ -135,10 +175,15 @@ namespace StardewEmbodiment
                 yield break;
             }
             var o = new Outcome();
-            travelIntoFestival = true;
-            foreach (var s in TravelInner(fest.Location, o))
-                yield return s;
-            travelIntoFestival = false;
+            bool alreadyAtLoc = Loc != null && (Loc.Name.Equals(fest.Location, StringComparison.OrdinalIgnoreCase)
+                || Loc.NameOrUniqueName.Equals(fest.Location, StringComparison.OrdinalIgnoreCase));
+            if (!alreadyAtLoc && !Game1.isWarping && !Game1.fadeToBlack)
+            {
+                travelIntoFestival = true;
+                foreach (var s in TravelInner(fest.Location, o))
+                    yield return s;
+                travelIntoFestival = false;
+            }
             // 走进节日地图后游戏会淡出、加载节日，等它就绪
             for (int t = 0; t < 900 && !(Game1.CurrentEvent is { isFestival: true } ev && ev.playerControlSequence); t++)
             {
@@ -149,7 +194,7 @@ namespace StardewEmbodiment
             }
             if (Game1.CurrentEvent is not { isFestival: true })
             {
-                yield return ActionResult.Fail($"没能进入{fest.Name}：{(o.Ok ? "节日没有开始" : o.Message)}");
+                yield return ActionResult.Fail($"没能进入{fest.Name}（举办地图 {fest.Location}）：{(o.Ok ? "节日没有开始" : o.Message)}");
                 yield break;
             }
             yield return ActionResult.Success($"进入了{fest.Name}。节日里时间不走。{FestivalPeople()}"
@@ -203,7 +248,7 @@ namespace StardewEmbodiment
                     break;
                 greetedToday.Add(next.Name);
                 var tile = next.TilePoint;
-                foreach (var s in GoAdjacent(tile, o))
+                foreach (var s in GoAdjacentFestival(tile, o))
                     yield return s;
                 if (!o.Ok)
                 {
@@ -251,7 +296,7 @@ namespace StardewEmbodiment
                     var walk = new Outcome();
                     if (host != null)
                     {
-                        foreach (var s in GoAdjacent(host.TilePoint, walk))
+                        foreach (var s in GoAdjacentFestival(host.TilePoint, walk))
                             yield return s;
                         if (walk.Ok)
                         {
@@ -319,7 +364,8 @@ namespace StardewEmbodiment
                     }
                     if (Game1.activeClickableMenu != null)
                     {
-                        yield return ActionResult.Success(prepared + "出现了界面，先处理（处理完再 festival start 接着等）：\n" + observer.DescribeMenu());
+                        string menuName = Game1.activeClickableMenu.GetType().Name;
+                        yield return ActionResult.Success(prepared + $"等待主活动期间出现了界面（{menuName}），已暂停等待，交给界面层处理后再继续 festival start");
                         yield break;
                     }
                     yield return null;
@@ -341,7 +387,7 @@ namespace StardewEmbodiment
                 }
                 var o = new Outcome();
                 var tile = lewis.TilePoint;
-                foreach (var s in GoAdjacent(tile, o))
+                foreach (var s in GoAdjacentFestival(tile, o))
                     yield return s;
                 if (!o.Ok)
                 {

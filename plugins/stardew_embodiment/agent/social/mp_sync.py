@@ -21,6 +21,19 @@ DEFAULT_SYNC_INTERVAL = 120.0
 _OWN_HOME_HINTS = ("my_cabin", "my", "mine", "home", "我的小屋", "自己家", "我家", "小屋")
 _HOST_HOME_HINTS = ("host_house", "host", "主机", "房主", "主居家")
 _ANY_HOME_HINTS = ("nearest", "any", "就近", "随便")
+_AUTO_SERVER_TOKENS = (
+    "!event", "!sleep", "!pause", "!unpause", "!ready", "!help", "!festival",
+    "always on server", "will begin in", "type !", "输入!", "输入 !",
+    "自动挂机", "服务器将在", "server bot",
+)
+
+
+def is_auto_server_broadcast(text: str) -> bool:
+    """识别 Always On Server 等自动挂机主机发出的系统播报，避免把脚本公告当真人催促。"""
+    low = str(text or "").strip().lower()
+    if not low:
+        return False
+    return any(tok in low for tok in _AUTO_SERVER_TOKENS)
 
 
 class MultiplayerSync:
@@ -37,6 +50,9 @@ class MultiplayerSync:
         self._synced_maps: List[str] = []
         self._chat_seq = -1
         self._seen_chat: List[str] = []
+        self._brief_chat_day = ""
+        self._brief_seen_chat: List[str] = []
+        self._brief_recent_read: List[str] = []
 
     # ───────────────────────── 状态面 ─────────────────────────
 
@@ -393,6 +409,76 @@ class MultiplayerSync:
             pass
 
     # ───────────────────────── 聊天增量 ─────────────────────────
+
+    def reset_daily_chat(self) -> None:
+        """跨天清空已读/未读聊天记忆，防止昨天的旧话带偏新一天。"""
+        with self._lock:
+            self._seen_chat = []
+            self._brief_seen_chat = []
+            self._brief_recent_read = []
+
+    def mark_chat_replied(self) -> None:
+        """发出 mp_say 或快回后，把当前可见的聊天全部记为已读，不再作为 unread 反复呈现。"""
+        box = self.chat()
+        lines = [str(x) for x in (box.get("unread") or []) if str(x).strip()]
+        if not lines:
+            return
+        with self._lock:
+            for line in lines:
+                if line not in self._brief_seen_chat:
+                    self._brief_seen_chat.append(line)
+                if line not in self._brief_recent_read:
+                    self._brief_recent_read.append(line)
+            self._brief_seen_chat = self._brief_seen_chat[-40:]
+            self._brief_recent_read = self._brief_recent_read[-3:]
+
+    def commit_brief_chat(self, lines: List[str], day_stamp: str = "") -> None:
+        """在主 LLM 真正成功收到并消费本次状态简报后，把对应 unread 正式标记为已读。"""
+        clean = [str(x) for x in (lines or []) if str(x).strip()]
+        if not clean:
+            return
+        with self._lock:
+            if day_stamp and self._brief_chat_day and day_stamp != self._brief_chat_day:
+                self._brief_seen_chat = []
+                self._brief_recent_read = []
+            if day_stamp:
+                self._brief_chat_day = day_stamp
+            for ln in clean:
+                if ln not in self._brief_seen_chat:
+                    self._brief_seen_chat.append(ln)
+                if ln not in self._brief_recent_read:
+                    self._brief_recent_read.append(ln)
+            self._brief_seen_chat = self._brief_seen_chat[-40:]
+            self._brief_recent_read = self._brief_recent_read[-6:]
+
+    def chat_for_brief(self, day_stamp: str = "", commit: bool = False) -> Dict[str, Any]:
+        """给主 LLM 状态简报用的聊天箱：默认只读（不吞未读），仅 commit=True 或后续 commit_brief_chat 时转入 recent_read。"""
+        box = self.chat()
+        try:
+            seq = int(box.get("seq") or 0)
+        except (TypeError, ValueError):
+            seq = 0
+        raw_lines = [str(x) for x in (box.get("unread") or []) if str(x).strip()]
+        with self._lock:
+            if day_stamp and self._brief_chat_day and day_stamp != self._brief_chat_day:
+                self._brief_seen_chat = []
+                self._brief_recent_read = []
+            if day_stamp:
+                self._brief_chat_day = day_stamp
+            new_unread = [ln for ln in raw_lines if ln not in self._brief_seen_chat]
+            prev_read = [ln for ln in self._brief_recent_read if ln not in new_unread][-3:]
+            if commit and new_unread:
+                for ln in new_unread:
+                    self._brief_seen_chat.append(ln)
+                    if ln not in self._brief_recent_read:
+                        self._brief_recent_read.append(ln)
+                self._brief_seen_chat = self._brief_seen_chat[-40:]
+                self._brief_recent_read = self._brief_recent_read[-6:]
+        return {
+            "seq": seq,
+            "unread": new_unread,
+            "recent_read": prev_read,
+        }
 
     def drain_new_chat(self) -> List[str]:
         """返回自上次调用以来新出现的队友聊天（同一条只给一次）。"""

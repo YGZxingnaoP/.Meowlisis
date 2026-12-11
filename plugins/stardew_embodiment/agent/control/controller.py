@@ -67,6 +67,8 @@ class StardewAgentController(
         self._ui_signature = ""
         self._ui_seq_done = 0
         self._ui_wait_count = 0
+        if isinstance(getattr(self, "_last_ui", None), dict) and self._last_ui:
+            self._last_ui["cleared"] = True
 
         # 过场动画（event_up）但没有菜单：不调主 LLM、不擅自 skip_event，静待动画结束。
         # 节日期间 eventUp 也为真，但那时要能继续 festival greet/start，不能当动画等。
@@ -238,10 +240,10 @@ class StardewAgentController(
 
     # ───────────────────────── 战斗自卫 / 矿洞红线 ─────────────────────────
 
-    # 会改变地形/作物的动作：做完要重新拉当前地图，否则 WT 的树木/石块候选会一直是旧数据
+    # 会改变地形/作物/放置物的动作：做完要重新拉当前地图，否则 WT 的树/石/箱子候选会一直是旧数据
     _MAP_ACTIONS = frozenset({
         "chop_tree", "mine_rock", "clear_area", "harvest", "harvest_crops", "till_area",
-        "plant_seeds", "collect_forage", "use_tool", "water_crops",
+        "plant_seeds", "collect_forage", "use_tool", "water_crops", "place_item",
     })
 
     def _refresh_current_map(self, map_name: str = "", min_interval: float = 1.0,
@@ -334,8 +336,13 @@ class StardewAgentController(
             return
         if not dirty and MINE_INTERIOR_RE.search(loc):
             return
+        msg = str(getattr(result, "message", "") or "") + str(getattr(result, "escalation_reason", "") or "")
+        stale_empty = (
+            action in ("chop_tree", "mine_rock")
+            and ("空地" in msg or "没有可作用" in msg)
+        )
         self._refresh_current_map(loc, min_interval=0.5,
-                                  force=bool(getattr(result, "ok", False)) or dirty)
+                                  force=bool(getattr(result, "ok", False)) or dirty or stale_empty)
 
     def _has_healing_food(self, meta: Dict[str, Any]) -> bool:
         for it in (meta.get("inventory") or []):

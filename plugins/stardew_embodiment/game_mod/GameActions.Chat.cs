@@ -76,13 +76,23 @@ namespace StardewEmbodiment
                 ModeChanged?.Invoke(mode);
                 AnnounceMode(name + " ");
             }
-            incomingChat.Add($"💬 {name}{(from?.IsMainPlayer == true ? "（主机）" : "")}对你说：{message}");
-            recentChat.Add($"💬 {name}{(from?.IsMainPlayer == true ? "（主机）" : "")}对你说：{message}");
+            string stamp = $"[{Util.Season}{Game1.dayOfMonth} {Util.TimeString(Game1.timeOfDay)}] ";
+            string entry = $"{stamp}💬 {name}{(from?.IsMainPlayer == true ? "（主机）" : "")}对你说：{message}";
+            incomingChat.Add(entry);
+            recentChat.Add(entry);
             if (recentChat.Count > 20)
                 recentChat.RemoveAt(0);
             chatSeq++;
             if (incomingChat.Count > 20)
                 incomingChat.RemoveAt(0);
+        }
+
+        /// <summary>跨天清空昨天的队友聊天，避免旧消息反复带偏新一天的决策；保留递增序号。</summary>
+        internal static void OnNewDayChat()
+        {
+            incomingChat.Clear();
+            recentChat.Clear();
+            chatAwaitingReply = false;
         }
 
         /// <summary>聊天序号：每收到一条真的玩家消息 +1，Python 侧据此做增量拉取。</summary>

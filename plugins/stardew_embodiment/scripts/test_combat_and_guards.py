@@ -10,6 +10,11 @@ import time
 from pathlib import Path
 from types import SimpleNamespace
 
+if hasattr(sys.stdout, "reconfigure"):
+    sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+if hasattr(sys.stderr, "reconfigure"):
+    sys.stderr.reconfigure(encoding="utf-8", errors="replace")
+
 PLUGIN = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(PLUGIN))
 
@@ -1032,6 +1037,9 @@ def main() -> int:
         def events(self):
             return []
 
+        def get(self, *_a, **_k):
+            return {"ok": True}
+
     class _BudgetExec:
         def __init__(self, rest):
             self.rest = rest
@@ -1092,6 +1100,528 @@ def main() -> int:
           and b_rest2.commands == [("sleep", {"house": "FarmHouse_me"})],
           f"out={out_late} cmds={b_rest2.commands}")
     b_ctl.mp._meta = {}
+
+    # 30) 界面关闭后 last_ui.cleared 置 True，历史文本剥离 MCP 指令尾注；未知 capability 跨名归并冷却
+    class _UiCleanRest:
+        def __init__(self):
+            self.menu = {
+                "type": "Dialogue",
+                "menu_seq": 1,
+                "is_question": False,
+                "options": [],
+                "text": (
+                    "正在播放剧情/节日事件（可以用 skip_event 跳过）。剧情中出现对话时用 dialogue 推进。\n"
+                    "对话框（马龙）：你就是新来的农夫吧，拿着这把生锈的剑。\n"
+                    "（用 dialogue 不带参数继续/关闭对话）"
+                ),
+            }
+
+        def state(self):
+            return {
+                "ready": True,
+                "save": "ui_test",
+                "meta": {
+                    "game": {"year": 1, "season": "spring", "day": 10, "time": 1350},
+                    "player": {"location": "Mine", "tile_x": 10, "tile_y": 10,
+                               "health": 100, "max_health": 100, "energy": 200, "max_energy": 270},
+                    "inventory": [],
+                    "menu": dict(self.menu),
+                },
+            }
+
+        def command(self, tool, args, timeout=60.0, **kw):
+            if tool == "dialogue":
+                self.menu = {}
+            return {"ok": True, "result": "对话已推进"}
+
+        def events(self):
+            return []
+
+        def get(self, *_a, **_k):
+            return {"ok": True}
+
+    ui_rest = _UiCleanRest()
+    ui_ctl = StardewAgentController(rest=ui_rest, world=None, wt_service=None,
+                                    executor=None, memory=None,
+                                    llm_chat_fn=lambda _m: '{"mode":"wait","thought":"好","mood":"平静","plan_steps":[]}',
+                                    config={})
+    ui_ctl._handle_ui(ui_rest.menu, ui_rest.state()["meta"])
+    check("对话读完关闭后 last_ui.cleared=True 且剥离 MCP 指令尾注",
+          ui_ctl._last_ui.get("cleared") is True
+          and "拿着这把生锈的剑" in ui_ctl._last_dialogue
+          and "skip_event" not in ui_ctl._last_dialogue
+          and "用 dialogue" not in ui_ctl._last_dialogue
+          and "use" not in ui_ctl._last_ui.get("text", ""),
+          f"cleared={ui_ctl._last_ui.get('cleared')} dlg={ui_ctl._last_dialogue!r}")
+
+    # 未知 capability 交替 dialogue / skip_event 必须命中同一全局冷却（不带 kind）
+    ui_ctl._current_step_kind = "npc"
+    ui_ctl._escalate(ExecResult(ok=False, mode="dialogue", needs_escalation=True,
+                                escalation_reason="未知/已删除的 capability：'dialogue'"))
+    ui_ctl._current_step_kind = "mine"
+    ui_ctl.macro_queue = [mk_step("回农场", "debris")]
+    ui_ctl._escalate(ExecResult(ok=False, mode="skip_event", needs_escalation=True,
+                                escalation_reason="未知/已删除的 capability：'skip_event'"))
+    check("未知 capability 交替不同名/kind 共享全局冷却并清队列",
+          ui_ctl._last_escalation == "unknown_capability"
+          and not ui_ctl.macro_queue
+          and ui_ctl._idle_until >= ui_ctl._escalate_until > time.time(),
+          f"key={ui_ctl._last_escalation} queue={len(ui_ctl.macro_queue)} idle={ui_ctl._idle_until}")
+
+    # 未知 capability 冷却过期后再次触发（streak=2）：loop_guard 必须禁止编造，不反向诱导改用 capability
+    ui_ctl._escalate_until = 0.0
+    ui_ctl._escalate(ExecResult(ok=False, mode="skip_event", needs_escalation=True,
+                                escalation_reason="未知/已删除的 capability：'skip_event'"))
+    check("未知 capability streak>=2 时 loop_guard 禁止编造且不反向诱导",
+          "严禁编造" in ui_ctl._loop_guard_notice
+          and "请改用 capability" not in ui_ctl._loop_guard_notice,
+          repr(ui_ctl._loop_guard_notice))
+
+    # 信件/商店/通用菜单历史尾注同样被剥离
+    from agent.control.ctl_ui import _clean_ui_history_text
+    sample_letter = (
+        "信件：明天来海滩拿鱼竿。\n"
+        "（读完用 close_menu 关闭，附带物品和任务会自动收下）\n"
+        "商店界面（SeedShop）。你的钱：100g。用 buy 购买、sell 出售、close_menu 离开。\n"
+        "可点击的元素（menu_click 传序号）："
+    )
+    cleaned_letter = _clean_ui_history_text(sample_letter)
+    check("信件/商店/菜单的 MCP 工具提示均从历史摘要剥离",
+          "明天来海滩拿鱼竿" in cleaned_letter
+          and "close_menu" not in cleaned_letter
+          and "menu_click" not in cleaned_letter
+          and "用 buy" not in cleaned_letter,
+          repr(cleaned_letter))
+
+    # 31) 联机聊天防洗脑：每条消息只作 unread 呈现一次 + 跨天清零 + 挂机服 !event 广播不打断
+    from types import SimpleNamespace as _NS
+    from agent.social.mp_sync import is_auto_server_broadcast, get_mp_sync as _get_mp_sync
+    from agent.social.mp_director import MpDirector
+    mp_test = MultiplayerSync()
+    mp_meta = {
+        "game": {"year": 1, "season": "spring", "day": 13},
+        "multiplayer": {
+            "is_host": False,
+            "mode": "hybrid",
+            "home_map": "FarmHouse_me",
+            "players": [
+                {"name": "Me", "is_host": False, "is_me": True, "map": "Farm", "pos": [10, 10]},
+                {"name": "Host", "is_host": True, "is_me": False, "map": "Town", "pos": [20, 20]},
+            ],
+            "houses": [],
+            "chat_inbox": {
+                "seq": 1,
+                "unread": ["[春13 09:00] 💬 Host（主机）对你说：彩蛋节 5 分钟后开始，输入 !event 可提前开"],
+            },
+        },
+    }
+    mp_test.update(mp_meta)
+    peek1 = mp_test.chat_for_brief("Y1-spring-13")
+    peek2 = mp_test.chat_for_brief("Y1-spring-13")
+    check("chat_for_brief 默认只读不吞未读（预算耗尽/超时前保留）",
+          len(peek1["unread"]) == 1 and len(peek2["unread"]) == 1 and not peek2["recent_read"],
+          f"peek1={peek1} peek2={peek2}")
+    mp_test.commit_brief_chat(peek1["unread"], day_stamp="Y1-spring-13")
+    after_commit = mp_test.chat_for_brief("Y1-spring-13")
+    check("commit_brief_chat 后转入 recent_read，不再重复出现在 unread",
+          not after_commit["unread"] and len(after_commit["recent_read"]) == 1,
+          f"after={after_commit}")
+    check("自动挂机服 !event 广播被识别，不触发打断",
+          is_auto_server_broadcast(peek1["unread"][0])
+          and not is_auto_server_broadcast("[春13 09:05] 💬 队友对你说：快来帮我浇水"),
+          repr(peek1["unread"][0]))
+
+    # MpDirector 遇到挂机服广播不写 pending_user_intent
+    g_sync = _get_mp_sync()
+    old_meta = dict(g_sync._meta)
+    g_sync.reset_daily_chat()
+    g_sync._chat_seq = 0
+    g_sync.update(mp_meta)
+    dummy_ctl = _NS(pending_user_intent=None, llm_raw_fn=None)
+    director = MpDirector(_NS(enabled=True, quick_chat_reply=True, max_chat_replies_per_day=10))
+    director.observe(dummy_ctl, mp_meta)
+    check("挂机服广播不触发 MpDirector pending_user_intent 打断",
+          dummy_ctl.pending_user_intent is None and "忽略挂机服广播" in director.last_note,
+          f"intent={dummy_ctl.pending_user_intent} note={director.last_note}")
+    g_sync._meta = old_meta
+    g_sync.reset_daily_chat()
+
+    # 32) 箱子存取：take_items 支持列表参数且能跨图定位装着目标物品的小屋箱子
+    class _ChestRest:
+        def __init__(self):
+            self.loc = "Farm"
+            self.pos = (10, 10)
+            self.cmds = []
+
+        def state(self):
+            return {
+                "ready": True,
+                "meta": {
+                    "game": {"year": 1, "season": "spring", "day": 13, "time": 930,
+                             "festival": False,
+                             "festival_info": {"name": "彩蛋节", "location": "Town", "start": 900, "end": 1400, "open": True, "active": False}},
+                    "player": {"location": self.loc, "tile_x": self.pos[0], "tile_y": self.pos[1]},
+                    "chests": [
+                        {"map": "Farm", "x": 70, "y": 15, "used": 1, "capacity": 36, "items": ["石头x10"]},
+                        {"map": "FarmHouse_me", "x": 4, "y": 6, "used": 2, "capacity": 36, "items": ["防风草种子x7", "木材x40"]},
+                    ],
+                },
+            }
+
+    class _ChestExec:
+        def __init__(self, rest):
+            self.rest = rest
+            self.traveled = []
+            self.walked = []
+
+        def _meta(self): return self.rest.state()["meta"]
+        def _map(self, m): return m["player"]["location"]
+        def _pos(self, m): return (m["player"]["tile_x"], m["player"]["tile_y"])
+        def _find_chest(self, _m): return None
+
+        def _travel(self, dest, _res, _prog=None, exact_map=False):
+            self.traveled.append((dest, exact_map))
+            if dest == "Town":
+                # 模拟进入节日地图时游戏把玩家切进 Temp 临时图
+                self.rest.loc = "Temp"
+                return False
+            self.rest.loc = dest
+            return True
+
+        def _adjacent_stands(self, _m, tile):
+            return [(tile[0], tile[1] + 1)]
+
+        def _walk_to(self, stand, _res, _prog=None):
+            self.walked.append(stand)
+            self.rest.pos = stand
+            return True
+
+        def _command(self, tool, args, timeout=60.0):
+            self.rest.cmds.append((tool, args))
+            if tool == "take_items":
+                return {"ok": True, "result": "从箱子取出：防风草种子x7、木材x40"}
+            if tool == "festival":
+                return {"ok": True, "result": "进入了彩蛋节。（用 dialogue 不带参数继续/关闭对话）"}
+            return {"ok": True, "result": "ok"}
+
+    c_rest = _ChestRest()
+    c_exec = _ChestExec(c_rest)
+    take_res = run_service("take_items", {"items": ["防风草种子", "木材"]}, c_exec, c_rest, None)
+    check("take_items 支持列表参数并跨图去小屋箱子精准取物",
+          take_res.ok
+          and c_exec.traveled == [("FarmHouse_me", True)]
+          and c_exec.walked == [(4, 7)]
+          and c_rest.cmds[-1] == ("take_items", {"x": 4, "y": 6, "items": "防风草种子,木材"}),
+          f"ok={take_res.ok} msg={take_res.message} traveled={c_exec.traveled} cmds={c_rest.cmds}")
+
+    # 33) 节日入场：先用 MoveDecision 走进举办地图（切进 Temp 也算成功）+ 清洗尾注 + 不假升级
+    c_rest.loc = "Farm"
+    c_exec.traveled.clear()
+    fest_res = run_service("festival_action", {"action": "enter"}, c_exec, c_rest, None)
+    check("festival_action(enter) 跨图入场到 Temp 后正常完成且剥离尾注",
+          fest_res.ok and (not fest_res.needs_escalation)
+          and c_exec.traveled == [("Town", False)]
+          and "用 dialogue" not in fest_res.message,
+          f"ok={fest_res.ok} esc={fest_res.needs_escalation} traveled={c_exec.traveled} msg={fest_res.message!r}")
+
+    # 34) growth=0 树种子不进 WT trees 候选；Big Chest 进 chests；place_item 与空地砍树触发强制刷新
+    seed_world = WorldData()
+    seed_world._maps["Farm"] = {
+        "width": 80, "height": 65,
+        "terrain_features": [
+            {"type": "Tree", "x": 50, "y": 26, "growth": 0},
+            {"type": "Tree", "x": 55, "y": 30, "growth": 3},
+        ],
+        "objects": [
+            {"name": "Big Chest", "x": 71, "y": 16},
+            {"name": "Gift Box", "x": 5, "y": 5},
+        ],
+    }
+    seed_idx = GroundedWorldIndex(seed_world)
+    objs = seed_idx._map_objects("Farm")
+    check("growth=0 树种子不进 trees，Big Chest 进 chests 且排除 Gift Box",
+          objs["trees"] == [{"x": 55, "y": 30}]
+          and objs["chests"] == [{"x": 71, "y": 16}],
+          f"trees={objs['trees']} chests={objs['chests']}")
+
+    refresh_rest = _ForceRest()
+    refresh_world = WorldData()
+    refresh_ctl = StardewAgentController(rest=refresh_rest, world=refresh_world, wt_service=None,
+                                         executor=None, memory=None, llm_chat_fn=None, config={})
+    refresh_ctl.live_context.location = "Farm"
+    refresh_world.mark_synced("Farm")
+    refresh_ctl._after_action_refresh(ExecResult(ok=True, action="place_item"))
+    after_place = refresh_rest.location_calls
+    refresh_ctl._after_action_refresh(ExecResult(
+        ok=False, action="chop_tree",
+        message="失败：(50,26) 现在是空地，没有可作用的树/石头/物体",
+    ))
+    check("place_item 成功与 chop_tree 撞空地失败均强制刷新当前图",
+          after_place == 1 and refresh_rest.location_calls == 2,
+          f"after_place={after_place} total={refresh_rest.location_calls}")
+
+    # 35) tidy_backpack capability 可跨图定位箱子执行；LLM 超时清空残余 macro_queue
+    c_rest.loc = "Town"
+    c_exec.traveled.clear()
+    tidy_res = run_service("tidy_backpack", {}, c_exec, c_rest, None)
+    check("tidy_backpack capability 跨图走到箱子旁执行",
+          tidy_res.ok
+          and c_exec.traveled == [("Farm", True)]
+          and c_rest.cmds[-1] == ("tidy_backpack", {"x": 70, "y": 15}),
+          f"ok={tidy_res.ok} traveled={c_exec.traveled} cmds={c_rest.cmds[-2:]}")
+
+    def _boom_llm(_msgs):
+        raise TimeoutError("45s timeout")
+
+    err_ctl = StardewAgentController(rest=_ForceRest(), world=None, wt_service=None,
+                                     executor=None, memory=None, llm_chat_fn=_boom_llm, config={})
+    err_ctl.live_context.day_stamp = "Y1-spring-15"
+    err_ctl.macro_queue = [mk_step("放置宝箱", "chest")]
+    err_ctl._request_macro_plan(reason="craft_failed")
+    check("主 LLM 超时/异常时清空残余 macro_queue，防止跳步执行",
+          not err_ctl.macro_queue and err_ctl.active_step is None,
+          f"queue={len(err_ctl.macro_queue)} active={err_ctl.active_step}")
+
+    # 36) 预算耗尽/LLM 失败不吞未读聊天；满箱同类可堆叠放行、无同类直接拒绝不白跑
+    old_meta2 = dict(g_sync._meta)
+    g_sync.reset_daily_chat()
+    chat_line = "[春15 10:00] 💬 队友对你说：等会一起下矿"
+    chat_meta = {
+        "game": {"year": 1, "season": "spring", "day": 15, "time": 1000},
+        "player": {"location": "Farm", "tile_x": 10, "tile_y": 10, "health": 100, "max_health": 100, "energy": 200, "max_energy": 270},
+        "inventory": [],
+        "multiplayer": {
+            "is_host": False, "mode": "hybrid", "home_map": "FarmHouse_me",
+            "players": [{"name": "Me", "is_host": False, "is_me": True, "map": "Farm", "pos": [10, 10]}],
+            "houses": [], "chat_inbox": {"seq": 9, "unread": [chat_line]},
+        },
+    }
+    g_sync.update(chat_meta)
+
+    class _ChatFailRest:
+        def state(self): return {"ready": True, "meta": chat_meta}
+        def get(self, *_a, **_k): return {"ok": True}
+
+    cf_ctl = StardewAgentController(rest=_ChatFailRest(), world=None, wt_service=None,
+                                    executor=None, memory=None, llm_chat_fn=_boom_llm, config={})
+    cf_ctl.live_context.day_stamp = "Y1-spring-15"
+    cf_ctl._request_macro_plan()
+    still_unread = g_sync.chat_for_brief("Y1-spring-15")["unread"]
+    # 换成正常 LLM：成功应用宏计划后才提交为已读
+    cf_ctl.llm_chat_fn = lambda _m: '{"mode":"wait","thought":"收到","mood":"平静","plan_steps":[]}'
+    cf_ctl._request_macro_plan()
+    after_ok_unread = g_sync.chat_for_brief("Y1-spring-15")["unread"]
+    check("LLM 超时不吞未读聊天，真正规划成功后才标已读",
+          still_unread == [chat_line] and not after_ok_unread,
+          f"still={still_unread} after={after_ok_unread}")
+    g_sync._meta = old_meta2
+    g_sync.reset_daily_chat()
+
+    class _FullChestRest:
+        def __init__(self):
+            self.loc = "Town"
+            self.pos = (5, 5)
+            self.cmds = []
+
+        def state(self):
+            return {
+                "ready": True,
+                "meta": {
+                    "player": {"location": self.loc, "tile_x": self.pos[0], "tile_y": self.pos[1]},
+                    "inventory": [{"name": "木材", "count": 20, "is_tool": False},
+                                  {"name": "防风草", "count": 3, "is_tool": False}],
+                    "chests": [{"map": "Farm", "x": 70, "y": 15, "used": 36, "capacity": 36,
+                                "items": ["木材x50", "石头x20"]}],
+                },
+            }
+
+    fc_rest = _FullChestRest()
+    fc_exec = _ChestExec(fc_rest)
+    no_stack = run_service("store_items", {"items": "防风草"}, fc_exec, fc_rest, None)
+    check("全满箱且无同类物品时直接拒绝，不白跑跨图",
+          (not no_stack.ok) and "都已满" in no_stack.message and not fc_exec.traveled,
+          f"ok={no_stack.ok} msg={no_stack.message} traveled={fc_exec.traveled}")
+    yes_stack = run_service("store_items", {"items": "木材"}, fc_exec, fc_rest, None)
+    check("全满箱但有同类可堆叠物品（木材）允许前去叠加存入",
+          yes_stack.ok and fc_exec.traveled == [("Farm", True)]
+          and fc_rest.cmds[-1] == ("store_items", {"x": 70, "y": 15, "items": "木材"}),
+          f"ok={yes_stack.ok} traveled={fc_exec.traveled} cmds={fc_rest.cmds}")
+
+    # 37) take_items / ship_items / store_items 剥离 x数量 后缀，不再因为 LLM 抄了数量后缀而失败
+    c_rest.loc = "Farm"
+    c_exec.traveled.clear()
+    take_x = run_service("take_items", {"items": ["防风草种子x7", "木材×40"]}, c_exec, c_rest, None)
+    check("take_items 剥离 x/× 数量后缀后精准命中箱子并传纯名称给 Mod",
+          take_x.ok and c_rest.cmds[-1] == ("take_items", {"x": 4, "y": 6, "items": "防风草种子,木材"}),
+          f"ok={take_x.ok} msg={take_x.message} cmd={c_rest.cmds[-1] if c_rest.cmds else None}")
+
+    class _ShipXRest:
+        def __init__(self):
+            self.cmds = []
+        def state(self):
+            return {"ready": True, "meta": {"inventory": [
+                {"name": "防风草", "count": 11, "is_tool": False},
+                {"name": "青豆", "count": 2, "is_tool": False},
+            ]}}
+    class _ShipXExec:
+        def __init__(self, rest): self.rest = rest
+        def _ensure_at_shipping_bin(self, _m, _p=None): return True
+        def _command(self, tool, args, timeout=60.0):
+            self.rest.cmds.append((tool, args))
+            return {"ok": True, "result": "ok"}
+    sx_rest = _ShipXRest()
+    sx_res = run_service("ship_items", {"items": ["防风草x11", "青豆×2"]}, _ShipXExec(sx_rest), sx_rest, None)
+    check("ship_items 剥离 x/× 数量后缀后正常出货",
+          sx_res.ok and sx_rest.cmds == [("ship_items", {"item": "防风草"}), ("ship_items", {"item": "青豆"})],
+          f"ok={sx_res.ok} msg={sx_res.message} cmds={sx_rest.cmds}")
+
+    # 38) rest_client.state() 遇到切图瞬时 HTTP 500 自动重试恢复
+    from agent.rest_client import StardewRestClient, StardewRestError
+    rc = StardewRestClient()
+    rc_calls = {"n": 0}
+    def _flaky_get(path, params=None, timeout=None, raise_on_error=True):
+        rc_calls["n"] += 1
+        if rc_calls["n"] < 2:
+            raise StardewRestError("GET /state HTTP 500: Object reference not set")
+        return {"ok": True, "ready": True, "meta": {}}
+    rc.get = _flaky_get
+    st_ok = rc.state()
+    check("rest.state() 遇到瞬时 HTTP 500 自动重试成功",
+          st_ok.get("ok") is True and rc_calls["n"] == 2,
+          f"calls={rc_calls['n']} res={st_ok}")
+
+    # 39) _travel() 与 P0 在矿洞层调用 MineTask._leave() 返回 bool 不再抛异常或误报失败
+    from agent.tasks.mine_base import MineTaskBase
+    orig_leave = MineTaskBase._leave
+    try:
+        MineTaskBase._leave = lambda self, res: (setattr(res, "message", "模拟出矿失败"), setattr(res, "ok", False), False)[2]
+        class _MineTravelRest:
+            def state(self):
+                return {"ready": True, "meta": {"player": {"location": "UndergroundMine5", "tile_x": 3, "tile_y": 3}}}
+            def get(self, *_a, **_k):
+                return {"ok": True}
+        class _MineTravelExec(ExecutorBaseMixin):
+            def __init__(self):
+                super().__init__(_MineTravelRest(), None)
+        mt_exec = _MineTravelExec()
+        mt_res = ExecResult(mode="test")
+        mt_ok = mt_exec._travel("Farm", mt_res, None)
+        check("_travel() 矿洞内出矿失败返回 False 且不抛 bool.ok 异常",
+              (not mt_ok) and mt_res.needs_escalation and "模拟出矿失败" in mt_res.escalation_reason,
+              f"ok={mt_ok} esc={mt_res.escalation_reason!r}")
+
+        # P0 出矿成功时 _survival_notice 不应误报“P0 出矿失败”；出矿失败时保留失败说明
+        p0_ctl = StardewAgentController(rest=_MineTravelRest(), world=None, wt_service=None,
+                                        executor=mt_exec, memory=None, llm_chat_fn=None, config={})
+        p0_ctl.task = SimpleNamespace(in_mine=lambda: True, _leave=lambda res: (setattr(res, "ok", True), True)[1])
+        p0_ctl._p0_interrupt("health_critical")
+        ok_notice = getattr(p0_ctl, "_survival_notice", "")
+        p0_ctl.task = SimpleNamespace(in_mine=lambda: True, _leave=lambda res: (setattr(res, "message", "梯子被堵"), False)[1])
+        p0_ctl._p0_interrupt("health_critical")
+        fail_notice = getattr(p0_ctl, "_survival_notice", "")
+        check("P0 出矿成功不误报失败，失败时保留 P0 出矿失败说明",
+              ("P0 出矿失败" not in ok_notice) and ("P0 出矿失败：梯子被堵" in fail_notice),
+              f"ok_notice={ok_notice!r} fail_notice={fail_notice!r}")
+    finally:
+        MineTaskBase._leave = orig_leave
+
+    # 40) route_text 游玩中直达建议与停止（不赌聊天 LLM 调工具），过滤纯夸奖与纯问句，且 8 秒内去重
+    import importlib
+    sys.path.insert(0, str(PLUGIN.parent))
+    plg_mod = importlib.import_module("stardew_embodiment.plugin")
+    tool = plg_mod.StardewControlTool()
+    plg = plg_mod.PLUGIN
+    old_playing = plg.controller.playing
+    old_pending = plg.controller.pending_user_intent
+    old_stop = plg.stop_playing
+    old_log = plg._runtime_log
+    old_cancel = plg.controller._cancel_task
+    stopped = []
+    pushed = []
+    try:
+        plg.controller.playing = True
+        plg.controller.pending_user_intent = None
+        plg.controller._cancel_task = lambda: None
+        plg._runtime_log = lambda *_a, **_k: None
+        plg.stop_playing = lambda: stopped.append(True)
+        plg._last_suggestion_ts = 0.0
+        plg._last_suggestion_src = ""
+        # 正例：实机日志里全部被聊天 LLM 吞掉的真实建议
+        must_forward = [
+            "出出货，能多挣点钱的",
+            "别买种子了啦，钱都亏完了，多出出货，不要石头木头全在箱子里面",
+            "你是不是把所有东西锁箱子里了，去看看箱子",
+            "别挖矿了",
+            "出货知道吗，你知道你现在没钱吗",
+            "求你别挖矿了",
+            "不是犁地啊，浇水好吗，浇水",
+        ]
+        # 反例：纯夸奖、纯状态询问与日常自述闲聊，不应打断游戏任务
+        must_skip = [
+            "厉害厉害，这么强，不愧是喵呜",
+            "这么强，喵呜还当上种地小能手了，真厉害，摸摸头",
+            "你现在要去干嘛",
+            "你在商店干什么",
+            "你现在身上多少钱",
+            "你能从箱子取货吗",
+            "我先回家睡觉了",
+            "今天买奶茶花了不少钱",
+            "别人说星露谷很好玩",
+        ]
+        fwd_ok = all(tool._is_gameplay_suggestion(s) for s in must_forward)
+        skip_ok = all(not tool._is_gameplay_suggestion(s) for s in must_skip)
+        check("route_text 精准识别游玩建议/纠偏并过滤纯夸奖与状态问句",
+              fwd_ok and skip_ok,
+              f"fwd={[(s, tool._is_gameplay_suggestion(s)) for s in must_forward if not tool._is_gameplay_suggestion(s)]} "
+              f"skip={[(s, tool._is_gameplay_suggestion(s)) for s in must_skip if tool._is_gameplay_suggestion(s)]}")
+        # route_text 不再把建议直接当命令透传；主 LLM 自己决定
+        plg.controller.pending_user_intent = None
+        tool.route_text("别挖矿了，去出货")
+        route_intent = plg.controller.pending_user_intent
+        check("route_text 建议交主 LLM 决策，不再自动透传",
+              route_intent is None,
+              f"intent={route_intent!r}")
+        plg.push_user_suggestion("别挖矿了，去出货", source="tool")
+        check("显式 tool suggest 仍可透传",
+              plg.controller.pending_user_intent == "别挖矿了，去出货",
+              f"intent={plg.controller.pending_user_intent!r}")
+        # 停止指令（含“不要玩星露谷”）
+        tool.route_text("你先停下，别玩星露谷了，要毁档了")
+        tool.route_text("不要玩星露谷了")
+        check("route_text 收到明确停止玩星露谷立刻触发 stop_playing",
+              len(stopped) == 2,
+              f"stopped={stopped}")
+    finally:
+        plg.controller.playing = old_playing
+        plg.controller.pending_user_intent = old_pending
+        plg.stop_playing = old_stop
+        plg._runtime_log = old_log
+        plg.controller._cancel_task = old_cancel
+
+    # 41) MineTask 收尾出矿失败时保留 ok=False 与失败原因，不再伪报 ok=True
+    from agent.tasks.mine_base import MineTaskBase
+    orig_leave2 = MineTaskBase._leave
+    try:
+        MineTaskBase._leave = lambda self, res: (setattr(res, "message", "出口梯子被怪挡住"), setattr(res, "ok", False), False)[2]
+        mt_leave_fail = MineTask(executor=mt_exec, world=None, rest=_MineTravelRest(), target_floor=5, game_hours=1.0)
+        mt_leave_fail.started_clock = 900
+        res_leave_fail = mt_leave_fail.step()
+        check("MineTask 达标收尾但出矿失败时上报 ok=False 且带失败原因",
+              mt_leave_fail.done
+              and (not res_leave_fail.ok)
+              and res_leave_fail.needs_escalation
+              and "出口梯子被怪挡住" in res_leave_fail.escalation_reason,
+              f"ok={res_leave_fail.ok} esc={res_leave_fail.needs_escalation} reason={res_leave_fail.escalation_reason!r}")
+
+        MineTaskBase._leave = lambda self, res: (setattr(res, "ok", True), True)[1]
+        mt_leave_ok = MineTask(executor=mt_exec, world=None, rest=_MineTravelRest(), target_floor=5, game_hours=1.0)
+        mt_leave_ok.started_clock = 900
+        res_leave_ok = mt_leave_ok.step()
+        check("MineTask 达标收尾且出矿成功时上报 ok=True",
+              mt_leave_ok.done and res_leave_ok.ok and "已离开矿洞" in res_leave_ok.message,
+              f"ok={res_leave_ok.ok} msg={res_leave_ok.message!r}")
+    finally:
+        MineTaskBase._leave = orig_leave2
 
     passed = sum(1 for r in results if r)
     print(f"\n结果：{passed}/{len(results)} 通过")

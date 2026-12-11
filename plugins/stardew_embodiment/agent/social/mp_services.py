@@ -137,7 +137,10 @@ def mp_say(executor, text: str = "") -> ExecResult:
     text = str(text or "").strip()
     if not text:
         return _fail(res, "mp_say 需要 text")
-    return _run(executor, "mp_say", "say", {"text": text[:300]}, timeout=30.0)
+    out = _run(executor, "mp_say", "say", {"text": text[:300]}, timeout=30.0)
+    if out.ok:
+        get_mp_sync().mark_chat_replied()
+    return out
 
 
 def mp_set_mode(executor, mode: str = "") -> ExecResult:

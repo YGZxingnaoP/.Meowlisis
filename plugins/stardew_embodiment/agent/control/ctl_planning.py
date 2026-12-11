@@ -21,7 +21,7 @@ from ..schemas_v2 import (
 from .affordances import build_capabilities
 from .ctl_base import MINE_INTERIOR_RE
 
-MAIN_LLM_TIMEOUT_SEC = 30.0
+MAIN_LLM_TIMEOUT_SEC = 45.0
 TARGET_KIND_ENUM = "|".join(sorted(VALID_TARGET_KINDS))
 
 class ControlPlanningMixin:
@@ -57,7 +57,8 @@ class ControlPlanningMixin:
             f"- 多小屋：{houses}。{home_note}\n"
             "- 队友/聊天/串门/借床/集合/跟随/求婚一律用 goal_type=\"capability\" + params={\"capability\":\"mp_*\"}；"
             "在别人屋里要出门用 capability=\"go_map\"、params={\"map\":\"Farm\"}；不要让 WT 去处理队友。\n"
-            "- 和队友说话必须调用 mp_say（写在 thought 里对方看不到）；别人跟你说什么要先回应。\n"
+            "- 和队友说话必须调用 mp_say（写在 thought 里对方看不到）；只回复 chat_inbox.unread 里的新消息，recent_read 是已经看过的历史不要重复回复。\n"
+            "- 注意甄别自动挂机服务器主机的脚本播报（含 !event / !sleep / 倒计时等指令提示）：不要给脚本回话，也不要被过时聊天误导；日期、节日和地图事实一律以 state.game_day / state.festival / state.festival_info / state.location 为准。\n"
             "- 联机时游戏不为你的思考/界面暂停：别用长 wait 空转，睡觉提前回自己小屋（mp_sleep）。\n"
         )
 
@@ -174,6 +175,7 @@ class ControlPlanningMixin:
         menu = meta.get("menu") or {}
         mp = get_mp_sync()
         multiplayer_brief = None
+        day_key = f"Y{game.get('year')}-{game.get('season')}-{int(game.get('day') or 0):02d}"
         if mp.active:
             multiplayer_brief = {
                 "is_host": mp.is_host,
@@ -194,7 +196,7 @@ class ControlPlanningMixin:
                      "door": h.get("door"), "is_mine": h.get("is_mine")}
                     for h in mp.houses()
                 ],
-                "chat_inbox": mp.chat(),
+                "chat_inbox": mp.chat_for_brief(day_key, commit=False),
                 "ready_check": mp.ready_check(),
             }
         memory_block: Dict[str, Any] = {}
@@ -225,6 +227,7 @@ class ControlPlanningMixin:
             "clock": clock_int,
             "weather": "rain" if game.get("raining") else ("snow" if game.get("snowing") else "sun"),
             "festival": game.get("festival"),
+            "festival_info": game.get("festival_info"),
             "location": cur,
             "in_mine": in_mine,
             "mine_level": mine_level,
@@ -246,6 +249,7 @@ class ControlPlanningMixin:
             "multiplayer": multiplayer_brief,
             "reachable_maps": reach,
             "farm": farm_brief,
+            "chests": list(meta.get("chests") or [])[:8],
             "machines": machines[:12],
             "action_tiles": action_tiles,
             "furniture": furniture[:12],
@@ -395,7 +399,7 @@ class ControlPlanningMixin:
             self._log_runtime("plan", elapsed=round(time.time() - started, 3),
                               outcome=outcome, user_intent=bool(user_intent), **extra)
 
-        if not user_intent and self._sticky_user_goal and time.time() - self._sticky_user_ts < 1800:
+        if not user_intent and self._sticky_user_goal and time.time() - self._sticky_user_ts < 300:
             user_intent = self._sticky_user_goal
         brief = self._state_brief()
         # 统一用规范化的 day_stamp（不含星期），避免与快照路径格式不一致导致账本反复清零
@@ -430,8 +434,8 @@ class ControlPlanningMixin:
             "  收机器/用机器=machine，看电视=tv，去商店买东西或升级背包=shop，参加节日=festival，回家睡觉=home。\n"
             "严禁把砍树写成 exploration，严禁把灌水写成 water_shore（那是钓鱼）。\n"
             "商店与升级背包：直接用 goal_type=\"location_activity\"、target_hint.kind=\"shop\"（如“去皮埃尔店买防风草种子”、“去升级背包”、“去鱼店买鱼饵”），"
-            "WT 会自动选对商店与柜台打开菜单，随后由你在界面里看价格决策，不需填地图名。\n"
-            "决策顺序：1) 有 user_intent 只做它，缺前提最多补 1 步前置；2) 没有就自己决定此刻最值得做的一件事；"
+            "WT 会自动选对商店与柜台打开菜单，随后由你在界面里看价格决策，不需填地图名；多数商店 09:00 才开门，未到营业时间不必把 shop 排进队列。\n"
+            "决策顺序：1) 有 user_intent（玩家实时提醒/建议）时必须优先按它调整，严格遵守其中的停止/改向要求（如“别挖矿”“别买种子”“去出货”），缺前提最多补 1 步前置；2) 没有就自己决定此刻最值得做的一件事；"
             "3) 确实无事才 wait。\n"
             "从 state 里真实存在的人/宠物/地点/物品自己决定；不要按固定的活动顺序，也不要默认某一种活动。\n"
             "摸宠物只是顺路可选的轻松互动，不是每天开局的必做任务；标注 petted_today=true 说明今天已摸过无需重复，雨天宠物多在室内不必专门去找。\n"
@@ -441,16 +445,20 @@ class ControlPlanningMixin:
             "state.errors 非空表示上一轮出现真实错误（WT 拒收/执行失败/LLM 失败），必须针对它调整计划，"
             "不要假装没发生。\n"
             "专项服务（仅在常规 WT 动作不覆盖且你主动决定时使用）：goal_type=\"capability\"，params={\"capability\":...}：\n"
-            "  制作/料理/进食/取物：craft(recipe,count?)、cook(recipe,count?)、eat(item)、take_items(items)；\n"
+            "  制作/料理/进食/存取箱：craft(recipe,count?)、cook(recipe,count?)、eat(item)、take_items(items?)、store_items(items?)、tidy_backpack；"
+            "state.chests 显示农场/小屋各箱子已存物品，存进去的东西随时可用 take_items(items=物品名或列表，留空/\"all\"取全部) 自动跨图取出。\n"
             "  建设/养殖/升级：build(building)、upgrade_house、upgrade_tool(tool?)、buy_animal(animal)、care_animals(仅鸡舍/畜棚动物，不含猫狗宠物)、place_item(item)；\n"
             "  社交/收集/城镇：give_gift(npc,item)、gift_info(npc)、donate_museum、donate_bundles(check_only?)、crack_geodes(item?)、quest_board(accept?)、check_crab_pots；\n"
             "  出货/节日/设施：ship_items(items=[物品名,...])、ship_all、festival_action(action=enter|greet|start|leave|grange)、facility_batch(action)。\n"
             "  战斗：fight(radius?,max_seconds?)；矿洞里没在挖矿任务时被怪贴脸会先自动自卫，你也可以主动调它清怪。\n"
-            "  矿洞出洞：leave_mine。人在矿洞里要回地面时直接 capability=\"leave_mine\"，不要用 exploration/travel_to 在矿洞里原地打转。\n"
-            "  节日：普通节日进场用 festival_action(action=enter)；冬日夜市（冬 15–17 日 17:00 后）是可选的，"
+            "  矿洞出洞：leave_mine。只在 location 为 UndergroundMine* / MineShaft* 地下矿层时使用；Mine 是地面矿洞入口大厅，离开 Mine 直接用 capability=\"go_map\"（如 map=\"Farm\"）或正常规划别的地点。\n"
+            "  节日：普通节日（入场/打招呼/开始主活动/离场/展览柜）一律用 goal_type=\"capability\"、params={\"capability\":\"festival_action\",\"action\":\"enter|greet|start|leave|grange\"}，不要用 target_hint.kind=\"festival\" 走 WT；"
+            "是否有节日以 state.festival_info 为准，联机客机入场后可先 greet 打招呼再 start；冬日夜市（冬 15–17 日 17:00 后）是可选的，"
             "不是必须去。想去就 capability=\"go_map\"、params={\"map\":\"Beach\"}；已经在夜市时摊位用 "
             "area_exploration 逛，不要用 shop/festival 目标；不想逛就 go_map 离开或回农场，不要反复试同一个目标。\n"
-            "出货规则：ship_items(items=[...]) 只出货你列出的具体物品；ship_all 会把背包里所有非工具物品（含种子、食物、材料）全部放进出货箱，想保留种子/食物时请用 ship_items 指定要卖的物品。\n"
+            "出货与存箱分工：星露谷赚钱主要靠把收获的作物、采集物、鱼和多余矿产放进出货箱（ship_items）；箱子主要用于存放建材、种子、备用物品。"
+            "资金紧张或箱子囤满可售物品时，可先从 state.chests 用 take_items 取出再 ship_items 变现，不要刚取出来又存回箱子；传物品名只写纯名称（不带 x数量）。"
+            "ship_items(items=[...]) 只出货列出物品；ship_all 会出货背包全部非工具（含种子/食物），想保留种子/食物时请用 ship_items。\n"
             "农田状态：state.farm.thirsty 表示需要浇水的作物数，state.farm.ready 表示可收获数；是否浇水、什么时候浇由你结合天气与体力自行决定。\n"
             "睡觉规则：未到 20:00 且体力 > 40 时不要规划 home/sleep 步骤，除非用户明确要求。\n"
             "价格/材料没有现成数据时自己估、自己记在 notes；猜错就按游戏失败结果自己承担、自己改。\n"
@@ -464,8 +472,8 @@ class ControlPlanningMixin:
             "- 机器：{\"machine\":{}} 收产物；{\"machine\":{\"item\":\"铜矿石\"}} 给空机器放料。"
             "按 state.machines 的数量决定值不值得去。\n"
             "notes：你自己记的短记（价格猜测、升级结论等），可错；按之后的对话框/失败结果自己改，≤200字。\n"
-            "界面：Dialogue 的每一页原文/选项都必须先看 state.last_dialogue 和 dialogue_transcript；"
-            "无选项剧情也要由你决定继续，不许把对话当背景跳过。\n"
+            "界面：所有弹窗/对话/剧情由独立 UI 层自动处理，宏规划的 capability 里不存在 dialogue / skip_event / close_menu。"
+            "state.active_ui 为空时说明当前没有打开界面，last_dialogue/dialogue_transcript/last_ui 只是已看过的历史记录，不要规划去关闭或推进它们。\n"
             "硬约束：不写坐标；location_hint=unknown 可以；只能写 state 里真实存在的地名/人名/动物名；"
             "thought≤40字、mood≤4字、plan_steps≤3（最多5），intent_text≤20字；不要解释 JSON。"
         )
@@ -495,6 +503,8 @@ class ControlPlanningMixin:
             self._idle_until = time.time() + 15.0
             self.ledger.record_main_llm(approx_prompt, 0)
             self.active_step = None
+            # 重规划失败必须清空残余队列：避免前置失败后因 LLM 超时继续跳步执行依赖前置的后续动作
+            self.macro_queue.clear()
             _log("llm_error", error=f"{type(exc).__name__}: {exc}"[:240])
             return
         self.ledger.record_main_llm(approx_prompt, len(str(raw)) // 2)
@@ -513,12 +523,14 @@ class ControlPlanningMixin:
                 self.live_context.current_activity = "主 LLM 重写失败，保留现场"
                 self._idle_until = time.time() + 60.0
                 self.active_step = None
+                self.macro_queue.clear()
                 _log("llm_retry_error", error=f"{type(exc).__name__}: {exc}"[:240])
                 return
             self.ledger.record_main_llm(approx_prompt, len(str(raw2)) // 2)
             resp2, errors2 = parse_strict_macro_response(str(raw2), audit=self.audit,
                                                          context_tag="macro_plan_retry")
             if resp2 is not None:
+                self._commit_brief_chat(brief)
                 self._apply_macro(resp2)
                 return
             errors = errors2 or errors
@@ -526,9 +538,25 @@ class ControlPlanningMixin:
             self.last_error = f"主 LLM 输出不合规：{errors[:2]}"
             self.live_context.current_activity = "主 LLM 输出不合规，保留现场，不本地兜底"
             self.active_step = None
+            self.macro_queue.clear()
             _log("parse_error", errors=[str(e) for e in errors[:3]])
             return
+        self._commit_brief_chat(brief)
         self._apply_macro(resp)
+
+    def _commit_brief_chat(self, brief: Dict[str, Any]) -> None:
+        """仅在主 LLM 真正成功产出计划后提交本次未读聊天为已读，避免预算耗尽/超时吞消息。"""
+        mp_brief = (brief or {}).get("multiplayer") if isinstance(brief, dict) else None
+        if not isinstance(mp_brief, dict):
+            return
+        unread = list(((mp_brief.get("chat_inbox") or {}).get("unread")) or [])
+        if not unread:
+            return
+        day_key = str(getattr(self.live_context, "day_stamp", "") or brief.get("game_day") or "").split(" ")[0]
+        try:
+            get_mp_sync().commit_brief_chat(unread, day_stamp=day_key)
+        except Exception:  # noqa: BLE001
+            pass
 
     def _call_main_llm(self, messages: List[Dict[str, str]]) -> str:
         """唯一主 LLM 出口：45s 硬超时 + 空 content 显式报错（禁止静默重试掩盖）。"""
@@ -633,7 +661,11 @@ class ControlPlanningMixin:
         kind = str(getattr(self, "_current_step_kind", "") or "")
         # 小模型同一个失败会换措辞（喷壶/鱼竿/斧/refill_can/fish…）。若按完整 reason 做 key，
         # 每次换词都会重置 streak，形成 1~2 秒一次的重规划死循环；按“模式+kind”归并冷却。
-        key = f"{result.mode}:{kind or self._current_step_intent or reason_text}"[:200]
+        # 编造不存在的 capability（如 dialogue/skip_event）按全局统一归并，避免交替换名字绕过冷却。
+        if "未知/已删除的 capability" in reason_text or "未知的联机能力" in reason_text:
+            key = "unknown_capability"
+        else:
+            key = f"{result.mode}:{kind or self._current_step_intent or reason_text}"[:200]
         detail = f"{result.mode}:{reason_text}"[:200]
         self.live_context.current_activity = f"需要主 LLM 接管：{reason_text}"
         self.last_error = f"执行受阻：{detail}"[:500]
@@ -676,7 +708,7 @@ class ControlPlanningMixin:
         bans = getattr(self, "_kind_fail_until", None)
         if not isinstance(bans, dict):
             bans = self._kind_fail_until = {}
-        if kind and streak >= 2:
+        if kind and streak >= 2 and key != "unknown_capability":
             # 同类目标连续失败：给主 LLM 一个短期禁用提示，别一直重发同一种 target_hint.kind。
             bans[kind] = now + max(cooldown, 30.0)
         for k, until in list(bans.items()):
@@ -684,11 +716,18 @@ class ControlPlanningMixin:
                 bans.pop(k, None)
         banned = [k for k, until in bans.items() if float(until or 0.0) > now]
         if streak >= 2:
-            extra = (f"；近期不要再用 target_hint.kind={'、'.join(banned)}" if banned else "")
-            self._loop_guard_notice = (
-                f"警告：同类受阻已连续发生 {streak} 次（{short_key}）。严禁重复相同步骤{extra}，"
-                "请改用 capability（如 ship_items/ship_all/go_shop）或切换其他行动目标。"
-            )
+            if key == "unknown_capability":
+                self._loop_guard_notice = (
+                    f"警告：已连续 {streak} 次调用不存在的 capability。"
+                    "严禁编造提示词列表之外的 capability（如 dialogue/skip_event/close_menu）；"
+                    "弹窗/对话由独立 UI 层自动处理，请改用合法的常规目标或提示词里明确列出的 capability。"
+                )
+            else:
+                extra = (f"；近期不要再用 target_hint.kind={'、'.join(banned)}" if banned else "")
+                self._loop_guard_notice = (
+                    f"警告：同类受阻已连续发生 {streak} 次（{short_key}）。严禁重复相同步骤{extra}，"
+                    "请改用 capability（如 ship_items/ship_all/go_shop）或切换其他行动目标。"
+                )
         else:
             self._loop_guard_notice = ""
         if streak >= 4:

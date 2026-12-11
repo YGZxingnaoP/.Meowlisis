@@ -161,13 +161,21 @@ class GroundedWorldIndex:
 
         for tf in payload.get("terrain_features") or []:
             if str(tf.get("type") or "") == "Tree":
+                # growthStage == 0 是刚掉进土里的树种子，斧头砍不了（Mod 会报“空地”），跳过
+                if "growth" in tf:
+                    try:
+                        if int(tf.get("growth") or 0) <= 0:
+                            continue
+                    except (TypeError, ValueError):
+                        pass
                 trees.append({"x": int(tf.get("x") or 0), "y": int(tf.get("y") or 0)})
             elif str(tf.get("type") or "") == "Grass" and int(tf.get("weeds") or 0) > 0:
                 debris.append({"x": int(tf.get("x") or 0), "y": int(tf.get("y") or 0)})
         for obj in payload.get("objects") or []:
             name = str(obj.get("name") or "")
             tile = {"x": int(obj.get("x") or 0), "y": int(obj.get("y") or 0)}
-            if name == "Chest":
+            low = name.lower()
+            if "chest" in low and "gift" not in low:
                 chests.append(tile)
             elif name in MACHINE_NAMES:
                 machines.append(dict(tile, name=name))

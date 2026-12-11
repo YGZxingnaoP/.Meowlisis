@@ -144,11 +144,12 @@ class ExecutorBaseMixin:
         if cur_now.startswith(("UndergroundMine", "MineShaft")) and not dest_map.startswith(("UndergroundMine", "MineShaft")):
             from ..mine_task import MineTask
 
-            leave = MineTask(executor=self, world=self.world, rest=self.rest,
-                             target_floor=0, game_hours=0.1)._leave(ExecResult(mode="travel_leave"))
-            if not leave.ok:
+            leave_res = ExecResult(mode="travel_leave")
+            left = MineTask(executor=self, world=self.world, rest=self.rest,
+                            target_floor=0, game_hours=0.1)._leave(leave_res)
+            if not left:
                 result.needs_escalation = True
-                result.escalation_reason = f"在矿洞内无法离开，取消跨图：{leave.message[:160]}"
+                result.escalation_reason = f"在矿洞内无法离开，取消跨图：{leave_res.message[:160]}"
                 return False
         nav = getattr(self, "travel_md", None)
         if nav is None:

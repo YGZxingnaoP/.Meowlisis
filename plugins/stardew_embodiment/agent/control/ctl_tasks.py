@@ -208,10 +208,12 @@ class ControlTasksMixin:
     def _p0_interrupt(self, reason: str) -> None:
         """P0 保命打断：出矿、清队列、进入本地救援态。"""
         task = getattr(self, "task", None)
+        leave_fail_note = ""
         if task is not None and callable(getattr(task, "in_mine", None)) and task.in_mine():
-            leave_res = task._leave(ExecResult(mode="p0_leave"))
-            if not getattr(leave_res, "ok", False):
-                self._survival_notice = f"P0 出矿失败：{getattr(leave_res, 'message', '')[:120]}"
+            leave_res = ExecResult(mode="p0_leave")
+            left = task._leave(leave_res)
+            if not left:
+                leave_fail_note = f"（P0 出矿失败：{leave_res.message[:120]}）"
         self._cancel_task()
         if self.active_step:
             self.interrupted_task = {
@@ -238,7 +240,9 @@ class ControlTasksMixin:
                 max(1, int(self.live_context.max_health or 1)),
                 str(self.live_context.location or ""),
             )
-        self._survival_notice = f"{activity}；这是保命打断，不是正常行动。你当时是什么感受、怕不怕，自己写进 notes/日记。"
+        self._survival_notice = (
+            f"{activity}{leave_fail_note}；这是保命打断，不是正常行动。你当时是什么感受、怕不怕，自己写进 notes/日记。"
+        )
         self._p0_action = reason
         self.macro = None
         self.macro_queue.clear()
@@ -279,7 +283,7 @@ class ControlTasksMixin:
 
             task = MineTask(executor=self.executor, world=self.world, rest=self.rest,
                             target_floor=0, game_hours=0.1, progress=self._set_progress)
-            task._leave(res)
+            res.ok = bool(task._leave(res))
             self._refresh_snapshot(meta)
             if not res.ok:
                 self.last_error = f"P0 出矿失败：{res.message[:160]}"

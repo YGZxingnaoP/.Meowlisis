@@ -140,7 +140,9 @@ class ExecutorPlacesMixin:
         pos = (int(pl.get("tile_x") or 0), int(pl.get("tile_y") or 0))
         best = None
         for obj in payload.get("objects") or []:
-            if str(obj.get("name")) not in ("Chest", "Stone Chest", "Big Chest"):
+            nm = str(obj.get("name") or "")
+            low = nm.lower()
+            if "chest" not in low or "gift" in low:
                 continue
             tile = (int(obj.get("x") or 0), int(obj.get("y") or 0))
             d = abs(tile[0] - pos[0]) + abs(tile[1] - pos[1])

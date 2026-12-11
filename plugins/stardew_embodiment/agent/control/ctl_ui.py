@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import concurrent.futures
 import json
+import re
 import time
 from typing import Any, Dict, List
 
@@ -12,6 +13,27 @@ from .ctl_base import COMPLEX_UI_TOOLS, UI_TOOL_ALIASES
 
 UI_LLM_TIMEOUT_SEC = 45.0
 UI_DECISION_TIMEOUT_SEC = 15.0
+
+# C# DescribeMenu() 面向旧 MCP 工具的提示尾注：存入历史摘要时剥离，
+# 避免主宏规划 LLM 看到“用 dialogue 推进 / 用 skip_event 跳过 / 用 close_menu 关闭”后误把它们当 capability 调用。
+_UI_CMD_HINT_RE = re.compile(
+    r"正在播放剧情/节日事件(?:（可以用\s*skip_event\s*跳过）)?。剧情中出现对话时用\s*dialogue\s*推进。"
+    r"|（用\s*dialogue\s*不带参数继续/关闭对话）"
+    r"|选项（用\s*dialogue\s*并传\s*choice\s*序号回答）："
+    r"|（读完用\s*close_menu\s*关闭(?:，[^）]*)?）"
+    r"|如果不需要，用\s*close_menu\s*关闭。"
+    r"|可点击的元素（menu_click\s*传序号）："
+    r"|用\s*buy\s*购买、sell\s*出售、close_menu\s*离开。"
+    r"|不用点这里，直接用\s*crack_geodes\s*砸[^。\n]*；不砸就\s*close_menu。"
+    r"|：用\s*set_name\s*传一个名字"
+    r"|（用\s*choose_profession，left\s*或\s*right）"
+)
+
+
+def _clean_ui_history_text(raw: Any) -> str:
+    text = _UI_CMD_HINT_RE.sub("", str(raw or ""))
+    lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
+    return "\n".join(lines)
 
 class ControlUIMixin:
     def _handle_ui(self, menu: Dict[str, Any], meta: Dict[str, Any]) -> Dict[str, Any]:
@@ -28,7 +50,7 @@ class ControlUIMixin:
         seq = int(menu.get("menu_seq") or 0)
         self.live_context.current_activity = f"正在处理界面：{ui_type}"
         if ui_type == "Dialogue":
-            text = str(menu.get("text") or "")
+            text = _clean_ui_history_text(menu.get("text"))
             if text:
                 self._dialogue_transcript = list(getattr(self, "_dialogue_transcript", []))[-80:]
                 if not self._dialogue_transcript or self._dialogue_transcript[-1] != text:
@@ -36,7 +58,7 @@ class ControlUIMixin:
                 self._last_dialogue = text
         self._last_ui = {
             "type": ui_type,
-            "text": str(menu.get("text") or "")[:8000],
+            "text": _clean_ui_history_text(menu.get("text"))[:8000],
             "options": list(menu.get("options") or [])[:32],
             "last_actions": list(getattr(self, "_last_ui_actions", []))[-3:],
             "cleared": False,
@@ -60,6 +82,8 @@ class ControlUIMixin:
             ui_type = str(menu.get("type") or "")
             if not ui_type:
                 self._ui_seq_done = seq
+                if isinstance(self._last_ui, dict):
+                    self._last_ui["cleared"] = True
                 if not self.macro_queue:
                     self._ui_replan_reason = "对话读完后需要重新决策（内容已进 last_dialogue/transcript）"
                 return {"ui": "Dialogue", "closed": True, "transcript": transcript}
@@ -108,7 +132,7 @@ class ControlUIMixin:
         seen = set()
         cur = menu
         for _ in range(max(1, int(max_pages))):
-            text = str(cur.get("text") or "").strip()
+            text = _clean_ui_history_text(cur.get("text"))
             if text and text not in seen:
                 transcript.append(text)
                 seen.add(text)
@@ -122,7 +146,7 @@ class ControlUIMixin:
                 break
             if not ack.get("ok"):
                 break
-            result_text = str(ack.get("result") or "").strip()
+            result_text = _clean_ui_history_text(ack.get("result"))
             if result_text and result_text not in seen and not result_text.startswith(("已", "对话")):
                 transcript.append(result_text)
                 seen.add(result_text)
@@ -142,7 +166,7 @@ class ControlUIMixin:
         """界面卡住时：先把完整内容/上次动作记下来，再给 LLM 最后一次机会。"""
         self._last_ui = {
             "type": ui_type,
-            "text": str(menu.get("text") or "")[:4000],
+            "text": _clean_ui_history_text(menu.get("text"))[:4000],
             "options": list(menu.get("options") or [])[:32],
             "last_actions": list(getattr(self, "_last_ui_actions", []))[-3:],
             "cleared": False,
@@ -184,10 +208,10 @@ class ControlUIMixin:
         is_plain_letter = ui_type == "LetterViewerMenu" and not menu.get("options")
         if not (is_shipping or is_plain_level or is_plain_letter):
             return None
-        note = str(menu.get("text") or "").strip()
+        note = _clean_ui_history_text(menu.get("text"))
         letter = menu.get("letter") or {}
         if is_plain_letter and isinstance(letter, dict) and letter.get("body"):
-            note = str(letter.get("body") or "").strip()
+            note = _clean_ui_history_text(letter.get("body"))
         if note:
             self._last_dialogue = note[:2000]
             if self.memory is not None:
@@ -200,6 +224,8 @@ class ControlUIMixin:
             ack = self.rest.command("close_menu", {}, timeout=60.0)
         except StardewRestError as exc:
             return {"ui": ui_type, "auto_closed": False, "error": str(exc)}
+        if ack.get("ok") and isinstance(self._last_ui, dict):
+            self._last_ui["cleared"] = True
         self._ui_seq_done = seq
         self._ui_last_text = str(menu.get("text") or "")
         return {"ui": ui_type, "auto_closed": bool(ack.get("ok")),

@@ -1,13 +1,143 @@
 from __future__ import annotations
 
-from typing import Any, Dict, Optional
+import re
+from typing import Any, Dict, List, Optional, Tuple
 
+from ..control.ctl_ui import _clean_ui_history_text
 from ..rest_client import StardewRestClient
+from ..social.mp_sync import get_mp_sync
 from .economy import buy_animal
 from .exec_types import ExecResult, ProgressFn
 from .place import place_item
 from .shops import go_shop
 from .upgrades import _goto_action, upgrade_house, upgrade_tool
+
+
+def _strip_stack_suffix(label: str) -> str:
+    return re.sub(r"\s*[xX×*]\s*\d+$", "", str(label or "").strip())
+
+
+def _normalize_item_query(items: Any) -> str:
+    """兼容字符串或列表参数（如 ["木材x20", "防风草种子"]），剥离数量后缀并拼成 C# ItemFilter 逗号串。"""
+    if isinstance(items, (list, tuple)):
+        raw_parts = [str(x).strip() for x in items if str(x).strip()]
+    else:
+        raw_parts = [p.strip() for p in re.split(r"[,，、;；]+", str(items or "")) if p.strip()]
+    cleaned = [_strip_stack_suffix(p) for p in raw_parts]
+    cleaned = [p for p in cleaned if p]
+    return ",".join(dict.fromkeys(cleaned))
+
+
+def _chest_has_match(chest: Dict[str, Any], query: str) -> bool:
+    if not query or query.lower() in ("all", "全部"):
+        return bool(chest.get("items"))
+    tokens = [p.strip().lower() for p in re.split(r"[,，、;；]+", query) if p.strip()]
+    if not tokens:
+        return bool(chest.get("items"))
+    for raw_it in chest.get("items") or []:
+        nm = _strip_stack_suffix(str(raw_it)).lower()
+        if any(tok in nm for tok in tokens):
+            return True
+    return False
+
+
+def _chest_can_stack(chest: Dict[str, Any], query: str, meta: Dict[str, Any]) -> bool:
+    """满格箱子若已装有同类可堆叠物品，星露谷仍允许继续叠放（最高 999）。"""
+    chest_names = [
+        _strip_stack_suffix(str(raw_it)).lower()
+        for raw_it in (chest.get("items") or [])
+        if str(raw_it).strip()
+    ]
+    if not chest_names:
+        return False
+    if query and query.lower() not in ("all", "全部"):
+        tokens = [p.strip().lower() for p in re.split(r"[,，、;；]+", query) if p.strip()]
+        return any(any(tok in nm for nm in chest_names) for tok in tokens)
+    bag_names = [
+        str(i.get("name") or "").strip().lower()
+        for i in (meta.get("inventory") or [])
+        if not i.get("is_tool") and int(i.get("count") or 0) > 0 and i.get("name")
+    ]
+    if not bag_names:
+        return False
+    chest_set = set(chest_names)
+    return any(nm in chest_set for nm in bag_names)
+
+
+def _pick_chest_target(
+    executor, rest: StardewRestClient, items_query: str = "", for_take: bool = False,
+) -> Tuple[Optional[str], Optional[Tuple[int, int]], str]:
+    """跨当前图 / 农场 / 自己小屋 / 主居家定位最合适的箱子；取物优先找真装着目标物品的箱子。"""
+    meta = rest.state().get("meta") or {}
+    cur = str((meta.get("player") or {}).get("location") or "")
+    mp = get_mp_sync()
+    own_home = mp.home_map if (mp.active and mp.home_map) else "FarmHouse"
+    chests = [c for c in (meta.get("chests") or []) if isinstance(c, dict) and c.get("map")]
+
+    def _map_rank(m: str) -> int:
+        if m == cur:
+            return 0
+        if m == "Farm":
+            return 1
+        if m == own_home:
+            return 2
+        if m == "FarmHouse":
+            return 3
+        return 4
+
+    if chests:
+        chests.sort(key=lambda c: _map_rank(str(c.get("map") or "")))
+        if for_take:
+            matched = [c for c in chests if _chest_has_match(c, items_query)]
+            if matched:
+                c = matched[0]
+                return str(c["map"]), (int(c.get("x") or 0), int(c.get("y") or 0)), ""
+            summary = "；".join(
+                f"{c.get('map')}({c.get('x')},{c.get('y')}):{'、'.join((c.get('items') or [])[:8]) or '空'}"
+                for c in chests[:4]
+            )
+            want = items_query or "物品"
+            return None, None, f"所有箱子里都没有匹配「{want}」的物品（现有箱子：{summary}）"
+        space = [c for c in chests if int(c.get("used") or 0) < max(1, int(c.get("capacity") or 36))]
+        if space:
+            chosen = space[0]
+            return str(chosen["map"]), (int(chosen.get("x") or 0), int(chosen.get("y") or 0)), ""
+        stackable = [c for c in chests if _chest_can_stack(c, items_query, meta)]
+        if stackable:
+            chosen = stackable[0]
+            return str(chosen["map"]), (int(chosen.get("x") or 0), int(chosen.get("y") or 0)), ""
+        return None, None, "所有箱子都已满且没有可堆叠的同类物品，请先制作新箱子或改出货"
+
+    # 兼容旧版未上报 meta.chests 的环境/单测：回退逐图扫对象表
+    candidates: List[str] = []
+    for m in (cur, "Farm", own_home, "FarmHouse"):
+        if m and m not in candidates:
+            candidates.append(m)
+    for m in candidates:
+        tile = executor._find_chest(m)
+        if tile is not None:
+            return m, tile, ""
+    return None, None, "当前地图、农场和小屋里都没有找到箱子"
+
+
+def _walk_adjacent_to_tile(executor, map_name: str, tile: Tuple[int, int],
+                           res: ExecResult, progress: Optional[ProgressFn]) -> bool:
+    me = executor._pos(executor._meta())
+    if abs(me[0] - tile[0]) + abs(me[1] - tile[1]) <= 1 and me != tile:
+        return True
+    stands_fn = getattr(executor, "_adjacent_stands", None)
+    if callable(stands_fn):
+        stands = list(stands_fn(map_name, tile))
+    else:
+        one = executor._adjacent_stand(map_name, tile)
+        stands = [one] if one is not None else []
+    if not stands:
+        res.message = f"箱子 {tile} 周围没有可站立的相邻格"
+        return False
+    for stand in stands[:4]:
+        if executor._walk_to(stand, res, progress):
+            return True
+    return False
 
 
 def _fail(res: ExecResult, reason: str) -> ExecResult:
@@ -30,30 +160,84 @@ def _run(executor, mode: str, tool: str, args: Dict[str, Any], timeout: float = 
     return res
 
 
-def take_items(executor, rest: StardewRestClient, items: str = "",
+def take_items(executor, rest: StardewRestClient, items: Any = "",
                progress: Optional[ProgressFn] = None) -> ExecResult:
     res = ExecResult(mode="take_items", action="take_items")
+    query = _normalize_item_query(items)
+    chest_map, chest, err = _pick_chest_target(executor, rest, items_query=query, for_take=True)
+    if chest is None or not chest_map:
+        return _fail(res, err or "没有找到可取物的箱子")
     cur = executor._map(executor._meta())
-    chest = executor._find_chest(cur)
-    if chest is None and cur != "Farm":
-        if not executor._travel("Farm", res, progress):
-            return _fail(res, res.message or "去农场找箱子失败")
-        chest = executor._find_chest("Farm")
-    if chest is None:
-        return _fail(res, "当前地图和农场都没有找到箱子")
-    stand = executor._adjacent_stand(executor._map(executor._meta()), chest)
-    if stand and not executor._walk_to(stand, res, progress):
+    if chest_map != cur:
+        try:
+            moved_ok = executor._travel(chest_map, res, progress, exact_map=True)
+        except TypeError:
+            moved_ok = executor._travel(chest_map, res, progress)
+        if not moved_ok:
+            return _fail(res, res.message or f"前往 {chest_map} 找箱子失败")
+    if not _walk_adjacent_to_tile(executor, chest_map, chest, res, progress):
         return _fail(res, res.message or f"走不到箱子 {chest}")
     args: Dict[str, Any] = {"x": int(chest[0]), "y": int(chest[1])}
-    if items:
-        args["items"] = items
+    if query:
+        args["items"] = query
     return _run(executor, "take_items", "take_items", args, timeout=180.0)
+
+
+def store_items(executor, rest: StardewRestClient, items: Any = "",
+                progress: Optional[ProgressFn] = None) -> ExecResult:
+    res = ExecResult(mode="store_items", action="store_items")
+    query = _normalize_item_query(items)
+    chest_map, chest, err = _pick_chest_target(executor, rest, items_query=query, for_take=False)
+    if chest is None or not chest_map:
+        return _fail(res, err or "没有找到可存物的箱子")
+    cur = executor._map(executor._meta())
+    if chest_map != cur:
+        try:
+            moved_ok = executor._travel(chest_map, res, progress, exact_map=True)
+        except TypeError:
+            moved_ok = executor._travel(chest_map, res, progress)
+        if not moved_ok:
+            return _fail(res, res.message or f"前往 {chest_map} 找箱子失败")
+    if not _walk_adjacent_to_tile(executor, chest_map, chest, res, progress):
+        return _fail(res, res.message or f"走不到箱子 {chest}")
+    args: Dict[str, Any] = {"x": int(chest[0]), "y": int(chest[1])}
+    if query:
+        args["items"] = query
+    return _run(executor, "store_items", "store_items", args, timeout=180.0)
+
+
+def tidy_backpack(executor, rest: StardewRestClient,
+                  progress: Optional[ProgressFn] = None) -> ExecResult:
+    """一键把背包杂物整理进箱子（自动跨图找有空位的箱子）。"""
+    res = ExecResult(mode="tidy_backpack", action="tidy_backpack")
+    chest_map, chest, err = _pick_chest_target(executor, rest, items_query="", for_take=False)
+    if chest is None or not chest_map:
+        return _fail(res, err or "没有找到可用于整理背包的箱子")
+    cur = executor._map(executor._meta())
+    if chest_map != cur:
+        try:
+            moved_ok = executor._travel(chest_map, res, progress, exact_map=True)
+        except TypeError:
+            moved_ok = executor._travel(chest_map, res, progress)
+        if not moved_ok:
+            return _fail(res, res.message or f"前往 {chest_map} 找箱子失败")
+    if not _walk_adjacent_to_tile(executor, chest_map, chest, res, progress):
+        return _fail(res, res.message or f"走不到箱子 {chest}")
+    return _run(executor, "tidy_backpack", "tidy_backpack",
+                {"x": int(chest[0]), "y": int(chest[1])}, timeout=180.0)
 
 
 def craft_item(executor, recipe: str, count: int = 1) -> ExecResult:
     if not recipe:
         return _fail(ExecResult(mode="craft"), "craft 缺少 recipe")
-    return _run(executor, "craft", "craft", {"recipe": recipe, "count": max(1, int(count or 1))}, timeout=60.0)
+    res = _run(executor, "craft", "craft", {"recipe": recipe, "count": max(1, int(count or 1))}, timeout=60.0)
+    if not res.ok:
+        # 剥离 C# 面向旧 MCP 附带的冗长“背包满了处理顺序”提示，保留清爽的材料/配方原因
+        for attr in ("message", "escalation_reason"):
+            val = str(getattr(res, attr, "") or "")
+            if "背包满了的处理顺序" in val:
+                setattr(res, attr, val.split("背包满了的处理顺序", 1)[0].strip())
+    return res
 
 
 def cook_dish(executor, recipe: str = "", count: int = 1,
@@ -162,11 +346,12 @@ def ship_items(executor, rest: StardewRestClient, items: Any,
                progress: Optional[ProgressFn] = None) -> ExecResult:
     moved = ExecResult(mode="ship_items", action="ship_items")
     if isinstance(items, str):
-        raw = [p.strip() for p in items.replace("，", ",").replace("、", ",").replace("；", ",").split(",") if p.strip()]
+        raw = [_strip_stack_suffix(p) for p in items.replace("，", ",").replace("、", ",").replace("；", ",").split(",") if p.strip()]
     elif isinstance(items, (list, tuple)):
-        raw = [str(x).strip() for x in items if str(x).strip()]
+        raw = [_strip_stack_suffix(str(x)) for x in items if str(x).strip()]
     else:
         raw = []
+    raw = [r for r in raw if r]
     if not raw:
         return _fail(moved, "ship_items 缺少要出货的物品列表 items")
     if not executor._ensure_at_shipping_bin(moved, progress):
@@ -226,14 +411,43 @@ def ship_all(executor, rest: StardewRestClient, progress: Optional[ProgressFn] =
     return moved
 
 
-def festival_action(executor, action: str = "enter") -> ExecResult:
+def festival_action(executor, rest: Optional[StardewRestClient] = None,
+                    action: str = "enter", progress: Optional[ProgressFn] = None) -> ExecResult:
     act = str(action or "enter").strip().lower()
     if act not in ("enter", "greet", "start", "leave", "grange"):
         return _fail(ExecResult(mode="festival"), f"非法 festival action: {act!r}")
+    if act == "enter" and rest is not None:
+        try:
+            meta = rest.state().get("meta") or {}
+        except Exception:
+            meta = {}
+        game = meta.get("game") or {}
+        if not game.get("festival"):
+            info = game.get("festival_info") or {}
+            if isinstance(info, dict) and info.get("location"):
+                if info.get("open") is False:
+                    st = int(info.get("start") or 0)
+                    ed = int(info.get("end") or 0)
+                    return _fail(
+                        ExecResult(mode="festival", action="festival"),
+                        f"{info.get('name') or '节日'} 开放时间 {st // 100:02d}:{st % 100:02d}-{ed // 100:02d}:{ed % 100:02d}，当前未到入场时间",
+                    )
+                dest = str(info.get("location") or "")
+                cur = str((meta.get("player") or {}).get("location") or "")
+                if dest and cur != dest:
+                    moved = ExecResult(mode="festival", action="festival")
+                    ok = executor._travel(dest, moved, progress)
+                    try:
+                        after_meta = rest.state().get("meta") or {}
+                    except Exception:
+                        after_meta = {}
+                    after_loc = str((after_meta.get("player") or {}).get("location") or "")
+                    in_fest = bool((after_meta.get("game") or {}).get("festival")) or after_loc == "Temp"
+                    if not ok and not in_fest and after_loc != dest:
+                        return _fail(moved, moved.message or f"前往节日地图 {dest} 失败")
     res = _run(executor, "festival", "festival", {"action": act}, timeout=620.0)
-    if res.ok and act == "enter":
-        res.needs_escalation = True
-        res.escalation_reason = res.message or "已进入节日现场，由主 LLM 决定 greet/start/leave"
+    if res.message:
+        res.message = _clean_ui_history_text(res.message)[:500]
     return res
 
 
@@ -263,7 +477,11 @@ def run_service(cap: str, params: Dict[str, Any], executor, rest: StardewRestCli
     if c == "eat":
         return eat_food(executor, str(params.get("item") or ""))
     if c == "take_items":
-        return take_items(executor, rest, str(params.get("items") or ""), progress)
+        return take_items(executor, rest, params.get("items") or params.get("item") or "", progress)
+    if c == "store_items":
+        return store_items(executor, rest, params.get("items") or params.get("item") or "", progress)
+    if c == "tidy_backpack":
+        return tidy_backpack(executor, rest, progress)
     if c == "build":
         return build_structure(executor, rest, str(params.get("building") or ""), progress)
     if c == "upgrade_house":
@@ -297,7 +515,7 @@ def run_service(cap: str, params: Dict[str, Any], executor, rest: StardewRestCli
     if c == "ship_all":
         return ship_all(executor, rest, progress)
     if c in ("festival_action", "festival", "festival_join"):
-        return festival_action(executor, str(params.get("action") or "enter"))
+        return festival_action(executor, rest, str(params.get("action") or "enter"), progress)
     if c == "leave_mine":
         return _run(executor, "leave_mine", "leave_mine", {}, timeout=300.0)
     if c == "go_shop":

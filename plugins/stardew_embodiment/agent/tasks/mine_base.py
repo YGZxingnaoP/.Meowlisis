@@ -355,6 +355,7 @@ class MineTaskBase:
                 meta = self._meta()
                 map_name = self._map(meta)
                 if not self.level_of(map_name):
+                    result.ok = True
                     return True
         except StardewRestError:
             pass
@@ -377,6 +378,8 @@ class MineTaskBase:
         dead = time.time() + 15
         while time.time() < dead:
             if not self.level_of(self._map()):
+                result.ok = True
                 return True
             time.sleep(0.5)
+        result.ok = False
         return False

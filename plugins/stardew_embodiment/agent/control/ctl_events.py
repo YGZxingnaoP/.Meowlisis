@@ -145,6 +145,10 @@ class ControlEventsMixin:
         self._dialogue_transcript = []
         self._last_ui = {}
         self._last_ui_actions = []
+        mp = getattr(self, "mp", None)
+        reset_chat = getattr(mp, "reset_daily_chat", None)
+        if callable(reset_chat):
+            reset_chat()
 
     def _emit_moment(self, moment: Dict[str, Any]) -> None:
         if self.memory is not None and getattr(self.memory, "_day_stamp", ""):

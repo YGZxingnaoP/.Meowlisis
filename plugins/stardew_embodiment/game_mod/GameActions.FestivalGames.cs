@@ -74,7 +74,7 @@ namespace StardewEmbodiment
             {
                 for (int attempt = 0; attempt < 2 && Player.dancePartner.Value == null; attempt++)
                 {
-                    foreach (var s in GoAdjacent(npc.TilePoint, o))
+                    foreach (var s in GoAdjacentFestival(npc.TilePoint, o))
                         yield return s;
                     if (!o.Ok)
                     {
@@ -106,7 +106,7 @@ namespace StardewEmbodiment
                 yield break;
             var target = ev.actors.FirstOrDefault(a => a.Name == who.Name) ?? who;
             var o = new Outcome();
-            foreach (var s in GoAdjacent(target.TilePoint, o))
+            foreach (var s in GoAdjacentFestival(target.TilePoint, o))
                 yield return s;
             if (!o.Ok)
             {
@@ -150,6 +150,7 @@ namespace StardewEmbodiment
         private IEnumerable<object> EggHunt(Event ev, List<string> notes)
         {
             var o = new Outcome();
+            var skipped = new HashSet<Point>();
             int start = Player.festivalScore;
             for (int guard = 0; guard < 60 && ev.festivalTimer > 0 && ev.playerControlSequence; guard++)
             {
@@ -157,18 +158,18 @@ namespace StardewEmbodiment
                 var egg = ev.festivalProps
                     .Select(p => reflection.GetField<Rectangle>(p, "boundingRect").GetValue())
                     .Select(r => new Point(r.X / 64, r.Y / 64))
+                    .Where(p => !skipped.Contains(p))
                     .OrderBy(p => Util.Manhattan(p, me))
                     .Cast<Point?>()
                     .FirstOrDefault();
                 if (egg is not Point tile)
                     break;
-                foreach (var s in GoAdjacent(tile, o))
+                foreach (var s in GoAdjacentFestival(tile, o))
                     yield return s;
                 if (!o.Ok)
                 {
                     o.Succeed();
-                    // 走不过去的彩蛋先从列表里拿掉，免得卡在它上面
-                    ev.festivalProps.RemoveAll(p => p.isColliding(new Rectangle(tile.X * 64, tile.Y * 64, 64, 64)));
+                    skipped.Add(tile);
                     continue;
                 }
                 Face(tile);
@@ -321,7 +322,7 @@ namespace StardewEmbodiment
             if (lewis == null)
                 yield break;
             var go = new Outcome();
-            foreach (var s in GoAdjacent(lewis.TilePoint, go))
+            foreach (var s in GoAdjacentFestival(lewis.TilePoint, go))
                 yield return s;
             if (!go.Ok)
             {
@@ -348,7 +349,7 @@ namespace StardewEmbodiment
             // 再和他说话领奖（星星币加在 festivalScore 上）
             int before = Player.festivalScore;
             lewis = ev.getActorByName("Lewis");
-            foreach (var s in GoAdjacent(lewis.TilePoint, go))
+            foreach (var s in GoAdjacentFestival(lewis.TilePoint, go))
                 yield return s;
             Face(lewis.TilePoint);
             Loc.checkAction(new xLocation(lewis.TilePoint.X, lewis.TilePoint.Y), Game1.viewport, Player);
@@ -391,7 +392,7 @@ namespace StardewEmbodiment
                 yield break;
             }
             var o = new Outcome();
-            foreach (var s in GoAdjacent(tile, o))
+            foreach (var s in GoAdjacentFestival(tile, o))
                 yield return s;
             if (!o.Ok)
             {

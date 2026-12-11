@@ -15,7 +15,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional
 from urllib.parse import urlsplit
 
-MAIN_LLM_TIMEOUT_SEC = 30.0
+MAIN_LLM_TIMEOUT_SEC = 45.0
 UI_DECISION_TIMEOUT_SEC = 15.0
 
 try:
@@ -73,21 +73,111 @@ class StardewControlTool(TriggerTool):
     channels = (CHANNEL_MAIN, CHANNEL_QQ)
 
     # 明确说“去玩星露谷”时不再赌主 LLM 会不会调工具，先本地启动；
-    # 仍返回 False，让主链路继续正常回复，不会吞掉用户消息。
+    # 游玩中收到明确停止或具体游玩建议/纠偏时同样旁路直达控制器（主聊天 LLM 在 merged 非思考模式
+    # 下常只口头答应不发 tool_call），仍返回 False 让主链路正常回复，不吞用户消息。
     _START_PHRASES = (
         "去玩会儿星露谷", "去玩星露谷", "玩会儿星露谷", "开始玩星露谷",
         "打开星露谷", "接着玩星露谷", "继续玩星露谷", "去星露谷玩",
     )
+    _STOP_PHRASES = (
+        "别玩星露谷", "不玩星露谷", "不要玩星露谷", "停止玩星露谷", "关掉星露谷",
+        "退出星露谷", "暂停星露谷", "停下星露谷",
+    )
+    _STRONG_GAME_WORDS = (
+        "星露谷", "农场", "种地", "种田", "浇水", "犁地", "耕地", "收获", "收菜",
+        "种子", "作物", "防风草", "土豆", "花椰菜", "草莓", "挖矿", "下矿", "矿洞",
+        "矿石", "铜矿", "钓鱼", "鱼竿", "出货", "出出货", "发货", "发货箱", "出货箱",
+        "箱子", "背包", "砍树", "木材", "杂草", "皮埃尔", "彩蛋节", "花舞节",
+        "摸猫", "水壶", "喷壶", "锄头", "斧头", "十字镐", "破产", "毁档", "存档",
+    )
+    _WEAK_GAME_WORDS = (
+        "商店", "睡觉", "回屋", "回家", "宠物", "木头", "石头", "节日", "彩蛋", "钱", "亏",
+    )
+    _DIRECTIVE_WORDS = (
+        "别", "不要", "不许", "求你", "停", "先", "快", "多", "记得", "赶紧",
+        "换成", "改", "把", "给", "取", "拿", "存", "卖", "买",
+        "去浇", "浇水", "浇地", "浇透", "去种", "种下", "种上", "补种", "种点",
+        "去收", "收一下", "收菜", "出货", "出出货", "看看", "去翻", "翻翻", "清",
+    )
+    _STRONG_IMPERATIVE_WORDS = (
+        "别", "不要", "不许", "求你", "停下", "快", "多", "记得", "赶紧",
+        "出货", "出出货", "浇水", "看看", "去翻",
+    )
+    _PRAISE_PHRASES = (
+        "真厉害", "好厉害", "这么强", "太强了", "真棒", "太棒了", "小能手", "摸摸头", "不愧是",
+    )
+    _ADDRESSED_IMPERATIVES = (
+        "你别", "别再", "别买", "别卖", "别存", "别挖", "别去", "不要", "不许", "求你",
+        "快去", "赶紧", "先去", "多出", "去出货", "去卖", "去买", "去睡", "去箱子",
+        "去农场", "换钱", "卖掉", "卖出去",
+    )
+    _PURE_QUERY_PATTERNS = (
+        "你在干嘛", "在干什么", "要去干嘛", "多少钱", "剩多少", "干嘛呢",
+        "忙什么", "忙啥", "怎么样", "能从", "怎么还在", "为啥", "为什么",
+    )
+    _NON_IMPERATIVE_BIE = ("别人", "别的", "特别", "区别", "分别", "告别", "别处", "别样")
+    _SELF_NARRATIVE_PREFIXES = ("我先", "我要", "我准备", "我刚", "我去", "今天我", "刚才我")
+
+    @classmethod
+    def _is_stop_request(cls, compact: str) -> bool:
+        if any(p in compact for p in cls._STOP_PHRASES):
+            return True
+        has_stop = any(w in compact for w in ("先停下", "停下来", "别玩了", "停止游玩", "暂停游戏"))
+        has_ctx = any(w in compact for w in ("星露谷", "毁档", "存档", "游戏"))
+        return has_stop and has_ctx
+
+    @classmethod
+    def _is_gameplay_suggestion(cls, raw_text: str) -> bool:
+        text = str(raw_text or "").strip()
+        if not text or len(text) > 160:
+            return False
+        if PLUGIN.controller._is_praise_or_ack(text):
+            return False
+        compact = "".join(text.split())
+        # 剥离“别人/特别/区别…”避免把非否定词误认成祈使“别”
+        clean_for_dir = compact
+        for word in cls._NON_IMPERATIVE_BIE:
+            clean_for_dir = clean_for_dir.replace(word, "")
+        # 长句纯夸奖（如“这么强，喵呜还当上种地小能手了，真厉害，摸摸头”）不含强祈使词时不打断任务
+        if (any(p in compact for p in cls._PRAISE_PHRASES)
+                and not any(w in clean_for_dir for w in cls._STRONG_IMPERATIVE_WORDS)):
+            return False
+        has_strong_game = any(w in compact for w in cls._STRONG_GAME_WORDS)
+        has_weak_game = any(w in compact for w in cls._WEAK_GAME_WORDS)
+        if not (has_strong_game or has_weak_game):
+            return False
+        # 日常自述（如“我先回家睡觉了”“我刚买了杯奶茶花了不少钱”）不误伤后台游戏
+        if (not has_strong_game
+                and compact.startswith(cls._SELF_NARRATIVE_PREFIXES)
+                and not any(w in compact for w in ("你", "喵呜"))):
+            return False
+        if not has_strong_game and not any(w in clean_for_dir for w in cls._ADDRESSED_IMPERATIVES):
+            return False
+        if not any(w in clean_for_dir for w in cls._DIRECTIVE_WORDS):
+            return False
+        is_query = any(q in compact for q in cls._PURE_QUERY_PATTERNS)
+        if is_query and not any(w in clean_for_dir for w in cls._STRONG_IMPERATIVE_WORDS):
+            return False
+        return True
 
     def route_text(self, text: str, meowid: str = "", channel: str = CHANNEL_MAIN) -> bool:
         if channel not in self.channels:
             return False
-        compact = "".join(str(text or "").split())
+        raw = str(text or "").strip()
+        compact = "".join(raw.split())
+        if not compact:
+            return False
+        if PLUGIN.controller.playing:
+            if self._is_stop_request(compact):
+                try:
+                    PLUGIN._runtime_log("route_stop", text=raw[:120])
+                    PLUGIN.stop_playing()
+                except Exception as exc:  # noqa: BLE001 - 停止失败不能吞消息
+                    PLUGIN.startup_error = f"关键词停止异常：{type(exc).__name__}: {exc}"
+            return False
         if not any(p in compact for p in self._START_PHRASES):
             return False
         if any(w in compact for w in ("别玩", "不玩", "不用", "先不", "停止")):
-            return False
-        if PLUGIN.controller.playing:
             return False
         try:
             info = PLUGIN.start_playing()
@@ -549,10 +639,22 @@ class Plugin(ToolboxPlugin):
             self._runtime_log("mp_sync", elapsed=round(time.time() - started, 3),
                               ok=False, force=True, errors=[self.mp_sync_error[:240]])
 
-    def push_user_suggestion(self, text: str) -> None:
-        self._runtime_log("user_suggestion", text=str(text or "")[:120],
+    def push_user_suggestion(self, text: str, source: str = "tool") -> None:
+        clean = str(text or "").strip()
+        if not clean:
+            return
+        now = time.time()
+        last_ts = float(getattr(self, "_last_suggestion_ts", 0.0) or 0.0)
+        last_src = str(getattr(self, "_last_suggestion_src", "") or "")
+        # route_text 已旁路送达，紧接着主聊天 LLM 若又补调一次 tool，8 秒内去重避免重复打断重规划
+        if source == "tool" and last_src == "route_text" and (now - last_ts) < 8.0:
+            self._runtime_log("user_suggestion_dedup", text=clean[:120], source=source)
+            return
+        self._last_suggestion_ts = now
+        self._last_suggestion_src = source
+        self._runtime_log("user_suggestion", text=clean[:120], source=source,
                           playing=bool(self.controller.playing))
-        self.controller.push_user_suggestion(text)
+        self.controller.push_user_suggestion(clean)
 
     def prompt_hint(self) -> str:
         """向主链路注入游戏状态提示。"""
@@ -563,9 +665,10 @@ class Plugin(ToolboxPlugin):
             )
         base = (
             "- 星露谷插件（后台游玩中）：后台游戏线程看不到普通聊天回复。\n"
-            "  · 只要用户提出任何游玩建议、提醒、纠偏或新目标（如“去浇水”、“别犁地”、“出货”、“去挖矿”、“停下来”），"
-            "必须调用 stardew_embodiment_control(action='suggest', suggestion='用户具体要求')（要求停止则 action='stop'），"
-            "绝不能只口头答应不调工具；\n"
+            "  · 自述、闲聊、提问、语气不明确的内容不要当命令，也不要为了迎合而改计划；正常回复或忽略即可。\n"
+            "  · 用户的话大多可能是自己做别的事情的时候来找你聊天，和游戏无关，不用干涉游戏计划。\n"
+            "  · 若和游戏有关，用户的话只是参考/建议，不是命令；你自己有主见。只有明确、具体、可执行的游玩建议/纠偏"
+            "才调用 stardew_embodiment_control(action='suggest', suggestion='...')；要求停止则 action='stop'。\n"
             "  · 用户仅问在干嘛/心情/近况时直接参考下方状态回答；聊无关日常话题时请忽略下方游戏状态。"
         )
         hint = self.controller.live_context.render_prompt_hint(mode="background")

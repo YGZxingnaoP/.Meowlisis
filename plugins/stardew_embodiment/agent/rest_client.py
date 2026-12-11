@@ -71,7 +71,17 @@ class StardewRestClient:
         return self.get("/ping", timeout=3.0)
 
     def state(self) -> Dict[str, Any]:
-        return self.get("/state", timeout=10.0)
+        last_exc: Optional[Exception] = None
+        for attempt in range(3):
+            try:
+                return self.get("/state", timeout=10.0)
+            except StardewRestError as exc:
+                # 切图/出矿洞瞬间 Game1.currentLocation 可能短暂为空导致 Mod /state 返回瞬时 500，短等重试
+                if "HTTP 500" not in str(exc) or attempt >= 2:
+                    raise
+                last_exc = exc
+                time.sleep(0.35 * (attempt + 1))
+        raise last_exc  # pragma: no cover
 
     def events(self) -> List[Dict[str, Any]]:
         raw = self.get("/events", timeout=10.0)

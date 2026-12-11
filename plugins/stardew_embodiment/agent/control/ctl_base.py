@@ -361,7 +361,18 @@ class ControlBaseMixin:
         text = str(text or "")
         if not sticky or not text:
             return False
-        for kw in ("潘妮", "Penny", "杂货店", "种子", "农场", "钓", "矿洞", "睡", "回家", "鸡", "牛"):
+        # 同义语义组：比如“出出货”与“出货/卖/发货”匹配，做完后及时清掉粘性目标
+        groups = (
+            ("出货", "出出货", "发货", "卖"),
+            ("浇水", "浇灌", "浇地"),
+            ("矿洞", "挖矿", "下矿"),
+            ("箱子", "宝箱", "存箱", "取货", "取出"),
+            ("睡觉", "睡", "回屋", "回家"),
+        )
+        for grp in groups:
+            if any(k in sticky for k in grp) and any(k in text for k in grp):
+                return True
+        for kw in ("潘妮", "Penny", "杂货店", "种子", "农场", "钓", "鸡", "牛", "砍树", "作物"):
             if kw in sticky and kw in text:
                 return True
         return sticky[:4] in text

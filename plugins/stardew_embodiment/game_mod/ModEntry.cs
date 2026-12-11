@@ -131,6 +131,7 @@ namespace StardewEmbodiment
             {
                 Exits.ClearCache();
                 Session.OnDayStarted();
+                GameActions.OnNewDayChat();
                 Api?.PushEvent("DayStarted", new JsonObject
                 {
                     ["day"] = Game1.dayOfMonth,
