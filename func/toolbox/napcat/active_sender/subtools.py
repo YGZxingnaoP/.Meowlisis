@@ -50,9 +50,10 @@ def resolve_group(value) -> Tuple[Optional[str], str]:
     return TBGetGroupList().resolve_id(value)
 
 
-def find_friend(query) -> Tuple[Optional[str], str, list]:
-    """好友搜索：拉全量好友列表 → 归一化/拼音/相似度排序 → 命中或给候选
-    返回 (user_id 或 None, 失败原因, 候选 [(分数, 名字)])。
+def find_friend_row(query) -> Tuple[Optional[dict], str, list]:
+    """好友搜索：返回命中的好友行（含 user_id/nickname/remark）或 None。
+
+    拉全量好友列表 → 归一化/拼音/相似度排序 → 命中或给候选。
     多个都像、只有错字级相似时不会自己挑一个发，交给追问确认。
     """
     from func.toolbox.napcat.active_sender.get_friendlist import TBGetFriendList
@@ -60,7 +61,7 @@ def find_friend(query) -> Tuple[Optional[str], str, list]:
     if not raw:
         return None, "还不知道这条消息要发给谁", []
     if raw.isdigit():
-        return raw, "", []
+        return {"user_id": raw, "nickname": "", "remark": ""}, "", []
     fl = TBGetFriendList()
     rows = fl.get()
     if not rows:
@@ -73,20 +74,29 @@ def find_friend(query) -> Tuple[Optional[str], str, list]:
 
     item, candidates = pick(raw, rows, _name)
     if item is not None:
-        return str(item.get("user_id") or ""), "", candidates
+        return item, "", candidates
     return None, f"好友里没有能确定是「{raw}」的人", candidates
 
 
-def find_group(query) -> Tuple[Optional[str], str, list]:
-    """群搜索：拉全量群列表 → 归一化/拼音/相似度排序 → 命中或给候选
-    返回 (group_id 或 None, 失败原因, 候选 [(分数, 名字)])。
+def find_friend(query) -> Tuple[Optional[str], str, list]:
+    """好友搜索：返回 (user_id 或 None, 失败原因, 候选 [(分数, 名字)])"""
+    row, why, candidates = find_friend_row(query)
+    if row is not None:
+        return str(row.get("user_id") or ""), "", candidates
+    return None, why, candidates
+
+
+def find_group_row(query) -> Tuple[Optional[dict], str, list]:
+    """群搜索：返回命中的群行（含 group_id/group_name）或 None。
+
+    拉全量群列表 → 归一化/拼音/相似度排序 → 命中或给候选。
     """
     from func.toolbox.napcat.active_sender.get_grouplist import TBGetGroupList
     raw = str(query or "").strip()
     if not raw:
         return None, "还不知道这条消息要发到哪个群", []
     if raw.isdigit():
-        return raw, "", []
+        return {"group_id": raw, "group_name": ""}, "", []
     gl = TBGetGroupList()
     rows = gl.get()
     if not rows:
@@ -94,8 +104,16 @@ def find_group(query) -> Tuple[Optional[str], str, list]:
     from func.toolbox.napcat.active_sender.target_search import pick
     item, candidates = pick(raw, rows, lambda row: str(row.get("group_name") or ""))
     if item is not None:
-        return str(item.get("group_id") or ""), "", candidates
+        return item, "", candidates
     return None, f"群列表里没有能确定是「{raw}」的群", candidates
+
+
+def find_group(query) -> Tuple[Optional[str], str, list]:
+    """群搜索：返回 (group_id 或 None, 失败原因, 候选 [(分数, 名字)])"""
+    row, why, candidates = find_group_row(query)
+    if row is not None:
+        return str(row.get("group_id") or ""), "", candidates
+    return None, why, candidates
 
 
 def find_member(group_id, name) -> Optional[dict]:
@@ -163,6 +181,7 @@ DRAFT_HINT = """【当前任务：替「{speaker}」发一条 QQ 消息，先把
 - 可以换词、换句式、加你自己的口头习惯；意思不变，字面必须是你自己的。
 - 正例：{speaker}说「跟小王说生日快乐」→ 发「小王，今天你生日吧？我可记着呢，生日快乐喵。」
 - 反例：{speaker}说「跟小王说生日快乐」→ 直接发「生日快乐」或「跟小王说生日快乐」都不行。
+- 例外：{speaker}明确给了要原样发送的原话（引号里的内容、冒号后的一句、或「把这句话发给他」）时，原样使用，不要改写。
 - 人物指代必须分清：{speaker}原话里的「我」= {speaker}本人，「你」= 你（角色），「他/她/某人」= 收信人。
 - 替{speaker}传话时，{speaker}说的「我」要改成「{speaker}」或「他/她」，不能变成你自己：
   错：{speaker}说「跟他说我明天可能晚点到」→ 发「我明天可能晚点到」（变成你自己迟到）

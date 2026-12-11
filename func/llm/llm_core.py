@@ -333,8 +333,13 @@ class LLmCore:
                 self.log.info(f"[{traceid}] 本地规则硬触发命中 {name or '插件会话'}")
                 if name:
                     # 走 hard_trigger：先进触发态，角色可拒绝（拒绝台词已 TTS 播报）
+                    # 显式把本通道最近几轮带进工具上下文：硬触发在后台线程里
+                    # 拿不到 MessageBuilder 的内存缓存，不带的话拟稿只能看 json 旧消息。
+                    recent = None if is_danmaku else self.message_builder.history
+                    ctx = tb.tool_context(prompt, uid, recent,
+                                          scope="danmaku" if is_danmaku else "main")
                     Thread(target=tb.hard_trigger,
-                           args=(name, arguments, uid, prompt), daemon=True).start()
+                           args=(name, arguments, uid, prompt, ctx), daemon=True).start()
                 if is_danmaku:
                     if not assistant_only:
                         ShortMemory().save({"role": "user", "content": prompt, "type": short_type},

@@ -167,9 +167,12 @@ class DirectorResponder:
                 name, arguments = plan
                 if name:
                     # 走 hard_trigger：先进触发态，角色可拒绝（拒绝台词已 TTS 播报）
+                    # 把导演内存里的最近几轮显式带进工具上下文，供拟稿使用。
+                    ctx = self.toolbox.tool_context(
+                        user_text, uid, self.builder.history, scope="main")
                     threading.Thread(
                         target=self.toolbox.hard_trigger,
-                        args=(name, arguments, uid, user_text),
+                        args=(name, arguments, uid, user_text, ctx),
                         daemon=True).start()
                 try:
                     self.builder.add_user_message(uid, user_text)

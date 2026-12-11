@@ -24,10 +24,12 @@ PLUGIN = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(PLUGIN))
 
 from agent.agent_controller import StardewAgentController  # noqa: E402
+from agent.config import StardewConfig  # noqa: E402
 from agent.executor_v2 import ExecResult  # noqa: E402
 from agent.farm_task import FarmTask  # noqa: E402
 from agent.game_clock import feasible_window, format_clock, minutes_left_today, parse_clock  # noqa: E402
 from agent.memory_manager import PluginMemoryManager  # noqa: E402
+from agent.social.mp_sync import MultiplayerSync  # noqa: E402
 from agent.mine_task import MineTask  # noqa: E402
 from agent.schemas_v2 import MacroPlanStep, MacroPlanResponse, TargetHint, WTOutputV2, DestinationSpec, ArrivalActionSpec  # noqa: E402
 from agent.world_data import WorldData  # noqa: E402
@@ -279,10 +281,36 @@ def test_ui() -> bool:
     return ok
 
 
+def test_wt_autostart_config() -> bool:
+    cfg = StardewConfig.from_dict({
+        "model": {"wt_auto_start": False, "wt_launch_command": "llama-server --port 8089",
+                  "wt_start_timeout_sec": 30},
+    })
+    ok = check("WT 自动启动配置可关闭", cfg.wt_auto_start is False)
+    ok &= check("WT 自定义启动命令读取", cfg.wt_launch_command == "llama-server --port 8089")
+    ok &= check("WT 启动超时读取", abs(cfg.wt_start_timeout_sec - 30) < 1e-6)
+    return ok
+
+
+def test_mp_self_filter() -> bool:
+    mp = MultiplayerSync()
+    mp._meta = {"players": [
+        {"name": "Me", "is_me": True, "map": "Farm"},
+        {"name": "Friend", "is_me": False, "map": "Town"},
+        {"name": "Host", "is_me": False, "is_host": True, "map": "FarmHouse"},
+    ]}
+    others = [p["name"] for p in mp.other_players()]
+    me = (mp.me() or {}).get("name")
+    ok = check("联机排除玩家自己", others == ["Friend", "Host"], str(others))
+    ok &= check("联机 me 仍是自己", me == "Me", str(me))
+    return ok
+
+
 def main() -> int:
     tests = [("契约", test_contract), ("游戏刻", test_clock), ("记忆", test_memory),
              ("农场数据", test_farm_data), ("MineTask", test_mine_task),
-             ("FarmTask", test_farm_task), ("界面", test_ui)]
+             ("FarmTask", test_farm_task), ("界面", test_ui),
+             ("WT 自动启动配置", test_wt_autostart_config), ("联机排除自己", test_mp_self_filter)]
     for name, fn in tests:
         try:
             fn()

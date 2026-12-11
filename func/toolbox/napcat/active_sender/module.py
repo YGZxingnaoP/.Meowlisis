@@ -6,6 +6,7 @@
 # subtools.py（内部子工具）完成，不注册到父级。解析不出来或有歧义时
 # 不猜、不瞎发，直接发起 excuse 向用户追问。
 
+import copy
 import re
 from typing import Dict, List, Optional, Tuple
 
@@ -19,6 +20,9 @@ QQ_PICK_PROMPT = (
     "- napcat_ask_bot：指挥群里的机器人（如幻梦）执行指令（今日老婆 / 打卡 / 运势…）。\n"
     "判断依据是真实目的：让群机器人做事就选 napcat_ask_bot，"
     "绝不要用 napcat_send 在群里发一句话代替；只是把内容发给某人/某群才选 napcat_send。"
+    "（napcat_send 的正文由系统根据上下文另行生成，你不要写正文；"
+    "napcat_ask_bot 的 command 照填。）拿不准发给谁时把 need_clarify 设为 true，"
+    "并在 clarify_question 里问用户。"
     "必须调用其中一个工具。"
 )
 
@@ -46,12 +50,18 @@ class TBNapcatActiveModule:
     """NapCat 主动发送模块入口：父级只暴露 napcat_send。
 
     执行顺序：
-    1) 内部子工具解析目标（群名→群号、昵称→QQ号、@名字→QQ号）→ 直发；
-       解析不出来 / 歧义 → excuse 追问，补一次再解析，仍不行就明确返回未发送；
-    2) 只有意图、没给内容 → 同样按不确定处理：让角色问一句要发什么，拿到后再发。
+    1) 先解析目标（群名→群号、昵称→QQ号、@名字→QQ号）：解析不出来 / 歧义 →
+       excuse 追问，补一次再解析，仍不行就明确返回未发送；
+    2) 再定内容：上层直传了 text/url/file_path 就直接用；只有意图（request）时，
+       用「已解析的目标 + 当前通道的短期记忆 + 角色人设」拟稿；
+    3) 发送。正文只由 _draft 生成，选择阶段不允许填 text。
     """
 
     TOOL_NAME = "napcat_send"
+
+    # 触发选择阶段只选工具/目标：正文必须由 _draft 统一生成，选择器
+    # 没有角色人设、短期记忆和目标信息，不能代写正文。
+    CHOICE_DROP_FIELDS = ("text",)
 
     # 命中「qq发消息」→ 必然触发；发消息还是指挥机器人，由角色在候选里选
     TRIGGER_RULES = (
@@ -137,6 +147,16 @@ class TBNapcatActiveModule:
             },
         }]
 
+    def build_choice_tools(self) -> List[Dict]:
+        """选择阶段 schema：去掉 text，正文只能由 _draft 生成"""
+        schemas = copy.deepcopy(self.build_tools())
+        for schema in schemas:
+            props = (schema.get("function", {}).get("parameters", {})
+                     .get("properties", {}))
+            for field in self.CHOICE_DROP_FIELDS:
+                props.pop(field, None)
+        return schemas
+
     # ==================== 父级分发 ====================
     def dispatch(self, name: str, arguments: Dict) -> str:
         if name != self.TOOL_NAME:
@@ -151,17 +171,18 @@ class TBNapcatActiveModule:
         text = str(args.get("text") or "")
         url = str(args.get("url") or "")
         file_path = str(args.get("file_path") or "")
-        request = str(args.get("request") or "")
+        # 原始用户消息优先：选择器可能只给一句转述，拟稿要用原话
+        request = str(self._context.get("text") or args.get("request") or "").strip()
 
         # 上层 AI 已判定信息不足 → 先向用户追问，补齐后再执行
         if bool(args.get("need_clarify")):
             question = str(args.get("clarify_question") or
                            "你想把这条消息发给谁？发什么内容呢？")
             answer = self._ask(question)
-            if not answer and not target:
-                return "未发送：没有拿到发送目标"
-            if answer and not target:
-                target = answer
+            if answer:
+                if not target:
+                    target = answer
+                request = self._join_request(request, answer)
 
         from func.toolbox.napcat.active_sender import subtools
         from func.toolbox.napcat.active_sender.sender import TBSender
@@ -169,20 +190,7 @@ class TBNapcatActiveModule:
         if err:
             return err
 
-        direct = subtools.direct_content(content_type, text, url, file_path)
-        if not (direct.get("text") or direct.get("url") or direct.get("file_path")):
-            # 只说了「发个消息」没给内容 → 先由角色自己拟稿；拟不出来才追问
-            drafted = self._draft(request, target_type, target, mention) if request else ""
-            if drafted:
-                self.log.info(f"[napcat_send] 角色拟稿: {drafted[:40]}")
-                direct = subtools.direct_content("text", drafted, "", "")
-            else:
-                hint = f"（{request}）" if request else ""
-                answer = self._ask(f"这条消息要发什么内容呀{hint}？给我一句话就行。")
-                if not answer:
-                    return "未发送：没有拿到要发送的内容"
-                direct = subtools.direct_content("text", answer, "", "")
-
+        # 先定目标：正文可能依赖收信人（昵称/备注/群名/@对象）
         resolved, why, ask, candidates = self._resolve(target_type, target, mention)
         if resolved is None:
             question = self._clarify_question(why, ask, target_type, candidates)
@@ -192,12 +200,63 @@ class TBNapcatActiveModule:
                     mention = answer
                 else:
                     target = answer
+                request = self._join_request(request, answer)
                 resolved, why, _ask, _cand = self._resolve(target_type, target, mention)
         if resolved is None:
             self.log.info(f"[napcat_send] 目标未确定，未发送：{why}")
             return f"未发送：{why}"
+        if not resolved.get("group_id"):
+            mention = ""          # @ 只对群聊生效
+
+        direct = subtools.direct_content(content_type, text, url, file_path)
+        if not (direct.get("text") or direct.get("url") or direct.get("file_path")):
+            # 明确要链接/文件/图片但缺地址/路径：先问，不要拿正文顶替
+            missing = self._missing_content(content_type)
+            if missing:
+                answer = self._ask(missing)
+                if not answer:
+                    return "未发送：没有拿到要发送的内容"
+                if str(content_type).strip().lower() == "link":
+                    url = answer
+                else:
+                    file_path = answer
+                direct = subtools.direct_content(content_type, "", url, file_path)
+            else:
+                # 只有意图 → 用已解析的目标 + 短期记忆 + 角色人设拟稿
+                drafted = self._draft(request, resolved, mention)
+                if drafted:
+                    self.log.info(f"[napcat_send] 角色拟稿: {drafted[:40]}")
+                    direct = subtools.direct_content("text", drafted, "", "")
+                else:
+                    hint = f"（{request}）" if request else ""
+                    answer = self._ask(f"这条消息要发什么内容呀{hint}？给我一句话就行。")
+                    if not answer:
+                        return "未发送：没有拿到要发送的内容"
+                    direct = subtools.direct_content("text", answer, "", "")
+
         send_type = target_type or ("group" if resolved.get("group_id") else "friend")
         return self._do_send(send_type, resolved, direct)
+
+    @staticmethod
+    def _join_request(request: str, answer: str) -> str:
+        """把追问得到的补充信息并回原需求，拟稿时能看到用户补的那一句"""
+        body = str(request or "").strip()
+        extra = str(answer or "").strip()
+        if not extra or extra in body:
+            return body
+        return f"{body}\n{extra}".strip() if body else extra
+
+    @staticmethod
+    def _missing_content(content_type: str) -> str:
+        """明确要发链接/文件/图片但没给地址时，返回要追问的问题"""
+        ct = str(content_type or "").strip().lower()
+        if ct == "link":
+            return "链接地址给我一下吧？"
+        if ct == "file":
+            return "要发的文件路径是什么？"
+        if ct == "image":
+            return "要发的图片路径是什么？"
+        return ""
 
     # ==================== 链路内部查找 ====================
     def _resolve(self, target_type: str, target: str, mention: str
@@ -215,21 +274,22 @@ class TBNapcatActiveModule:
         if str(target_type) not in ("friend", "group"):
             return self._resolve_any(target, mention)
         if str(target_type) == "group":
-            gid, why, candidates = subtools.find_group(target)
-            if not gid:
+            group, why, candidates = subtools.find_group_row(target)
+            if not group:
                 return None, why, "target", candidates
+            gid = str(group.get("group_id") or "")
             if mention:
                 row = subtools.find_member(gid, mention)
                 if not row:
                     members = subtools.member_names(gid, query=mention)
                     tail = f"（群里的人：{members}）" if members else ""
                     return None, f"群 {gid} 里没找到成员「{mention}」{tail}", "mention", []
-                return {"group_id": gid, "member": row}, "", "", candidates
-            return {"group_id": gid, "member": None}, "", "", candidates
-        uid, why, candidates = subtools.find_friend(target)
-        if not uid:
+                return {"group_id": gid, "group": group, "member": row}, "", "", candidates
+            return {"group_id": gid, "group": group, "member": None}, "", "", candidates
+        friend, why, candidates = subtools.find_friend_row(target)
+        if not friend:
             return None, why, "target", candidates
-        return {"user_id": uid}, "", "", candidates
+        return {"user_id": str(friend.get("user_id") or ""), "friend": friend}, "", "", candidates
 
     def _resolve_any(self, target: str, mention: str
                      ) -> Tuple[Optional[Dict], str, str, list]:
@@ -239,8 +299,10 @@ class TBNapcatActiveModule:
         不猜、不瞎发。
         """
         from func.toolbox.napcat.active_sender import subtools
-        gid, g_why, g_cand = subtools.find_group(target)
-        uid, f_why, f_cand = subtools.find_friend(target)
+        group, g_why, g_cand = subtools.find_group_row(target)
+        friend, f_why, f_cand = subtools.find_friend_row(target)
+        gid = str((group or {}).get("group_id") or "")
+        uid = str((friend or {}).get("user_id") or "")
         candidates = (g_cand + f_cand)[:6]
         if gid and (not uid or "群" in target):
             if mention:
@@ -249,10 +311,10 @@ class TBNapcatActiveModule:
                     members = subtools.member_names(gid, query=mention)
                     tail = f"（群里的人：{members}）" if members else ""
                     return None, f"群 {gid} 里没找到成员「{mention}」{tail}", "mention", []
-                return {"group_id": gid, "member": row}, "", "", candidates
-            return {"group_id": gid, "member": None}, "", "", candidates
+                return {"group_id": gid, "group": group, "member": row}, "", "", candidates
+            return {"group_id": gid, "group": group, "member": None}, "", "", candidates
         if uid and not gid:
-            return {"user_id": uid}, "", "", candidates
+            return {"user_id": uid, "friend": friend}, "", "", candidates
         if uid and gid:
             return None, f"「{target}」既像好友也像群，我不确定该发哪里", "target", candidates
         why = g_why if "群" in target else (f_why or g_why)
@@ -293,9 +355,8 @@ class TBNapcatActiveModule:
                 out.append({"role": role, "content": content})
         return out
 
-    def _draft(self, request: str, target_type: str, target: str,
-               mention: str) -> str:
-        """只有意图、没有现成内容时，由角色自己写出一条要发出去的正文"""
+    def _draft(self, request: str, resolved: Dict, mention: str = "") -> str:
+        """目标已确定、只有意图时，由角色自己写出一条要发出去的正文"""
         from func.toolbox.napcat.active_sender import subtools
         request = str(request or "").strip()
         if not request:
@@ -306,16 +367,11 @@ class TBNapcatActiveModule:
             return ""
         speaker = subtools.speaker_name(self._meowid)
         request_for_llm = self._shift_first_person(request, speaker)
-        target_desc = str(target or "").strip() or f"（还没定，先按{speaker}的意思写）"
+        target_desc = self._target_desc(resolved, mention)
+        mention_name = self._member_name(resolved) or mention
         extra = ""
-        if str(target_type) == "group":
-            target_desc = f"{target_desc}（群聊）"
-            if mention:
-                target_desc = f"{target_desc}，要 @ {mention}"
-                extra = f"\n（@{mention} 由系统单独 @ 出去，正文里不要再写 @{mention}）"
-        else:
-            if str(target_type) == "friend":
-                target_desc = f"{target_desc}（好友私聊）"
+        if mention_name:
+            extra = f"\n（@{mention_name} 由系统单独 @ 出去，正文里不要再写 @{mention_name}）"
         try:
             messages = [{"role": "system",
                          "content": subtools.draft_prompt(self._meowid, request_for_llm)}]
@@ -323,7 +379,9 @@ class TBNapcatActiveModule:
             messages.append({"role": "user", "content": (
                 f"发给谁：{target_desc}\n"
                 f"{speaker}的要求：{request_for_llm}\n"
-                f"请用你自己的话把{speaker}的意思重新组织一遍（不要照抄上面的要求），只输出消息正文。"
+                f"如果上面的要求里已经有明确要原样发送的原话（引号/冒号后的句子），就原样输出那句；"
+                f"否则用你自己的话把{speaker}的意思重新组织一遍（不要照抄要求），只输出消息正文。"
+                f"正文里不要出现「去qq发消息」「跟他说」这类指令词，只写你要对收信人说的话。"
                 f"注意：{speaker}原话里的「我」指{speaker}本人，不是你自己；替{speaker}传话时要用「{speaker}/他」当主语。{extra}"
             )})
             resp = llm.chat(messages)
@@ -337,21 +395,90 @@ class TBNapcatActiveModule:
         if text and speaker and speaker != "主人" and "主人" in text:
             text = text.replace("主人", speaker)
         # @ 由系统单独发出，正文开头自带的 @名字 去掉，避免重复 @
-        if text and mention:
-            text = re.sub(r"^@\s*" + re.escape(str(mention)) + r"[\s:：,，]*", "", text).strip()
+        if text and mention_name:
+            for name in {mention_name, str(mention or "")}:
+                if not name:
+                    continue
+                text = re.sub(r"^@\s*" + re.escape(name) + r"[\s:：,，]*", "", text).strip()
         return text
 
     @staticmethod
+    def _target_desc(resolved: Dict, mention: str = "") -> str:
+        """把已解析的目标转成拟稿能看懂的收信人描述"""
+        resolved = resolved or {}
+        gid = str(resolved.get("group_id") or "")
+        if gid:
+            group = resolved.get("group") or {}
+            name = str(group.get("group_name") or "").strip()
+            desc = f"群「{name}」（群号 {gid}）" if name else f"群（群号 {gid}）"
+            member = resolved.get("member") or {}
+            if member:
+                mname = str(member.get("card") or member.get("nickname")
+                            or member.get("user_id") or "").strip()
+                desc += f"，要 @ {mname}"
+            elif mention:
+                desc += f"，要 @ {mention}"
+            return desc
+        friend = resolved.get("friend") or {}
+        name = str(friend.get("remark") or friend.get("nickname") or "").strip()
+        uid = str(resolved.get("user_id") or "")
+        if name and uid:
+            return f"好友「{name}」（QQ {uid}）"
+        if uid:
+            return f"好友（QQ {uid}）"
+        return "好友"
+
+    @staticmethod
+    def _member_name(resolved: Dict) -> str:
+        """已解析的 @ 成员展示名（群名片优先，其次昵称，最后 QQ 号）"""
+        member = (resolved or {}).get("member") or {}
+        return str(member.get("card") or member.get("nickname")
+                   or member.get("user_id") or "").strip()
+
+    @staticmethod
     def _shift_first_person(text, speaker):
-        """把说话人原话里的第一人称换成名字，避免拟稿把“我”当成角色自己"""
+        """把说话人原话里的第一人称换成名字，避免拟稿把“我”当成角色自己。
+
+        引号里的原话不转换：那是「要原样发送的内容」，不是说话人的转述。
+        """
         s = str(text or "")
         speaker = str(speaker or "").strip()
         if not s or not speaker:
             return s
-        s = s.replace("我们", speaker + "们")
-        s = s.replace("我的", speaker + "的")
-        s = s.replace("我", speaker)
-        return s
+        pairs = {"「": "」", "『": "』", "“": "”", '"': '"'}
+        out, buf = [], []
+        quote = ""
+
+        def flush():
+            if not buf:
+                return
+            part = "".join(buf)
+            part = part.replace("我们", speaker + "们")
+            part = part.replace("我的", speaker + "的")
+            part = part.replace("我", speaker)
+            out.append(part)
+            buf.clear()
+
+        for idx, ch in enumerate(s):
+            if quote:
+                out.append(ch)
+                if ch == quote:
+                    quote = ""
+                continue
+            if ch == "：" or (ch == ":" and not re.match(r"[/\\\d]", s[idx + 1:idx + 2] or "")):
+                # 冒号后是用户给出的原话，按原样保留，不转换人称
+                # （排除 URL 的 :// 和时间 10:30）
+                flush()
+                out.append(s[idx:])
+                return "".join(out)
+            if ch in pairs:
+                flush()
+                quote = pairs[ch]
+                out.append(ch)
+                continue
+            buf.append(ch)
+        flush()
+        return "".join(out)
 
     @staticmethod
     def _clean_draft(text) -> str:
@@ -373,6 +500,11 @@ class TBNapcatActiveModule:
         target_id = str(group_id or user_id or "")
 
         if member and group_id and kind == "text":
+            # @ 由系统单独发出；正文开头自带的 @名字 去掉，避免重复 @
+            mname = str(member.get("card") or member.get("nickname")
+                        or member.get("user_id") or "").strip()
+            if text and mname:
+                text = re.sub(r"^@\s*" + re.escape(mname) + r"[\s:：,，]*", "", text).strip()
             return subtools.dispatch("send_qq_at", {
                 "group_id": group_id,
                 "user_id": str(member.get("user_id") or ""),

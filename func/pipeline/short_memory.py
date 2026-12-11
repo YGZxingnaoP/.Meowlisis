@@ -433,6 +433,23 @@ class ShortMemory:
                 result.append({"role": m["role"], "content": m["content"]})
         return result
 
+    def load_scoped(self, scope: str, limit: int = 30) -> list:
+        """按通道加载短期记忆，只返回 role/content（供工具拟稿等使用）。
+
+        通道号见文件头：main / qq_private:<QQ号> / qq_group:<群号> / danmaku / sys。
+        没有匹配记录时返回空列表，由调用方决定是否回退到全局 load()。
+        """
+        scope = str(scope or "")
+        if not scope:
+            return []
+        rows = []
+        for m in self._read():
+            if m.get("scope") != scope:
+                continue
+            if "role" in m and "content" in m:
+                rows.append({"role": m["role"], "content": m["content"]})
+        return rows[-limit:] if limit else rows
+
     def load_by_type(self, mem_types) -> list:
         """按 type 加载（保留 type，只取非空 user/assistant）。"""
         types = tuple(mem_types) if isinstance(mem_types, (list, tuple, set)) else (mem_types,)

@@ -272,12 +272,19 @@ class TBoxAnalysis:
             return None
         schemas = []
         for name in candidates:
+            tool = self._tools.get(name)
+            if tool is None:
+                continue
             try:
-                for schema in self._tools[name].build_tools():
-                    if schema.get("function", {}).get("name") == name:
-                        schemas.append(schema)
+                # 模块可提供「选择阶段」专用 schema：只选目标，不代写正文
+                build = getattr(tool, "build_choice_tools", None)
+                tool_schemas = build() if callable(build) else tool.build_tools()
             except Exception:
                 self.log.exception(f"读取工具定义失败: {name}")
+                tool_schemas = []
+            for schema in tool_schemas:
+                if schema.get("function", {}).get("name") == name:
+                    schemas.append(schema)
         if not schemas:
             return None
         system = str(rule.get("prompt") or "")
@@ -293,8 +300,17 @@ class TBoxAnalysis:
         llm = self._ensure_llm()
         if llm is None or not getattr(llm, "client", None):
             return None
-        messages = [{"role": "system", "content": system},
-                    {"role": "user", "content": str(text or "")}]
+        messages = [{"role": "system", "content": system}]
+        # 带最近几轮同通道对话：选择目标时至少能消解「她/人家」这类指代，
+        # 但正文不在这里生成（napcat_send 的选择 schema 已去掉 text）。
+        try:
+            from func.pipeline.short_memory import ShortMemory, current_scope
+            recent = ShortMemory().load_scoped(current_scope(), 6)
+            if recent:
+                messages.extend(recent)
+        except Exception:
+            self.log.exception("触发选择加载短期记忆失败")
+        messages.append({"role": "user", "content": str(text or "")})
         for tool_choice in ("required", "auto"):
             try:
                 resp = llm.chat(messages, tools=schemas, tool_choice=tool_choice,
@@ -310,6 +326,10 @@ class TBoxAnalysis:
                 if name not in candidates:
                     continue
                 args = self._parse_arguments(getattr(fn, "arguments", ""))
+                # 选择器只定目标；正文类字段一律丢弃，交给模块按上下文拟稿
+                tool = self._tools.get(name)
+                for field in getattr(tool, "CHOICE_DROP_FIELDS", ()) or ():
+                    args.pop(field, None)
                 self.log.info(f"触发选择: {name} {str(args)[:120]}")
                 return name, args
         return None
@@ -339,9 +359,14 @@ class TBoxAnalysis:
             self.log.info(f"父级 toolcalls 硬触发被角色拒绝 {name}: {(text or '')[:30]}")
             return refused
         if context is None:
+            # 默认按当前通道取短期记忆；没有通道记录再回退到全局尾部
+            from func.pipeline.short_memory import current_scope
+            scope = current_scope()
+            history = self._load_short_memory(self.TOOL_SHORT_MEMORY, scope=scope)
+            if not history:
+                history = self._load_short_memory(self.TOOL_SHORT_MEMORY)
             context = {"meowid": meowid, "text": text,
-                       "short_memory": self._load_short_memory(self.TOOL_SHORT_MEMORY),
-                       "system_prompt": ""}
+                       "short_memory": history, "system_prompt": ""}
         result = self.dispatch(name, arguments, meowid, context)
         self.log.info(f"父级 toolcalls 硬触发 {name} 结果: {str(result)[:200]}")
         if name in self._rule_speak_tools:
@@ -453,9 +478,13 @@ class TBoxAnalysis:
         if not args and str(arguments or "").strip() not in ("", "{}", "None"):
             self.log.warning(f"工具参数解析为空，按空参数执行 {name}: {str(arguments)[:120]!r}")
         if context is None:
+            from func.pipeline.short_memory import current_scope
+            scope = current_scope()
+            history = self._load_short_memory(self.TOOL_SHORT_MEMORY, scope=scope)
+            if not history:
+                history = self._load_short_memory(self.TOOL_SHORT_MEMORY)
             context = {"meowid": meowid, "text": text,
-                       "short_memory": self._load_short_memory(self.TOOL_SHORT_MEMORY),
-                       "system_prompt": ""}
+                       "short_memory": history, "system_prompt": ""}
             try:
                 from func.toolbox.get_prompt import TBoxGetPrompt
                 context["system_prompt"] = TBoxGetPrompt().get_tool_prompt(meowid, text) or ""
@@ -498,11 +527,16 @@ class TBoxAnalysis:
         return {}
 
     # ==================== 短期记忆 ====================
-    def _load_short_memory(self, limit: int = 6) -> List[Dict]:
-        """加载最近短期记忆（供工具分析理解上下文），返回 OpenAI messages 列表"""
+    def _load_short_memory(self, limit: int = 6, scope: str = None) -> List[Dict]:
+        """加载最近短期记忆（供工具分析理解上下文），返回 OpenAI messages 列表
+
+        scope 为空时读全局尾部；给了通道（main / qq_private:xx / qq_group:xx）
+        就只读该通道，避免把别的群/别的会话灌进当前工具上下文。
+        """
         try:
             from func.pipeline.short_memory import ShortMemory
-            records = ShortMemory().load()
+            sm = ShortMemory()
+            records = sm.load_scoped(scope, limit) if scope else sm.load()
             # 去掉 type 后只剩 role/content，取最近 limit 条
             return [{"role": m["role"], "content": m["content"]} for m in records[-limit:]]
         except Exception:

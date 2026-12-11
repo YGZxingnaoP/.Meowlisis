@@ -343,7 +343,7 @@ def mp_status() -> ExecResult:
     sync = get_mp_sync()
     players = "、".join(
         f"{p.get('name')}{'（主机）' if p.get('is_host') else ''}@{p.get('map')}{tuple(p.get('pos') or [])}"
-        for p in sync.players()
+        for p in sync.other_players()
     ) or "无"
     res.ok = True
     res.message = (f"联机模式={sync.mode}；你是{'主机' if sync.is_host else '客机'}；家={sync.home_map}；"

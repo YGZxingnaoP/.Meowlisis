@@ -89,17 +89,30 @@ class MessageBuilder:
         return self.short_memory.current_turn()
 
     def _flush(self):
-        """内存缓存超出2轮时，将最旧完整轮次格式化后归档到 pipeline 短期记忆
+        """把内存里早于最新 HISTORY_ROUNDS 轮的消息归档到 pipeline 短期记忆
 
-        开头的孤立消息（如本地规则硬触发命中后没有 assistant 回复的那条 user）必须先归档掉：
-        否则 _complete_rounds 从第 0 条就 break，archive_rounds 恒为负，归档永久停摆
-        —— 对话只留在内存里、json 不再更新，重启即丢。
+        硬触发（工具执行不产生 assistant 回复）会在中间留下孤立 user 消息；
+        原来只数开头完整轮，会被这条孤儿永久卡住，json 短期记忆停更。这里从
+        尾部往前数最新的完整轮，轮次之前的消息（含中间孤儿）一起归档。
         """
         while self._starts_with_orphan():
             self._archive_item(self.history.pop(0))
-        complete = self._complete_rounds(self.history)
-        archive_rounds = complete - self.HISTORY_ROUNDS
-        for _ in range(max(0, archive_rounds) * 2):
+
+        keep = 0
+        cut = 0
+        i = len(self.history) - 1
+        while i >= 1:
+            if (self.history[i].get("role") == "assistant"
+                    and self.history[i - 1].get("role") == "user"):
+                keep += 1
+                cut = i - 1
+                if keep >= self.HISTORY_ROUNDS:
+                    break
+                i -= 2
+                continue
+            i -= 1
+
+        for _ in range(cut):
             self._archive_item(self.history.pop(0))
 
     def _starts_with_orphan(self) -> bool:
@@ -125,12 +138,13 @@ class MessageBuilder:
         }, self.json_max_rounds, turn=item.get("turn"))
 
     @staticmethod
-    def format_user_content(username: str, content: str) -> str:
+    def format_user_content(username: str, content: str, time_text: str = None) -> str:
         """把用户消息格式化为「时间+说话人+内容」的随机格式（与归档逻辑一致）
 
         `username` 必须是内部编号；显示名由 display_name() 这个唯一规则给出。
+        `time_text` 传说话时刻；不传才用归档时刻，避免归档延迟把时间写晚。
         """
-        now = MessageBuilder._now()
+        now = time_text or MessageBuilder._now()
         from func.pipeline.id_signup import display_name
         name = display_name(username)
         text = str(content or "")
@@ -140,21 +154,9 @@ class MessageBuilder:
     def _format_item(self, item: Dict) -> str:
         """归档时仅用户消息做随机格式，助手消息原样保留内容"""
         if item.get("role") == "user":
-            return self.format_user_content(item.get("speaker"), item.get("content"))
+            return self.format_user_content(item.get("speaker"), item.get("content"),
+                                            item.get("time"))
         return item.get("content", "")
-
-    @staticmethod
-    def _complete_rounds(items: List[Dict]) -> int:
-        """计算列表开头完整轮数（user 后紧跟 assistant 为一轮）"""
-        rounds = 0
-        i = 0
-        while i + 1 < len(items):
-            if items[i].get("role") == "user" and items[i + 1].get("role") == "assistant":
-                rounds += 1
-                i += 2
-            else:
-                break
-        return rounds
 
     def build_messages(self, username: str, system_prompt: str, current_user_message: str) -> List[Dict[str, str]]:
         """组装完整消息：system + json旧记忆 + 内存新记忆 + 当前用户消息"""

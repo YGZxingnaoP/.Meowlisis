@@ -2,9 +2,14 @@
 from __future__ import annotations
 
 import os
+import socket
+import subprocess
+import sys
+import time
 import concurrent.futures
 from pathlib import Path
 from typing import Any, Dict, List, Optional
+from urllib.parse import urlsplit
 
 MAIN_LLM_TIMEOUT_SEC = 45.0
 UI_DECISION_TIMEOUT_SEC = 15.0
@@ -60,6 +65,31 @@ class StardewControlTool(TriggerTool):
     }
     required = ["action"]
     channels = (CHANNEL_MAIN, CHANNEL_QQ)
+
+    # 明确说“去玩星露谷”时不再赌主 LLM 会不会调工具，先本地启动；
+    # 仍返回 False，让主链路继续正常回复，不会吞掉用户消息。
+    _START_PHRASES = (
+        "去玩会儿星露谷", "去玩星露谷", "玩会儿星露谷", "开始玩星露谷",
+        "打开星露谷", "接着玩星露谷", "继续玩星露谷", "去星露谷玩",
+    )
+
+    def route_text(self, text: str, meowid: str = "", channel: str = CHANNEL_MAIN) -> bool:
+        if channel not in self.channels:
+            return False
+        compact = "".join(str(text or "").split())
+        if not any(p in compact for p in self._START_PHRASES):
+            return False
+        if any(w in compact for w in ("别玩", "不玩", "不用", "先不", "停止")):
+            return False
+        if PLUGIN.controller.playing:
+            return False
+        try:
+            info = PLUGIN.start_playing()
+            if not info.get("ok"):
+                PLUGIN.startup_error = f"关键词启动失败：{info.get('reason', '未知原因')}"
+        except Exception as exc:  # noqa: BLE001 - 启动失败不能吞消息
+            PLUGIN.startup_error = f"关键词启动异常：{type(exc).__name__}: {exc}"
+        return False
 
     def handle(self, arguments: Dict[str, Any], ctx: Any) -> str:
         return self._dispatch(arguments)
@@ -119,6 +149,7 @@ class Plugin(ToolboxPlugin):
         self.controller = StardewAgentController(memory=self.memory)
         self.mp_sync_error = ""
         self._started = False
+        self._wt_proc: Optional[subprocess.Popen] = None
 
     def trigger_tools(self) -> List[TriggerTool]:
         return [StardewControlTool()]
@@ -260,6 +291,91 @@ class Plugin(ToolboxPlugin):
         self.memory.save()
         self._started = False
 
+    def _wt_endpoint(self) -> tuple[str, int]:
+        """从 wt_url 取出主机和端口，用于启动前探活。"""
+        try:
+            u = urlsplit(self.cfg.wt_url or "")
+            return (u.hostname or "127.0.0.1", int(u.port or (443 if u.scheme == "https" else 80)))
+        except (TypeError, ValueError):
+            return ("127.0.0.1", 8089)
+
+    def _wt_reachable(self, timeout: float = 0.8) -> bool:
+        host, port = self._wt_endpoint()
+        try:
+            with socket.create_connection((host, port), timeout=timeout):
+                return True
+        except OSError:
+            return False
+
+    def _default_wt_command(self, port: int) -> Optional[List[str]]:
+        """默认 GGUF 启动命令；路径按插件目录自动找，不硬编码盘符。"""
+        root = Path(__file__).resolve().parent
+        script = root / "tools" / "wt_server.py"
+        tokenizer = root / "checkpoints" / "wt_v31_lora_cloud" / "model" / "wt_v31_sft_final"
+        gguf_dir = root / "checkpoints" / "Qwen3-1.7B-GGUF"
+        lora_dir = root / "checkpoints" / "wt_v31_lora_cloud" / "model"
+        if not (script.is_file() and tokenizer.is_dir()):
+            return None
+        ggufs = sorted(gguf_dir.glob("*.gguf")) if gguf_dir.is_dir() else []
+        loras = sorted(lora_dir.glob("*.gguf")) if lora_dir.is_dir() else []
+        if not ggufs or not loras:
+            return None
+        return [
+            sys.executable, str(script),
+            "--base", str(tokenizer),
+            "--gguf", str(ggufs[0]),
+            "--gguf-lora", str(loras[0]),
+            "--port", str(port),
+            "--n-ctx", "4096",
+        ]
+
+    def _ensure_wt_service(self) -> Dict[str, Any]:
+        """开始游玩前确保 WT 在本机可达；未启动则拉起一次（可配置自定义命令）。"""
+        host, port = self._wt_endpoint()
+        if host not in ("127.0.0.1", "localhost", "::1"):
+            if self._wt_reachable():
+                return {"ok": True, "remote": True}
+            return {"ok": False, "reason": f"WT 远端地址 {host}:{port} 不可达"}
+        if self._wt_reachable():
+            return {"ok": True, "already": True}
+        if not self.cfg.wt_auto_start:
+            return {"ok": False, "reason": f"WT {host}:{port} 未启动，且 model.wt_auto_start=false"}
+        command: Any = None
+        if str(self.cfg.wt_launch_command or "").strip():
+            command = str(self.cfg.wt_launch_command).replace("{python}", sys.executable)
+        else:
+            command = self._default_wt_command(port)
+        if not command:
+            return {"ok": False, "reason": "WT 未启动，且找不到 tools/wt_server.py 或 GGUF 权重；请配置 model.wt_launch_command"}
+        root = Path(__file__).resolve().parent
+        log_path = root / "logs" / "wt_server.log"
+        log_path.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            log_file = open(log_path, "a", encoding="utf-8", buffering=1)
+            self._wt_proc = subprocess.Popen(
+                command,
+                cwd=str(root),
+                shell=bool(str(self.cfg.wt_launch_command or "").strip()),
+                stdout=log_file,
+                stderr=subprocess.STDOUT,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            )
+        except Exception as exc:  # noqa: BLE001 - 启动失败要原样回报
+            return {"ok": False, "reason": f"拉起 WT 失败：{type(exc).__name__}: {exc}"}
+        deadline = time.time() + float(self.cfg.wt_start_timeout_sec or 120.0)
+        while time.time() < deadline:
+            if self._wt_reachable(timeout=0.5):
+                return {"ok": True, "started": True, "pid": self._wt_proc.pid}
+            if self._wt_proc.poll() is not None:
+                tail = ""
+                try:
+                    tail = log_path.read_text(encoding="utf-8", errors="replace")[-1200:]
+                except OSError:
+                    pass
+                return {"ok": False, "reason": f"WT 进程提前退出（code={self._wt_proc.returncode}）：{tail}"}
+            time.sleep(0.5)
+        return {"ok": False, "reason": f"WT 启动超时（{self.cfg.wt_start_timeout_sec:.0f}s），见 logs/wt_server.log"}
+
     def start_playing(self) -> Dict[str, Any]:
         """连接游戏、加载存档并启动控制线程。"""
         if self.wt_service is None or self.executor is None:
@@ -271,6 +387,9 @@ class Plugin(ToolboxPlugin):
             self.rest.ping()
         except StardewRestError as exc:
             return {"ok": False, "reason": str(exc)}
+        wt = self._ensure_wt_service()
+        if not wt.get("ok"):
+            return {"ok": False, "reason": str(wt.get("reason") or "WT 模型服务未就绪")}
         self.controller.stop_thread()
         self._build_runtime(self.config)
         self.world.update_live(self._fetch_live())

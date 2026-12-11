@@ -101,7 +101,7 @@ class MpDirector:
             payload = {
                 "me": {"name": me.get("name") or "", "mode": sync.mode,
                        "location": me.get("map") or ""},
-                "players": [{"name": p.get("name"), "map": p.get("map")} for p in sync.players()],
+                "players": [{"name": p.get("name"), "map": p.get("map")} for p in sync.other_players()],
                 "new_chat": lines,
                 "recent_chat": list(sync.chat().get("unread") or [])[-10:],
             }

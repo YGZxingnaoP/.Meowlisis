@@ -121,6 +121,9 @@ class StardewConfig:
     wt_model: str = "world-translator-v3"
     wt_timeout_sec: float = 60.0
     wt_constrained_decoding: bool = True
+    wt_auto_start: bool = True
+    wt_launch_command: str = ""
+    wt_start_timeout_sec: float = 120.0
     md_onnx_path: str = "checkpoints/movedecision_v3/movedecision_2d.onnx"
     md_mode: str = "hybrid"
 
@@ -200,6 +203,9 @@ class StardewConfig:
             wt_model=_str(pick(model, "wt_model", "world_translator_model"), "world-translator-v3") or "world-translator-v3",
             wt_timeout_sec=_float(model.get("wt_timeout_sec"), 60.0, 5.0, 300.0),
             wt_constrained_decoding=_bool(model.get("wt_constrained_decoding"), True),
+            wt_auto_start=_bool(model.get("wt_auto_start"), True),
+            wt_launch_command=_str(model.get("wt_launch_command"), ""),
+            wt_start_timeout_sec=_float(model.get("wt_start_timeout_sec"), 120.0, 10.0, 600.0),
             md_onnx_path=_str(pick(model, "md_onnx_path", "movedecision_onnx_path"),
                               "checkpoints/movedecision_v3/movedecision_2d.onnx"),
             md_mode=md_mode,

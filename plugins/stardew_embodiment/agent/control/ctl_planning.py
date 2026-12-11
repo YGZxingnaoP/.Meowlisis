@@ -34,8 +34,10 @@ class ControlPlanningMixin:
             f"{p.get('name')}{'（主机）' if p.get('is_host') else ''}"
             f"@{p.get('map')}{tuple(p.get('pos') or [])}"
             f"{'（在床上）' if p.get('in_bed') else ''}"
-            for p in mp.players()
+            for p in mp.other_players()
         ) or "（只有你）"
+        me = mp.me() or {}
+        you = f"{me.get('name') or '你'}@{me.get('map') or '?'}{tuple(me.get('pos') or [])}"
         houses = "；".join(
             f"{h.get('id')}：{h.get('owner') or '?'}，{h.get('map') or '未加载'}，门{tuple(h.get('door') or [])}"
             + ("（你的）" if h.get("is_mine") else "")
@@ -50,6 +52,7 @@ class ControlPlanningMixin:
         return (
             "\n【联机社交协议】\n"
             f"- 当前存档是联机；你是{role}，联机模式={mp.mode}，你的家={mp.home_map or '未知'}。\n"
+            f"- 你自己：{you}。\n"
             f"- 在线队友：{players}。\n"
             f"- 多小屋：{houses}。{home_note}\n"
             "- 队友/聊天/串门/借床/集合/跟随/求婚一律用 goal_type=\"capability\" + params={\"capability\":\"mp_*\"}；"
@@ -173,8 +176,13 @@ class ControlPlanningMixin:
                 "players": [
                     {"name": p.get("name"), "is_host": p.get("is_host"),
                      "map": p.get("map"), "pos": p.get("pos"), "in_bed": p.get("in_bed")}
-                    for p in mp.players()
+                    for p in mp.other_players()
                 ],
+                "you": {
+                    "name": (mp.me() or {}).get("name"),
+                    "map": (mp.me() or {}).get("map"),
+                    "pos": (mp.me() or {}).get("pos"),
+                },
                 "houses": [
                     {"id": h.get("id"), "owner": h.get("owner"), "map": h.get("map"),
                      "door": h.get("door"), "is_mine": h.get("is_mine")}

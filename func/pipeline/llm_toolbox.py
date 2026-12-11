@@ -116,10 +116,33 @@ class LLMToolboxBridge:
             self.log.exception("本地硬触发判断异常")
             return None
 
-    def hard_trigger(self, name: str, arguments, username: str, text: str = ""):
+    def tool_context(self, text: str, username: str, recent=None,
+                     scope: str = "main") -> dict:
+        """硬触发工具的上下文：当前通道短期记忆 + 调用方内存里的最近几轮。
+
+        硬触发在后台线程里跑，拿不到 MessageBuilder 的内存缓存；这里把最近
+        几轮显式带进去，拟稿才不会只看到 json 里冻结的旧消息。
+        """
+        history = []
+        try:
+            from func.pipeline.short_memory import ShortMemory
+            sm = ShortMemory()
+            history = sm.load_scoped(scope, 30) or sm.load()[-30:]
+        except Exception:
+            self.log.exception("加载工具短期记忆失败")
+        for item in (recent or [])[-8:]:
+            role = str((item or {}).get("role") or "")
+            content = str((item or {}).get("content") or "").strip()
+            if role in ("user", "assistant") and content:
+                history.append({"role": role, "content": content})
+        return {"meowid": str(username or ""), "text": str(text or ""),
+                "short_memory": history[-30:], "system_prompt": ""}
+
+    def hard_trigger(self, name: str, arguments, username: str, text: str = "",
+                     context=None):
         """本地规则硬触发：交给 analysis 走「工具触发态 → 角色裁决 → 派发」"""
         try:
-            return self._analysis().hard_trigger(name, arguments, username, text)
+            return self._analysis().hard_trigger(name, arguments, username, text, context)
         except Exception:
             self.log.exception(f"本地规则硬触发派发失败: {name}")
             return ""
