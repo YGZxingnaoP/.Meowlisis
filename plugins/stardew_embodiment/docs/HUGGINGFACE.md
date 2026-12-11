@@ -110,12 +110,16 @@ tags:
 - 门禁：JSON 100%、validate_output 99.5%、location_hint 98.46%、原语最小 F1 1.0
 
 ## 用法
-见 GitHub 仓库的 `tools/wt_server.py`：
+本地用 `llama-server` 加载基座 GGUF 和本仓库的 `wt31-lora.gguf`：
+
 ```bash
-python tools/wt_server.py --base <Qwen3-1.7B> \
-  --adapter <本仓库> --port 8089
+llama-server -m Qwen3-1.7B-Q8_0.gguf \
+  --lora wt31-lora.gguf \
+  --host 127.0.0.1 --port 8089 -ngl 99 -c 4096 --parallel 1 \
+  --reasoning-budget 0 --alias world-translator-v3
 ```
-GGUF：`--gguf Qwen3-1.7B-Q8_0.gguf --gguf-lora wt31-lora.gguf`。
+
+插件开始游玩时会自动拉起同一条命令；需要换后端时配置 `model.wt_launch_command`。
 
 ## 许可证
 适配器基于 Qwen3-1.7B（Apache-2.0）；使用时请同时遵守基座模型许可证。

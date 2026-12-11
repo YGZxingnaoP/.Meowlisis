@@ -5,7 +5,10 @@ import os
 import socket
 import subprocess
 import sys
+import tempfile
 import time
+from urllib.error import HTTPError, URLError
+from urllib.request import Request, urlopen
 import concurrent.futures
 from pathlib import Path
 from typing import Any, Dict, List, Optional
@@ -307,36 +310,52 @@ class Plugin(ToolboxPlugin):
         except OSError:
             return False
 
+    def _wt_ready(self, timeout: float = 1.0) -> bool:
+        """端口开着不代表模型加载完；llama-server 加载期间会返回 503。"""
+        u = urlsplit(self.cfg.wt_url or "")
+        if not u.scheme or not u.netloc:
+            return False
+        url = f"{u.scheme}://{u.netloc}/health"
+        try:
+            req = Request(url, headers={"Accept": "application/json"})
+            with urlopen(req, timeout=timeout) as resp:
+                return int(getattr(resp, "status", 200) or 200) < 500
+        except HTTPError as exc:
+            if exc.code == 404:
+                return self._wt_reachable(timeout=timeout)
+            return False
+        except (URLError, OSError):
+            return False
+
     def _default_wt_command(self, port: int) -> Optional[List[str]]:
-        """默认 GGUF 启动命令；路径按插件目录自动找，不硬编码盘符。"""
+        """默认启动命令：只使用工具目录自带的 llama-server（GGUF + LoRA）。"""
         root = Path(__file__).resolve().parent
-        script = root / "tools" / "wt_server.py"
-        tokenizer = root / "checkpoints" / "wt_v31_lora_cloud" / "model" / "wt_v31_sft_final"
+        server = root / "tools" / "llama.cpp" / "llama-server.exe"
         gguf_dir = root / "checkpoints" / "Qwen3-1.7B-GGUF"
         lora_dir = root / "checkpoints" / "wt_v31_lora_cloud" / "model"
-        if not (script.is_file() and tokenizer.is_dir()):
-            return None
         ggufs = sorted(gguf_dir.glob("*.gguf")) if gguf_dir.is_dir() else []
         loras = sorted(lora_dir.glob("*.gguf")) if lora_dir.is_dir() else []
         if not ggufs or not loras:
             return None
-        return [
-            sys.executable, str(script),
-            "--base", str(tokenizer),
-            "--gguf", str(ggufs[0]),
-            "--gguf-lora", str(loras[0]),
-            "--port", str(port),
-            "--n-ctx", "4096",
-        ]
+        # 这台机器上 Python 版 llama_cpp 会 0xc000001d；llama-server 是独立构建，更稳。
+        if server.is_file():
+            return [
+                str(server), "-m", str(ggufs[0]), "--lora", str(loras[0]),
+                "--host", "127.0.0.1", "--port", str(port),
+                "-ngl", "99", "-c", "4096", "--parallel", "1",
+                "--reasoning-budget", "0",
+                "--alias", str(self.cfg.wt_model or "world-translator-v3"),
+            ]
+        return None
 
     def _ensure_wt_service(self) -> Dict[str, Any]:
         """开始游玩前确保 WT 在本机可达；未启动则拉起一次（可配置自定义命令）。"""
         host, port = self._wt_endpoint()
         if host not in ("127.0.0.1", "localhost", "::1"):
-            if self._wt_reachable():
+            if self._wt_ready():
                 return {"ok": True, "remote": True}
-            return {"ok": False, "reason": f"WT 远端地址 {host}:{port} 不可达"}
-        if self._wt_reachable():
+            return {"ok": False, "reason": f"WT 远端地址 {host}:{port} 不可达或模型未就绪"}
+        if self._wt_ready():
             return {"ok": True, "already": True}
         if not self.cfg.wt_auto_start:
             return {"ok": False, "reason": f"WT {host}:{port} 未启动，且 model.wt_auto_start=false"}
@@ -346,12 +365,16 @@ class Plugin(ToolboxPlugin):
         else:
             command = self._default_wt_command(port)
         if not command:
-            return {"ok": False, "reason": "WT 未启动，且找不到 tools/wt_server.py 或 GGUF 权重；请配置 model.wt_launch_command"}
+            return {"ok": False, "reason": "WT 未启动，且找不到 tools/llama.cpp/llama-server.exe 或 GGUF/LoRA 权重；请配置 model.wt_launch_command"}
         root = Path(__file__).resolve().parent
-        log_path = root / "logs" / "wt_server.log"
-        log_path.parent.mkdir(parents=True, exist_ok=True)
+        log_path = root / "logs" / "llama_server.log"
         try:
+            log_path.parent.mkdir(parents=True, exist_ok=True)
             log_file = open(log_path, "a", encoding="utf-8", buffering=1)
+        except OSError:
+            log_path = Path(tempfile.gettempdir()) / "stardew_embodiment_llama_server.log"
+            log_file = open(log_path, "a", encoding="utf-8", buffering=1)
+        try:
             self._wt_proc = subprocess.Popen(
                 command,
                 cwd=str(root),
@@ -364,7 +387,7 @@ class Plugin(ToolboxPlugin):
             return {"ok": False, "reason": f"拉起 WT 失败：{type(exc).__name__}: {exc}"}
         deadline = time.time() + float(self.cfg.wt_start_timeout_sec or 120.0)
         while time.time() < deadline:
-            if self._wt_reachable(timeout=0.5):
+            if self._wt_ready(timeout=1.0):
                 return {"ok": True, "started": True, "pid": self._wt_proc.pid}
             if self._wt_proc.poll() is not None:
                 tail = ""
@@ -374,7 +397,7 @@ class Plugin(ToolboxPlugin):
                     pass
                 return {"ok": False, "reason": f"WT 进程提前退出（code={self._wt_proc.returncode}）：{tail}"}
             time.sleep(0.5)
-        return {"ok": False, "reason": f"WT 启动超时（{self.cfg.wt_start_timeout_sec:.0f}s），见 logs/wt_server.log"}
+        return {"ok": False, "reason": f"WT 启动超时（{self.cfg.wt_start_timeout_sec:.0f}s），见 logs/llama_server.log"}
 
     def start_playing(self) -> Dict[str, Any]:
         """连接游戏、加载存档并启动控制线程。"""

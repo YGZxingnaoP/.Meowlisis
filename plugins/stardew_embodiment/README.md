@@ -157,18 +157,20 @@ MD 用 7 类场景 × 400 episode 做 BC + DAgger，验收 21–50 格纯模型�
      -p:BaseIntermediateOutputPath="$env:TEMP\sdvbuild\obj\" -p:OutputPath="$env:TEMP\sdvbuild\bin\"
    ```
 
-2. **下载模型**：WT adapter（或 `wt31-lora.gguf`）和 MD ONNX 放到 `checkpoints/`，或任意路径后在配置里指向它。
+2. **下载模型**：WT 的 GGUF 基座 + `wt31-lora.gguf`，以及 MD ONNX，放到 `checkpoints/`，或任意路径后在配置里指向它。
 3. **启动游戏并读档**，确认 `http://127.0.0.1:8766/ping` 有返回。
-4. **启动 WT 本地推理**：
+4. **WT 本地推理**：开始游玩时插件会自动检查 8089，并拉起 `tools/llama.cpp/llama-server.exe`
+   （Qwen3 GGUF + LoRA，关闭 thinking）。也可以手动启动同一个命令：
 
    ```powershell
-   runtime\311\python.exe plugins\stardew_embodiment\tools\wt_server.py `
-     --base <Qwen3-1.7B 目录> `
-     --adapter <WT adapter 目录> `
-     --port 8089
+   plugins\stardew_embodiment\tools\llama.cpp\llama-server.exe `
+     -m checkpoints\Qwen3-1.7B-GGUF\Qwen3-1.7B-Q8_0.gguf `
+     --lora checkpoints\wt_v31_lora_cloud\model\wt31-lora.gguf `
+     --host 127.0.0.1 --port 8089 -ngl 99 -c 4096 --parallel 1 `
+     --reasoning-budget 0 --alias world-translator-v3
    ```
 
-   GGUF 路线：`--base <占位> --gguf Qwen3-1.7B-Q8_0.gguf --gguf-lora wt31-lora.gguf`。
+   需要换后端时，在 `model.wt_launch_command` 里写自定义启动命令；`model.wt_auto_start` 控制是否自动拉起。
 5. **在 DSH 插件页启用**「星露谷数字人」，确认 `game.rest_url`、`model.wt_url`、`model.md_onnx_path`，
    按需打开 `auto_start`。
 6. **可选面板**：`runtime\311\python.exe plugins\stardew_embodiment\dashboard\server.py`，

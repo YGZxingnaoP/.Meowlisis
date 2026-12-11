@@ -30,7 +30,7 @@ FIELDS = [
     # ---------------- 本地模型与导航 ----------------
     {"key": "model.wt_url", "label": "WorldTranslator 推理地址", "type": "text",
      "default": "http://127.0.0.1:8089/v1/chat/completions",
-     "help": "llama-server 或 tools/wt_server.py 地址；v3 无模型时拒绝接地"},
+     "help": "llama-server 地址；v3 无模型时拒绝接地"},
     {"key": "model.wt_model", "label": "WorldTranslator 模型名", "type": "text",
      "default": "world-translator-v3"},
     {"key": "model.wt_timeout_sec", "label": "WorldTranslator 超时（秒）", "type": "num", "default": 60,
@@ -38,7 +38,7 @@ FIELDS = [
     {"key": "model.wt_constrained_decoding", "label": "启用 JSON Schema 约束解码", "type": "check", "default": True,
      "help": "向推理服务下发 json_schema / GBNF 约束，兜底输出 100% 合法 JSON"},
     {"key": "model.wt_auto_start", "label": "启动时自动拉起 WT 模型服务", "type": "check", "default": True,
-     "help": "开始游玩前先检查 8089；未启动则拉起 tools/wt_server.py（GGUF 默认路径）"},
+     "help": "开始游玩前先检查 8089；未启动则拉起 llama-server（GGUF + LoRA）"},
     {"key": "model.wt_launch_command", "label": "自定义 WT 启动命令", "type": "text", "default": "",
      "help": "留空用内置 GGUF 命令；填了则按该命令启动（支持 llama-server 等自定义后端）"},
     {"key": "model.wt_start_timeout_sec", "label": "WT 启动等待（秒）", "type": "num", "default": 120,

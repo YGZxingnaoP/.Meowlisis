@@ -52,10 +52,9 @@
    .save_pretrained('artifacts/wt_v3_merged')"
    # 再用 llama.cpp convert_hf_to_gguf.py + llama-quantize 转 Q4_K_M
    ```
-2. 起服务（二选一）：
-   - llama-server：`llama-server -m wt_v3.Q4_K_M.gguf --port 8089 -ngl 99 --jinja`
-     （插件请求里带 `response_format=json_schema`，新版 llama-server 会转 GBNF 约束）
-   - `tools/wt_server.py`（已修 v3：`--base <学生目录> --adapter <adapter> --4bit`，或 GGUF+LoRA）
+2. 起服务：`llama-server -m wt_v3.Q4_K_M.gguf --port 8089 -ngl 99 --jinja`
+   （插件请求里带 `response_format=json_schema`，新版 llama-server 会转 GBNF 约束）。
+   `tools/wt_server.py` 已删除，不要再使用旧命令。
 3. 插件配置：`world_translator_url=http://127.0.0.1:8089/v1/chat/completions`，
    `movedecision_onnx_path=checkpoints/movedecision_v3/movedecision_2d.onnx`（不配则拒绝走路）。
 

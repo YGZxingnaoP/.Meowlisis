@@ -5,7 +5,7 @@
 ## 一、运行时（保留）
 
 - 未回退任何 v3 清理：WT 单入口、只读校验、物理坐标锚定、P0/UI 顺序、真实失败升级均保留。
-- `wt_server.py` 已修 `import os` 与 GGUF 重试引用；正式部署仍建议 `llama-server --jinja`（真 GBNF）。
+- `wt_server.py` 已删除；正式部署统一使用插件目录自带的 `tools/llama.cpp/llama-server.exe`（GGUF + LoRA）。
 
 ## 二、训练管线 8 处修复
 
@@ -36,7 +36,7 @@
 - 运行时：`_start_task` 对 `WTError` 与 `destination_resolution_mode=="escalate_to_main_llm"` 都显式升级并返回 `escalated`，不再落回 `_ground_and_execute`，`machine_collect` 不再绕过 WT。
 - 数据：语料改为 `(kind,primitive)` 25 个独立文件；补 10% 缺工具采样；`relevant_objects` 去 `name`；`search_candidates` 与输入同 clock；`descend_mine` 补 Underground 采样；本地实体/对象快照保证包含锚点；`scenario_id` 改情境 md5；quests/festivals 归升级；接入 `wt_v3_facts.json`；Wiki 只认 82 个核心标题并清掉旧挂画缓存。
 - 训练：门禁混淆按原语/动作族分别查；去掉提前 `.float()`；`load_teacher_cache` 校验 fingerprint；Stage A 每 2000 条分片落盘（partial 文件会被 verify 拒绝）。
-- 部署：`wt_server.py` 在 llama.cpp 后端接 `LlamaGrammar.from_json_schema`，`wt_meta.constrained` 反映真实 GBNF 状态。
+- 部署：统一用 `tools/llama.cpp/llama-server.exe`；插件自动拉起时关闭 thinking，`wt_meta.constrained` 由服务端 JSON Schema 能力决定。
 
 ## 六、第三轮复查追加修复（分布与泄露）
 
