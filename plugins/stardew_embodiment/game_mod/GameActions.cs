@@ -2309,8 +2309,20 @@ namespace StardewEmbodiment
             // 联机时还要等其他玩家上床，等到快到工具的时间上限为止。
             uint day = Game1.stats.DaysPlayed;
             int maxSeconds = Context.IsMultiplayer ? 400 : 180;
+            string nightReport = "";
             for (int i = 0; i < maxSeconds * 60; i++)
             {
+                // 先读再点：结算/升级的提示要带回给主 LLM，不能静默点掉。
+                var nightMenu = Game1.activeClickableMenu;
+                if (nightMenu is ShippingMenu || (nightMenu is LevelUpMenu nl && !nl.isProfessionChooser))
+                {
+                    string desc = observer.DescribeMenu();
+                    if (!string.IsNullOrWhiteSpace(desc) && !nightReport.Contains(desc))
+                        nightReport += (nightReport.Length > 0 ? " | " : "") + desc.Replace("\n", " ").Trim();
+                }
+                // 睡觉期间的出货结算是“摘要”，不是需要 AI 决策的界面：
+                // 不自动点掉的话，Sleep 会在这里干等 2–3 分钟才看到“睡醒”。
+                AutoConfirmNightMenus();
                 // 技能升级提示（“钓鱼升到 4 级”这种非选职业）只是通知：自动点掉。
                 // 不点的话第二天会卡在这个菜单上，Sleep 要一直等到超时。
                 if (Game1.activeClickableMenu is LevelUpMenu info && !info.isProfessionChooser)
@@ -2322,14 +2334,16 @@ namespace StardewEmbodiment
                 }
                 if (Game1.activeClickableMenu is NamingMenu)
                 {
-                    yield return ActionResult.Success("夜里有新生命要起名（孩子或者刚出生的动物）。用 set_name 起个名字，起完不用再 sleep");
+                    yield return ActionResult.Success("夜里有新生命要起名（孩子或者刚出生的动物）。用 set_name 起个名字，起完不用再 sleep"
+                        + (string.IsNullOrWhiteSpace(nightReport) ? "" : "；夜里：" + nightReport));
                     yield break;
                 }
                 if (Game1.farmEvent != null && Game1.activeClickableMenu is DialogueBox nightBox)
                 {
                     if (nightBox.isQuestion)
                     {
-                        yield return ActionResult.Success("夜里有问题要回答，回答完不用再 sleep：\n" + observer.DescribeMenu());
+                        yield return ActionResult.Success("夜里有问题要回答，回答完不用再 sleep：\n" + observer.DescribeMenu()
+                            + (string.IsNullOrWhiteSpace(nightReport) ? "" : "\n夜里：" + nightReport));
                         yield break;
                     }
                     foreach (var s in ClickThroughDialogue(YesChoice, 120))
@@ -2340,7 +2354,19 @@ namespace StardewEmbodiment
                     // 选职业要 AI 自己挑；早上的剧情事件也交给 AI 处理
                     if (Game1.activeClickableMenu is LevelUpMenu { isProfessionChooser: true })
                     {
-                        yield return ActionResult.Success($"睡醒了，{Util.Stamp()}。先用 choose_profession 选职业");
+                        yield return ActionResult.Success($"睡醒了，{Util.Stamp()}。先用 choose_profession 选职业"
+                            + (string.IsNullOrWhiteSpace(nightReport) ? "" : "；夜里：" + nightReport));
+                        yield break;
+                    }
+                    // 邮件/其它早间界面：不要在这里干等。把内容交回主 LLM，
+                    // 由 UI 处理链路决定读信、拿附件还是关闭。
+                    if (!Game1.eventUp && Game1.activeClickableMenu is not null
+                        && Game1.activeClickableMenu is not ShippingMenu
+                        && Game1.activeClickableMenu is not LevelUpMenu)
+                    {
+                        yield return ActionResult.Success($"睡醒了，{Util.Stamp()}，有界面要处理：\n"
+                            + observer.DescribeMenu()
+                            + (string.IsNullOrWhiteSpace(nightReport) ? "" : "\n夜里：" + nightReport));
                         yield break;
                     }
                     if (Game1.eventUp || (Game1.activeClickableMenu == null && Player.CanMove))
@@ -2353,9 +2379,10 @@ namespace StardewEmbodiment
                 yield return ActionResult.Success("还在等：" + ReadyCheckHint(waiting));
                 yield break;
             }
-            yield return ActionResult.Success(Game1.stats.DaysPlayed == day
+            yield return ActionResult.Success((Game1.stats.DaysPlayed == day
                 ? "上床睡觉了，正在进入新的一天（结算界面会自动确认）"
-                : $"睡醒了，{Util.Stamp()}" + (Game1.eventUp ? "，有剧情事件在播放（用 skip_event 跳过，或者 wait 看完）" : "，可以开始新的一天"));
+                : $"睡醒了，{Util.Stamp()}" + (Game1.eventUp ? "，有剧情事件在播放（用 skip_event 跳过，或者 wait 看完）" : "，可以开始新的一天"))
+                + (string.IsNullOrWhiteSpace(nightReport) ? "" : "；夜里：" + nightReport));
         }
 
         /// <summary>走回自己家（联机时农场工人是自己的小屋）上床；houseMap 可指定借睡别人的房子。</summary>

@@ -76,16 +76,27 @@ def test_clock() -> bool:
 # ---------------- 3. 记忆 ----------------
 def test_memory() -> bool:
     mem = PluginMemoryManager(tempfile.mkdtemp(prefix="stardew_mem_"))
+    mem.set_save_scope("TestSave")
+    ok = check("按存档建目录", "saves" in str(mem.root) and "TestSave" in str(mem.root), str(mem.root))
     mem.start_day("Y1-Winter-10", "07:40", "Farm")
     mem.add_event("npc", "和潘妮聊天，好感 +2", importance=3, clock="10:00", location="Town")
-    ok = check("当天流水写入", len(mem.today_events()) >= 2)
+    ok &= check("当天流水写入", len(mem.today_events()) >= 2)
     out = mem.write_night_summary("Y1-Winter-10", "snow", "Farm", "23:50", lambda msgs: json.dumps({
         "diary": "今天和潘妮聊了天。",
         "memory": [{"content": "潘妮好感提升", "category": "npc"}],
     }, ensure_ascii=False))
     ok &= check("睡前日记写入", bool(out.get("diary")) and bool(mem.diaries))
+    ok &= check("日记按日期落单文件", mem._diary_path("Y1-Winter-10").is_file())
     ok &= check("重要摘要可召回", any("潘妮" in m["content"] for m in mem.active_summaries()))
     ok &= check("日记幂等戳落盘", "Y1-Winter-10" in mem.diary_written_days)
+    mem.add_night_report("Y1-Winter-10", "夜里出货结算：木材 120g；钓鱼升到 4 级")
+    night_prompt = mem.build_night_prompt("Y1-Winter-10", "snow", "Farm", "23:50")
+    ok &= check("夜间结算进入日记 prompt", "夜里出货" in str(night_prompt[-1]["content"]))
+    mem.add_short_term("昨天的临时错误")
+    mem.start_day("Y1-Winter-11", "07:40", "Farm")
+    ok &= check("短期记忆按天清掉", not mem.short_term, str(mem.short_term))
+    mem.set_save_scope("OtherSave")
+    ok &= check("切换存档后日记隔离", not mem.diaries, f"diaries={len(mem.diaries)}")
     return ok
 
 

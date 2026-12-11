@@ -827,11 +827,32 @@ namespace StardewEmbodiment
                         sb.AppendLine("  right: " + (right != null ? string.Join(" ", right) : "?"));
                     }
                     else
-                        sb.AppendLine("升级提示界面（会自动确认，也可以 close_menu）");
+                    {
+                        int skill = -1, level = -1;
+                        try { skill = reflection.GetField<int>(lvl, "skill", false)?.GetValue() ?? -1; } catch { }
+                        try { level = reflection.GetField<int>(lvl, "level", false)?.GetValue() ?? -1; } catch { }
+                        sb.AppendLine(skill >= 0 && level >= 0
+                            ? $"技能升级提示：skill {skill} → {level}（会自动确认）"
+                            : "技能升级提示（会自动确认）");
+                    }
                     break;
 
                 case ShippingMenu:
-                    sb.AppendLine("每日出货结算界面（会自动确认；如果没有，用 menu_click 点 OK 按钮）");
+                    sb.AppendLine("每日出货结算（会自动确认）：");
+                    try
+                    {
+                        foreach (var c in MenuComponents(menu))
+                        {
+                            string label = string.Join(" / ", new[] { c.name, c.label,
+                                (c as ClickableTextureComponent)?.hoverText }
+                                .Where(s => !string.IsNullOrWhiteSpace(s)).Distinct());
+                            if (!string.IsNullOrWhiteSpace(label))
+                                sb.AppendLine("  - " + label);
+                            if (sb.Length > 1200)
+                                break;
+                        }
+                    }
+                    catch { }
                     break;
 
                 case LetterViewerMenu letter:

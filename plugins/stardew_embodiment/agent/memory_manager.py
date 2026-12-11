@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
 import tempfile
 import threading
 import time
@@ -53,6 +54,8 @@ def _safe_read_json(path: Path, default: Any) -> Any:
 class PluginMemoryManager:
     def __init__(self, storage_dir: Optional[str] = None) -> None:
         self.root = Path(storage_dir) if storage_dir else DEFAULT_STORAGE
+        self._base = self.root
+        self.save_name = ""
         self.root.mkdir(parents=True, exist_ok=True)
         self._lock = threading.RLock()
         self.traits = PersonalityTraits()
@@ -63,6 +66,7 @@ class PluginMemoryManager:
         self.summaries: List[Dict[str, Any]] = []
         self.notebook: List[Dict[str, Any]] = []
         self.notes: str = ""
+        self.night_reports: List[Dict[str, Any]] = []
         self._day_stamp = ""
         self._today_events: List[Dict[str, Any]] = []
         self._night_done_day = ""
@@ -83,6 +87,59 @@ class PluginMemoryManager:
         safe = "".join(ch if ch not in '\\/:*?"<>|' else "_" for ch in day_stamp) or "unknown-day"
         return self.root / "notes" / f"{safe}.json"
 
+    def _diary_path(self, day_stamp: str) -> Path:
+        """单日日记文件路径（人类可直接打开；diaries.json 只是索引/最近列表）。"""
+        safe = "".join(ch if ch not in '\\/:*?"<>|' else "_" for ch in day_stamp) or "unknown-day"
+        return self.root / "diary" / f"{safe}.json"
+
+    @staticmethod
+    def _safe_name(name: str, fallback: str) -> str:
+        text = str(name or "").strip()
+        safe = "".join(ch if ch not in '\\/:*?"<>|' else "_" for ch in text)[:80]
+        return safe or fallback
+
+    def set_save_scope(self, save_name: str) -> None:
+        """切换到当前存档目录：data/saves/<存档名>/。
+
+        旧版本把 memory/diaries/notes/days 直接放在 data/ 根；首次切换到某个存档时
+        复制一份旧数据过去，之后各存档彻底隔离，不再串档。
+        """
+        clean = self._safe_name(save_name, "")
+        if not clean or clean == self.save_name:
+            return
+        old_root = self.root
+        new_root = self._base / "saves" / clean
+        if new_root.resolve() == old_root.resolve():
+            self.save_name = clean
+            return
+        self.save_name = clean
+        self.root = new_root
+        self.root.mkdir(parents=True, exist_ok=True)
+
+        marker = self._base / ".legacy_migrated"
+        legacy_has_data = any((self._base / n).exists() for n in ("memory.json", "diaries.json", "diary.jsonl"))
+        legacy_has_data = legacy_has_data or any((self._base / d).exists() for d in ("notes", "days", "diary"))
+        if legacy_has_data and not marker.exists():
+            for name in ("memory.json", "diaries.json", "diary.jsonl"):
+                src = self._base / name
+                if src.exists() and not (self.root / name).exists():
+                    try:
+                        shutil.copy2(src, self.root / name)
+                    except OSError:
+                        pass
+            for sub in ("notes", "days", "diary"):
+                src = self._base / sub
+                if src.exists():
+                    try:
+                        shutil.copytree(src, self.root / sub, dirs_exist_ok=True)
+                    except OSError:
+                        pass
+            try:
+                marker.write_text(clean, encoding="utf-8")
+            except OSError:
+                pass
+        self._load()
+
     def _load(self) -> None:
         """从磁盘载入记忆与日记幂等戳。"""
         with self._lock:
@@ -94,9 +151,23 @@ class PluginMemoryManager:
             self.long_term = self.summaries
             self.notebook = []
             self.notes = ""
+            self.night_reports = list(legacy.get("night_reports") or [])[-10:]
             self._legacy_notes = str(_safe_read_json(self._path("notes.json"), "") or "")
             diary_rows = _safe_read_json(self._path("diaries.json"), [])
-            self.diaries = list(diary_rows) if isinstance(diary_rows, list) else []
+            by_day: Dict[str, Dict[str, Any]] = {}
+            for d in list(diary_rows) if isinstance(diary_rows, list) else []:
+                if isinstance(d, dict) and d.get("day_stamp"):
+                    by_day[str(d.get("day_stamp"))] = d
+            for f in sorted((self.root / "diary").glob("*.json")):
+                d = _safe_read_json(f, {})
+                if isinstance(d, dict) and d.get("day_stamp"):
+                    by_day.setdefault(str(d.get("day_stamp")), d)
+            self.diaries = sorted(by_day.values(), key=lambda d: str(d.get("day_stamp") or ""), reverse=True)
+            # 旧版只有 diaries.json：第一次载入时补成每天一个可读文件。
+            for d in by_day.values():
+                day = str(d.get("day_stamp") or "")
+                if day and not self._diary_path(day).exists():
+                    _atomic_write_json(self._diary_path(day), d)
             days = legacy.get("diary_written_days")
             self.diary_written_days = [str(d) for d in days] if isinstance(days, list) else []
 
@@ -109,6 +180,7 @@ class PluginMemoryManager:
                 "summaries": self.summaries[-80:],
                 "game_state": self.game_state,
                 "diary_written_days": list(self.diary_written_days)[-120:],
+                "night_reports": self.night_reports[-10:],
             })
             _atomic_write_json(self._path("diaries.json"), self.diaries[-180:])
 
@@ -130,6 +202,9 @@ class PluginMemoryManager:
                    "kind": "day_start", "text": f"新的一天：{self._day_stamp}", "location": location}
             self._today_events.append(row)
             _atomic_append_jsonl(self._day_path(self._day_stamp), row)
+            # 短期记忆只服务当前这一天：昨天的执行错误/临时待办不应继续滚进今天的 prompt。
+            self.short_term = []
+            self.save()
 
     def add_event(self, kind: str, text: str, importance: int = 1,
                   clock: str = "", location: str = "", refs: Optional[Dict[str, Any]] = None) -> None:
@@ -169,6 +244,7 @@ class PluginMemoryManager:
             self.diaries.insert(0, entry)
             self.diaries = self.diaries[:180]
             self.diary_written_days = (list(self.diary_written_days) + [day])[-120:]
+            _atomic_write_json(self._diary_path(day), entry)
             _atomic_append_jsonl(self._path("diary.jsonl"), entry)
             self.save()
             return entry
@@ -249,6 +325,17 @@ class PluginMemoryManager:
             self.short_term = self.short_term[-20:]
             self.save()
 
+    def add_night_report(self, day_stamp: str, text: str, kind: str = "sleep") -> None:
+        """记录夜间结算/升级界面读到的内容，供睡前日记和第二天主 LLM 使用。"""
+        body = str(text or "").strip()
+        if not body:
+            return
+        with self._lock:
+            self.night_reports.append({"day": str(day_stamp or ""), "kind": str(kind or "sleep"),
+                                       "text": body[:4000], "ts": round(time.time(), 3)})
+            self.night_reports = self.night_reports[-10:]
+            self.save()
+
     def _write_notes(self) -> None:
         day = self._day_stamp or "unknown-day"
         path = self._notes_path(day)
@@ -278,7 +365,7 @@ class PluginMemoryManager:
         user = {
             "game_day": day_stamp, "weather": weather, "location": location, "game_clock": clock,
             "today_events": events, "active_summaries": summaries,
-            "my_notes": self.notes,
+            "my_notes": self.notes, "night_reports": self.night_reports[-3:],
         }
         return [{"role": "system", "content": system},
                 {"role": "user", "content": json.dumps(user, ensure_ascii=False)}]

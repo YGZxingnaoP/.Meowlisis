@@ -244,6 +244,12 @@ class ControlEventsMixin:
                 self._emit_moment(moment)
         if self.memory is None:
             return
+        if str(getattr(result, "action", "") or "") == "sleep" and str(getattr(result, "message", "") or "").strip():
+            try:
+                self.memory.add_night_report(self.live_context.day_stamp, result.message, kind="sleep")
+                self.live_context.recent_memory_brief = f"昨夜：{result.message[:300]}"
+            except Exception as exc:  # noqa: BLE001 - 记录失败不能打穿动作收尾
+                self.last_error = f"写入夜间结算记录失败：{type(exc).__name__}: {exc}"
         kind = str(getattr(step.target_hint, "kind", "") or "")
         category = "event"
         importance = 1

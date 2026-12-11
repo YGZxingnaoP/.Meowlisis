@@ -33,6 +33,14 @@ class StardewAgentController(
             return {"connected": False, "reason": str(exc)}
 
         meta = state.get("meta") or {}
+        save = str(state.get("save") or "")
+        if save and self.memory is not None and getattr(self.memory, "save_name", "") != save:
+            try:
+                self.memory.set_save_scope(save)
+                if getattr(self, "moments", None) is not None:
+                    self.moments.path = self.memory.root / "moments_state.json"
+            except Exception as exc:  # noqa: BLE001 - 切存档失败不能打穿控制循环
+                self.last_error = f"切换存档记忆目录失败：{type(exc).__name__}: {exc}"
         self._refresh_snapshot(meta)
         self._mp_tick(meta)
         self._poll_events()

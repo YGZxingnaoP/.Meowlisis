@@ -147,6 +147,7 @@ class Plugin(ToolboxPlugin):
 
         configure_mp(scfg.multiplayer)
         self.rest = StardewRestClient(base_url=scfg.rest_url)
+        self.memory.set_save_scope(str(scfg.save_name or ""))
         self.world = get_world_data(scfg.world_data_dir or None)
         index = GroundedWorldIndex(self.world)
         self.wt_service = WorldTranslatorV2Service(

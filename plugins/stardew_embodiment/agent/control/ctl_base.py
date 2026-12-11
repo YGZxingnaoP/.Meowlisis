@@ -118,6 +118,7 @@ class ControlBaseMixin:
         self.moments = MomentDetector(
             enabled_events=self.cfg.share.events,
             danger_health_ratio=self.p0_health_ratio,
+            state_path=(self.memory.root / "moments_state.json") if self.memory is not None else None,
         )
         # 联机社交层：单机存档下 meta.multiplayer 为 null，全部短路
         self.mp = configure_mp(self.cfg.multiplayer)

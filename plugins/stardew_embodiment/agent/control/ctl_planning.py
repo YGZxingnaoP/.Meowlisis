@@ -236,6 +236,10 @@ class ControlPlanningMixin:
             "action_tiles": action_tiles,
             "furniture": furniture[:12],
             "notes": str(getattr(self.memory, "notes", "") if self.memory is not None else ""),
+            "last_night_report": (
+                (getattr(self.memory, "night_reports", [])[-1].get("text") or "")[:1200]
+                if self.memory is not None and getattr(self.memory, "night_reports", []) else ""
+            ),
             "capabilities": self._build_capabilities(inv_items, player, machines, action_tiles,
                                                      bool(game.get("festival")), furniture,
                                                      bool(player.get("event_up"))),
