@@ -107,15 +107,16 @@ class WorldTranslatorV3Service:
         return {
             "macro_step": step.to_dict(),
             "player_context": ctx,
-            "world_index_brief": self._brief_for_step(step, current_map, weather, clock_int),
+            "world_index_brief": self._brief_for_step(step, current_map, weather, clock_int, player_pos=player_pos),
             "local_snapshot": {
                 "objects": list(local_objects)[:16],
                 "dynamic_entities": list(local_entities)[:12],
             },
         }
 
-    def _brief_for_step(self, step: MacroPlanStep, current_map: str, weather: str, clock: int) -> Dict[str, Any]:
-        brief = self.world_index.build_brief_for_step(step, current_map, weather, clock)
+    def _brief_for_step(self, step: MacroPlanStep, current_map: str, weather: str, clock: int,
+                        player_pos: Optional[Tuple[int, int]] = None) -> Dict[str, Any]:
+        brief = self.world_index.build_brief_for_step(step, current_map, weather, clock, player_pos=player_pos)
         for key, limit in (("shops", 10), ("mine_entrances", 4), ("forage_maps", 6), ("crop_maps", 6),
                            ("npc_schedule_candidates", 6), ("pet_candidates", 4), ("fishing_maps", 6)):
             val = brief.get(key)

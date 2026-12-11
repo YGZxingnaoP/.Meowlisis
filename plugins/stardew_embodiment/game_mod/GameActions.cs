@@ -539,8 +539,15 @@ namespace StardewEmbodiment
             {
                 foreach (var s in MoveTo(stand.X, stand.Y))
                 {
-                    if (s is ActionResult ar && ar.Ok) continue;
+                    // 不能把内部 MoveTo 的 ActionResult.Fail 直接 yield 出去，
+                    // 否则 MainThread 会立刻终止整段批量农活，根本来不及试其余站格或跳过该格。
+                    if (s is ActionResult) continue;
                     yield return s;
+                }
+                if (Blocked(out string why))
+                {
+                    o.Fail(why);
+                    yield break;
                 }
                 if (Util.Manhattan(Player.TilePoint, target) <= 1)
                 {
@@ -657,7 +664,6 @@ namespace StardewEmbodiment
 
         public IEnumerable<object> MoveTo(int x, int y)
         {
-            var o = new Outcome();
             var target = new Point(x, y);
             if (!Loc.isTileOnMap(x, y))
             {
@@ -678,8 +684,8 @@ namespace StardewEmbodiment
                 foreach (var s in WaitTicks(15))
                     yield return s;
             }
-            // 普通可站立目标优先走游戏自己的 PathFindController：连续移动、原生走路动画。
-            // 遇到门/传送/被挡住再回退到下面的逐格逻辑。
+            // 仅走游戏原生 PathFindController（供 GoAdjacentAuto 批量农活贴近使用）；
+            // 走不到直接返回 Fail，不再回退到已被禁用的 WalkPath/GoToAny。
             if (Pathfinder.IsPassable(Loc, x, y))
             {
                 PathFindController direct = null;
@@ -687,31 +693,32 @@ namespace StardewEmbodiment
                 catch { direct = null; }
                 if (direct != null)
                 {
-                    Player.controller = direct;
-                    for (int i = 0; i < 600 && Player.controller != null && Player.TilePoint != target; i++)
-                        yield return null;
+                    try
+                    {
+                        Player.controller = direct;
+                        for (int i = 0; i < 600 && Player.controller != null && Player.TilePoint != target; i++)
+                        {
+                            if (Game1.activeClickableMenu != null || Game1.eventUp || Game1.isWarping)
+                                break;
+                            yield return null;
+                        }
+                    }
+                    finally
+                    {
+                        if (ReferenceEquals(Player.controller, direct))
+                            Player.controller = null;
+                    }
                     if (Player.TilePoint == target)
                     {
-                        Player.controller = null;
                         Player.Halt();
                         yield return ActionResult.Success($"已到达 ({x},{y})");
                         yield break;
                     }
-                    Player.controller = null;
+                    Player.Halt();
                 }
             }
-            var goals = Pathfinder.IsPassable(Loc, x, y)
-                ? new List<Point> { target }
-                : Pathfinder.NearestStandTiles(Loc, target, 2);
-            foreach (var s in GoToAny(goals, o, $"({x},{y})"))
-                yield return s;
-            if (!o.Ok)
-            {
-                yield return ActionResult.Fail(o.Message);
-                yield break;
-            }
-            var me = Player.TilePoint;
-            yield return ActionResult.Success(me == target ? $"已到达 ({x},{y})" : $"目标格不可站立，已走到最近的 ({me.X},{me.Y})");
+            var meNow = Player.TilePoint;
+            yield return ActionResult.Fail($"走不到 ({x},{y})（当前 ({meNow.X},{meNow.Y})）");
         }
 
         public static GameLocation ResolveLocation(string name)

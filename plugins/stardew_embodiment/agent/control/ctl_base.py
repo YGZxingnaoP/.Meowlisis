@@ -184,6 +184,8 @@ class ControlBaseMixin:
         self._damage_ts = 0.0
         self._events_ts = 0.0
         self._map_refresh_ts = 0.0
+        self._budget_sleep_ts = 0.0
+        self._budget_waiting_bed = False
         self._map_refresh_ts_by_map: Dict[str, float] = {}
         self._wt_reject_streak: Dict[tuple, int] = {}
         # 同一步最多预跨图 1 次（联机客机 location_hint 与真实小屋地图不同名时防死循环）

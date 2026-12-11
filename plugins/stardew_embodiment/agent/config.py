@@ -128,7 +128,7 @@ class StardewConfig:
     md_mode: str = "hybrid"
 
     llm_decision: bool = True
-    max_llm_calls_per_day: int = 20
+    max_llm_calls_per_day: int = 40
     ui_extra_llm_calls: int = 6
     p0_health_ratio: float = 0.25
     p0_energy_min: int = 8
@@ -210,7 +210,7 @@ class StardewConfig:
                               "checkpoints/movedecision_v3/movedecision_2d.onnx"),
             md_mode=md_mode,
             llm_decision=_bool(pick(agent, "llm_decision", "llm_decision"), True),
-            max_llm_calls_per_day=_int(pick(agent, "max_llm_calls_per_day", "max_llm_calls_per_day"), 20, 1, 200),
+            max_llm_calls_per_day=_int(pick(agent, "max_llm_calls_per_day", "max_llm_calls_per_day"), 40, 1, 200),
             ui_extra_llm_calls=_int(agent.get("ui_extra_llm_calls"), 6, 0, 50),
             p0_health_ratio=_float(agent.get("p0_health_ratio"), 0.25, 0.05, 0.6),
             p0_energy_min=_int(agent.get("p0_energy_min"), 8, 0, 50),

@@ -56,7 +56,7 @@ FIELDS = [
     # ---------------- 决策预算与保命红线 ----------------
     {"key": "agent.llm_decision", "label": "允许主 LLM 参与宏决策", "type": "check", "default": True,
      "help": "关闭后仅保留本地保命动作，不做宏观规划与复杂界面决策"},
-    {"key": "agent.max_llm_calls_per_day", "label": "每日主 LLM 规划上限（游戏天）", "type": "num", "default": 20,
+    {"key": "agent.max_llm_calls_per_day", "label": "每日主 LLM 规划上限（游戏天）", "type": "num", "default": 40,
      "min": 1, "max": 200, "step": 1},
     {"key": "agent.ui_extra_llm_calls", "label": "UI 界面额外应急额度", "type": "num", "default": 6,
      "min": 0, "max": 50, "step": 1,

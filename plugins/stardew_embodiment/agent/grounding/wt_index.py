@@ -184,8 +184,11 @@ class GroundedWorldIndex:
         self._object_cache[map_name] = out
         return out
 
-    def _resource_candidates(self, kind: str, current_map: str, reach: Dict[str, int]) -> List[Dict[str, Any]]:
-        """按动作族挑选真实资源点候选。"""
+    def _resource_candidates(
+        self, kind: str, current_map: str, reach: Dict[str, int],
+        player_pos: Optional[Tuple[int, int]] = None,
+    ) -> List[Dict[str, Any]]:
+        """按动作族挑选真实资源点候选；当前地图优先返回离玩家最近的格，避免死磕角落不可达点。"""
         key = {"tree": "trees", "rock": "rocks", "debris": "debris"}[kind]
         label = {"trees": "树木", "rocks": "石块", "debris": "杂草树枝"}[key]
         maps = [current_map] + [m for m in sorted(reach, key=reach.get) if m != current_map]
@@ -194,9 +197,12 @@ class GroundedWorldIndex:
             payload = self._w().map_payload(m)
             if payload is None:
                 continue
-            tiles = self._map_objects(m)[key]
+            tiles = list(self._map_objects(m)[key])
             if not tiles:
                 continue
+            if m == current_map and player_pos is not None:
+                px, py = int(player_pos[0]), int(player_pos[1])
+                tiles.sort(key=lambda t: abs(int(t["x"]) - px) + abs(int(t["y"]) - py))
             out.append({
                 "map_name": m,
                 "area_type": "resource_area",
@@ -209,6 +215,7 @@ class GroundedWorldIndex:
     def build_brief_for_step(
         self, step: MacroPlanStep, current_map: str, weather: str,
         clock: Any = 600, target_name: Optional[str] = None,
+        player_pos: Optional[Tuple[int, int]] = None,
     ) -> Dict[str, Any]:
         """按小计划语义检索真实候选，控制 ~700 tokens 适配 1.7B 推理。"""
         hint = step.target_hint
@@ -248,7 +255,9 @@ class GroundedWorldIndex:
             brief[key] = out[:limit]
 
         if kind in ("tree", "rock", "debris"):
-            add_candidates("resource_candidates", self._resource_candidates(kind, current_map, reach), limit=5)
+            add_candidates("resource_candidates",
+                           self._resource_candidates(kind, current_map, reach, player_pos=player_pos),
+                           limit=5)
 
         elif kind == "water_shore":
             spots = self.fishing_spots()

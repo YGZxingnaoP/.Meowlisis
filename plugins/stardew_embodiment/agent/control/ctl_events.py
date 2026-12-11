@@ -112,11 +112,39 @@ class ControlEventsMixin:
             self.last_error = f"补写日记失败：{exc}"
 
     def _on_new_day(self) -> None:
-        """跨天清理计划与任务状态。"""
+        """跨天清理计划与任务状态，避免上一天的失败/活动污染新一天。"""
         self._cancel_task()
         self.macro = None
         self.macro_queue.clear()
         self.active_step = None
+        self._sticky_user_goal = ""
+        self._sticky_user_ts = 0.0
+        self._task_review_pending = False
+        self._last_task_brief = {}
+        self._window_miss_count = 0
+        self.last_result = None
+        self._recent_activities = []
+        self.last_error = ""
+        self._wt_reject_streak.clear()
+        self._fail_streaks = {}
+        self._kind_fail_until = {}
+        self._loop_guard_notice = ""
+        self._last_escalation = ""
+        self._escalate_until = 0.0
+        self._idle_until = 0.0
+        self._reground_tries = {}
+        self._travel_tries.clear()
+        self._p0_action = ""
+        self._p0_reason = ""
+        self._p0_ts = 0.0
+        self._budget_sleep_ts = 0.0
+        self._budget_waiting_bed = False
+        self._current_step_kind = ""
+        self._current_step_intent = ""
+        self._last_dialogue = ""
+        self._dialogue_transcript = []
+        self._last_ui = {}
+        self._last_ui_actions = []
 
     def _emit_moment(self, moment: Dict[str, Any]) -> None:
         if self.memory is not None and getattr(self.memory, "_day_stamp", ""):

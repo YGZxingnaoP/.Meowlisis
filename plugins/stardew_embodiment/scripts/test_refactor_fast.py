@@ -242,6 +242,22 @@ def test_farm_task() -> bool:
                str([c[0] for c in rest.commands]))
     ok &= check("FarmTask 矩形边缘正确", all(c[1].get("x2") == 14 and c[1].get("y2") == 15 for c in rest.commands))
     ok &= check("FarmTask 不用固定 10x10", all(c[1].get("x2", 0) - c[1].get("x1", 0) == 4 for c in rest.commands))
+
+    # 默认 ops 包含 water；雨天/无需浇水（thirsty=0）时直接跳过不判失败
+    rain_rest = FarmRest()
+    rain_rest.farm = {"debris": 20, "empty_dirt": 0, "thirsty": 0, "ready": 0}
+    rain_task = FarmTask(executor=FarmExec(rain_rest), world=FarmWorld(), rest=rain_rest,
+                         plan={"plot_id": "P1", "width": 4, "height": 4, "seed": "Parsnip Seeds"})
+    steps_ok = True
+    for _ in range(8):
+        if rain_task.done:
+            break
+        r = rain_task.step()
+        steps_ok &= bool(r.ok)
+    ok &= check("FarmTask 雨天 thirsty=0 时默认流程跳过浇水且不失败",
+                rain_task.done and steps_ok and "所有农活步骤已执行" in rain_task.stop_reason
+                and [c[0] for c in rain_rest.commands] == ["clear_area", "till_area", "plant_seeds"],
+                f"done={rain_task.done} stop={rain_task.stop_reason} cmds={[c[0] for c in rain_rest.commands]}")
     return ok
 
 

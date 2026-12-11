@@ -60,12 +60,14 @@ def _classify_chat_relevance(text: str) -> str:
 class StardewControlTool(TriggerTool):
     name = "stardew_embodiment_control"
     description = (
-        "开关星露谷数字人、传递游玩建议，或按需回忆星露谷日记与记忆、查看当前宏计划队列。"
-        "正在游玩且用户只问在干嘛/心情时无需调用，直接读后台状态即可。"
+        "控制星露谷后台游玩进程（start 开始 / stop 停止 / suggest 传递玩家游玩建议 / recall 回忆日记 / status 查状态）。"
+        "重要：星露谷后台线程看不到普通聊天回复，只要用户提出游玩建议、提醒、纠偏或改目标"
+        "（如浇水、别犁地、出货、种地、下矿、钓鱼、睡觉、停下），必须调用本工具"
+        "（action='suggest' + suggestion，或 action='stop'），只口头答应不会在游戏里生效。"
     )
     parameters = {
         "action": {"type": "string", "enum": ["start", "stop", "suggest", "recall", "status"]},
-        "suggestion": {"type": "string", "description": "玩家给角色的自然语言建议"},
+        "suggestion": {"type": "string", "description": "转述给后台星露谷角色的具体游玩建议或纠偏（action='suggest' 时必填）"},
     }
     required = ["action"]
     channels = (CHANNEL_MAIN, CHANNEL_QQ)
@@ -130,8 +132,12 @@ class StardewControlTool(TriggerTool):
         if action == "status":
             return plugin.controller.live_context.render_prompt_hint(mode="focused") or "现在没有在玩星露谷。"
         if suggestion:
+            if not plugin.controller.playing:
+                return "我现在还没打开星露谷，要不要先让我进游戏？"
+            if not plugin.controller._can_ui_llm():
+                return f"收到「{suggestion}」，但今天星露谷的决策额度已经用完，等游戏跨天后再执行。"
             plugin.push_user_suggestion(suggestion)
-            return f"收到啦，我把「{suggestion}」记进当前打算里，忙完手头这步就安排。"
+            return f"收到啦，我把「{suggestion}」传给游戏里的自己了，马上按这个来。"
         return plugin.controller.live_context.render_prompt_hint(mode="focused")
 
 class Plugin(ToolboxPlugin):
@@ -544,6 +550,8 @@ class Plugin(ToolboxPlugin):
                               ok=False, force=True, errors=[self.mp_sync_error[:240]])
 
     def push_user_suggestion(self, text: str) -> None:
+        self._runtime_log("user_suggestion", text=str(text or "")[:120],
+                          playing=bool(self.controller.playing))
         self.controller.push_user_suggestion(text)
 
     def prompt_hint(self) -> str:
@@ -554,8 +562,11 @@ class Plugin(ToolboxPlugin):
                 "调用 stardew_embodiment_control(action='start'|'recall')；平时严禁无故提及。"
             )
         base = (
-            "- 星露谷插件（后台游玩中）：仅在用户要求暂停或提游玩建议时调用 stardew_embodiment_control；"
-            "用户问在干嘛/心情/游戏时参考下方后台状态，聊无关日常话题时请完全忽略下方游戏状态。"
+            "- 星露谷插件（后台游玩中）：后台游戏线程看不到普通聊天回复。\n"
+            "  · 只要用户提出任何游玩建议、提醒、纠偏或新目标（如“去浇水”、“别犁地”、“出货”、“去挖矿”、“停下来”），"
+            "必须调用 stardew_embodiment_control(action='suggest', suggestion='用户具体要求')（要求停止则 action='stop'），"
+            "绝不能只口头答应不调工具；\n"
+            "  · 用户仅问在干嘛/心情/近况时直接参考下方状态回答；聊无关日常话题时请忽略下方游戏状态。"
         )
         hint = self.controller.live_context.render_prompt_hint(mode="background")
         plan = self.controller.plan_summary()

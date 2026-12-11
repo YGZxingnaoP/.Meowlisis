@@ -10,7 +10,7 @@ from .game_clock import clock_minutes, parse_clock
 from .rest_client import StardewRestClient, StardewRestError
 from .world_data import WorldData
 
-DEFAULT_OPS = ("clear", "till", "plant")
+DEFAULT_OPS = ("clear", "till", "plant", "water")
 LIMITS = {"clear": 60, "till": 80, "plant": 200, "water": 300, "harvest": 300}
 
 @dataclass
@@ -93,7 +93,8 @@ class FarmTask:
             self.y1, self.y2 = self.y2, self.y1
         if not self.seed:
             self.seed = self._first_seed_name()
-        if self.x1 == self.x2 and self.y1 == self.y2 and not self.plot_id:
+        non_rect_only = bool(self.ops) and all(op in ("water", "harvest", "ship") for op in self.ops)
+        if self.x1 == self.x2 and self.y1 == self.y2 and not self.plot_id and not non_rect_only:
             self.done = True
             self.stop_reason = "没有可用的农田地块"
 
@@ -222,6 +223,20 @@ class FarmTask:
             result.ok = True
             result.message = "这块地没有草/石头，跳过 clear"
             return result
+        if op == "water" and "thirsty" in before and int(before.get("thirsty") or 0) <= 0:
+            self.op_index += 1
+            self.batches = []
+            self.batch_index = 0
+            result.ok = True
+            result.message = "农场没有需要浇水的作物（雨天或已浇完），跳过 water"
+            return result
+        if op == "harvest" and "ready" in before and int(before.get("ready") or 0) <= 0:
+            self.op_index += 1
+            self.batches = []
+            self.batch_index = 0
+            result.ok = True
+            result.message = "农场没有可收获的成熟作物，跳过 harvest"
+            return result
         cmd, args = "", {}
         if op == "clear":
             cmd, args = "clear_area", {"x1": x1, "y1": y1, "x2": x2, "y2": y2}
@@ -271,12 +286,16 @@ class FarmTask:
             self.stop_reason = f"{op} 失败：{result.message}"
             result.ok = False
             return result
-        if op == "clear" and ("没有可以清理" in result.message or "清理了 0" in result.message):
+        if (
+            (op == "clear" and ("没有可以清理" in result.message or "清理了 0" in result.message))
+            or (op == "water" and "没有需要浇水的作物" in result.message)
+            or (op == "harvest" and "没有可以收获的作物" in result.message)
+        ):
             self.op_index += 1
             self.batches = []
             self.batch_index = 0
             result.ok = True
-            result.message = result.message or "这块地没有可清理物，跳过 clear"
+            result.message = result.message or f"无需执行，跳过 {op}"
             return result
         try:
             after = dict((self.rest.state().get("meta") or {}).get("farm") or {})

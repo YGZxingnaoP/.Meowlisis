@@ -100,11 +100,41 @@ class WorldFarmMixin:
             if not diggable:
                 return []
             objects = {(int(o.get("x") or 0), int(o.get("y") or 0)) for o in (loc.get("objects") or [])}
-            features = {(int(t.get("x") or 0), int(t.get("y") or 0)) for t in (loc.get("terrain_features") or [])}
+            clearable_objs = set()
+            for o in loc.get("objects") or []:
+                nm = str(o.get("name") or "")
+                if nm in ("Stone", "Weeds", "Twig") or bool(o.get("is_spawned_object")):
+                    clearable_objs.add((int(o.get("x") or 0), int(o.get("y") or 0)))
+            features = set()
+            clearable_feats = set()
+            for t in loc.get("terrain_features") or []:
+                pos = (int(t.get("x") or 0), int(t.get("y") or 0))
+                typ = str(t.get("type") or "")
+                features.add(pos)
+                if typ in ("Grass", "HoeDirt"):
+                    clearable_feats.add(pos)
+                elif typ == "Tree" and int(t.get("growth") or 0) <= 3:
+                    clearable_feats.add(pos)
+            permanent = set()
+            for c in loc.get("resource_clumps") or []:
+                bx, by = int(c.get("x") or 0), int(c.get("y") or 0)
+                bw, bh = int(c.get("width") or 2), int(c.get("height") or 2)
+                for yy in range(by, by + max(1, bh)):
+                    for xx in range(bx, bx + max(1, bw)):
+                        permanent.add((xx, yy))
+            for b in loc.get("buildings") or []:
+                bx, by = int(b.get("x") or 0), int(b.get("y") or 0)
+                bw, bh = int(b.get("width") or 1), int(b.get("height") or 1)
+                for yy in range(by, by + max(1, bh)):
+                    for xx in range(bx, bx + max(1, bw)):
+                        permanent.add((xx, yy))
+            clearable = clearable_objs | clearable_feats
             obstacles = objects | features
 
-            def passable(x: int, y: int) -> bool:
+            def usable(x: int, y: int) -> bool:
                 if not (0 <= x < width and 0 <= y < height):
+                    return False
+                if (x, y) not in diggable or (x, y) in permanent:
                     return False
                 if passability:
                     try:
@@ -112,15 +142,19 @@ class WorldFarmMixin:
                     except (IndexError, TypeError):
                         return False
                     if isinstance(cell, dict):
-                        return bool(cell.get("passable")) and not bool(cell.get("touch_warp"))
-                    return bool(cell)
+                        if bool(cell.get("touch_warp")):
+                            return False
+                        if bool(cell.get("passable")):
+                            return True
+                        return (x, y) in clearable
+                    return bool(cell) or (x, y) in clearable
                 return True
 
             pref = [[0] * (width + 1) for _ in range(height + 1)]
             for y in range(height):
                 row_sum = 0
                 for x in range(width):
-                    row_sum += 1 if ((x, y) in diggable and passable(x, y)) else 0
+                    row_sum += 1 if usable(x, y) else 0
                     pref[y + 1][x + 1] = pref[y][x + 1] + row_sum
 
             def rect_valid(x: int, y: int, w: int, h: int) -> bool:
@@ -137,7 +171,7 @@ class WorldFarmMixin:
             if farmhouse is None:
                 farmhouse = (64, 15)
 
-            sizes = ((10, 10), (8, 8), (6, 6), (5, 6), (4, 5))
+            sizes = ((10, 10), (8, 8), (6, 6), (5, 6), (4, 5), (3, 4), (3, 3))
             cands: List[Dict[str, Any]] = []
             for (w, h) in sizes:
                 step = 2

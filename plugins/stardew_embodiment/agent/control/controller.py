@@ -1,6 +1,7 @@
 """StardewAgentController 组合类：tick 主循环 + WT 接地/执行。"""
 from __future__ import annotations
 
+import copy
 import json
 import re
 import time
@@ -114,6 +115,7 @@ class StardewAgentController(
             return {"replan": "ui_dialogue"}
 
         if self.pending_user_intent:
+            self._budget_waiting_bed = False
             intent, self.pending_user_intent = self.pending_user_intent, None
             self._replan(user_intent=intent)
             return {"replan": intent}
@@ -127,6 +129,15 @@ class StardewAgentController(
             if not self.macro_queue:
                 self._idle_until = time.time() + 60.0
                 return {"wait": True, "backoff_sec": 60, "after": "task_review"}
+
+        # 联机白天预算耗尽待睡态：人在屋里轻轮询，不刷日志、不阻塞队友聊天/快回；
+        # 一旦有队友上床、队友全下线，或到 22:00（兼容挂机服）就立刻上床睡觉。
+        if not self.active_step and not self.macro_queue and getattr(self, "_budget_waiting_bed", False):
+            if self._budget_ready_to_sleep(meta):
+                self._budget_waiting_bed = False
+                self._sleep_on_budget(meta=meta)
+                return {"budget_sleep": True}
+            return {"budget_waiting_bed": True}
 
         if not self.active_step and not self.macro_queue:
             if time.time() >= getattr(self, "_idle_until", 0.0):
@@ -674,6 +685,14 @@ class StardewAgentController(
             if not mapped:
                 raise WTError(boundary)
             wt_cur = mapped
+        # 客机小屋会被喂成 FarmHouse；location_hint 若也写的是真实小屋名，必须同步映射，
+        # 否则 WT 输出 FarmHouse 会被校验判成“和 hint 不一致”连续拒收。
+        wt_step = step
+        if self.mp.active and wt_cur != cur:
+            hint = str(getattr(getattr(step, "target_hint", None), "location_hint", "") or "")
+            if hint and hint == cur:
+                wt_step = copy.deepcopy(step)
+                wt_step.target_hint.location_hint = wt_cur
         # 树/石/作物/采集类目标：WT 的候选来自 WorldData；单机没有热同步，
         # 先刷新当前地图，避免拿已经砍掉的树当目标（执行器会对着空地挥斧头）。
         step_kind = str(getattr(getattr(step, "target_hint", None), "kind", "") or "")
@@ -722,7 +741,8 @@ class StardewAgentController(
         local_ents = [e for e in local_ents if str(e.get("map") or "") == cur]
         raw_free = max(0, int(player.get("inventory_slots") or 12) - int(player.get("used_slots") or 0))
         step_kind = str(getattr(getattr(step, "target_hint", None), "kind", "") or "")
-        wt_free = max(1, raw_free) if step_kind in ("shipping_bin", "chest", "shop") else raw_free
+        no_slot_kinds = ("shipping_bin", "chest", "shop", "pet", "animal", "npc", "tv", "home")
+        wt_free = max(1, raw_free) if step_kind in no_slot_kinds else raw_free
         extra = {
             # 训练分布里正例恒为 True；真实缺鱼竿的 water_shore 已在上面本地拦下。
             "has_rod": True,
@@ -740,7 +760,7 @@ class StardewAgentController(
         extra["mine_level"] = int(mine_match.group(1)) if mine_match else 0
         wt_started = time.time()
         wt_out, report = self.wt.ground_step(
-            step, wt_cur, pos,
+            wt_step, wt_cur, pos,
             "rain" if game.get("raining") else ("snow" if game.get("snowing") else "sun"),
             int(game.get("time") or 600), tools, local_objs, local_ents, extra,
         )

@@ -148,11 +148,17 @@ class ControlPlanningMixin:
              "pos": [n.get("x"), n.get("y")]}
             for n in (meta.get("npcs") or [])[:8]
         ]
-        pets = [
-            {"name": p.get("name"), "map": p.get("location") or p.get("map"),
-             "pos": [p.get("x"), p.get("y")], "petted_today": p.get("petted_today")}
-            for p in (meta.get("pets") or [])
-        ]
+        pets = []
+        for p in (meta.get("pets") or []):
+            item: Dict[str, Any] = {
+                "name": p.get("name"),
+                "map": p.get("location") or p.get("map"),
+                "pos": [p.get("x"), p.get("y")],
+            }
+            # 只在确实已摸过时标注，避免 "petted_today": false 给主 LLM 制造“每日打卡”暗示
+            if p.get("petted_today"):
+                item["petted_today"] = True
+            pets.append(item)
         cur = str(player.get("location") or "")
         clock_int = int(game.get("time") or 600)
         tb = time_brief(clock_int)
@@ -278,6 +284,108 @@ class ControlPlanningMixin:
         """生成高层能力表。"""
         return build_capabilities(inventory, player, machines, action_tiles, festival, furniture, event_up)
 
+    def _budget_ready_to_sleep(self, meta: Optional[Dict[str, Any]] = None) -> bool:
+        """联机预算耗尽后是否应立刻上床：单机/无队友/有队友已上床/到晚间 22:00。"""
+        if not self.mp.active:
+            return True
+        others = self.mp.other_players()
+        if not others:
+            return True
+        if any(p.get("in_bed") for p in others):
+            return True
+        clock = 0
+        if isinstance(meta, dict):
+            try:
+                clock = int((meta.get("game") or {}).get("time") or 0)
+            except (TypeError, ValueError):
+                clock = 0
+        if not clock:
+            try:
+                clock = int(((self.rest.state().get("meta") or {}).get("game") or {}).get("time") or 0)
+            except (StardewRestError, TypeError, ValueError):
+                clock = 0
+        return clock >= 2200
+
+    def _sleep_on_budget(self, meta: Optional[Dict[str, Any]] = None) -> None:
+        """预算耗尽不空等：先回家；联机白天队友还在干活则在屋里轻待命（不阻塞聊天），
+        一旦有队友上床、队友下线或到 22:00 就立刻本地上床跨天恢复额度。"""
+        now = time.time()
+        if now - float(getattr(self, "_budget_sleep_ts", 0.0) or 0.0) < 300.0:
+            self._idle_until = now + 60.0
+            return
+        self._budget_sleep_ts = now
+        self.last_error = ""
+        self.live_context.current_activity = "今天的主 LLM 额度用完了，先回家休息"
+        home = self.mp_home()
+
+        def _state_meta() -> Dict[str, Any]:
+            try:
+                return dict(self.rest.state().get("meta") or {})
+            except StardewRestError:
+                return {}
+
+        started = time.time()
+        cur_meta = dict(meta) if isinstance(meta, dict) and meta else _state_meta()
+        loc = str(((cur_meta.get("player") or {}).get("location")) or "")
+        if not loc or loc != home:
+            if self.executor is None:
+                self.last_error = "预算耗尽自动睡觉失败：executor 未装配，无法回家"
+                self._idle_until = time.time() + 300.0
+                self._log_runtime("budget_sleep", ok=False, elapsed=0.0,
+                                  error=self.last_error[:240])
+                return
+            travel = ExecResult(mode="budget_go_home")
+            if not self.executor._travel(home, travel, self._set_progress, exact_map=True):
+                self.last_error = f"预算耗尽回家失败：{travel.message[:160]}"
+                self._idle_until = time.time() + 300.0
+                self._log_runtime("budget_sleep", ok=False, elapsed=round(time.time() - started, 3),
+                                  error=self.last_error[:240])
+                return
+            cur_meta = _state_meta()
+            if cur_meta:
+                self.mp.update(cur_meta)
+            loc = str(((cur_meta.get("player") or {}).get("location")) or "")
+            if loc != home:
+                self.last_error = f"预算耗尽回家失败：仍在 {loc or '未知地图'}"
+                self._idle_until = time.time() + 300.0
+                self._log_runtime("budget_sleep", ok=False, elapsed=round(time.time() - started, 3),
+                                  error=self.last_error[:240])
+                return
+
+        # 联机白天队友都在干活：留在屋里轻量待命（不阻塞 420s、不刷日志），
+        # 队友上床或 22:00 后由 tick() 秒级触发上床，期间聊天快回与用户建议照常响应。
+        if not self._budget_ready_to_sleep(cur_meta):
+            self._budget_waiting_bed = True
+            self._budget_sleep_ts = 0.0
+            self._idle_until = 0.0
+            self.live_context.current_activity = "今日额度已用完，已回屋休息，等队友准备睡觉"
+            clock = int((cur_meta.get("game") or {}).get("time") or 0)
+            self._log_runtime("budget_sleep", ok=True, waiting=True,
+                              elapsed=round(time.time() - started, 3),
+                              reason="teammates_working_daytime", clock=clock, location=loc)
+            return
+
+        self._budget_waiting_bed = False
+        self.live_context.current_activity = "今天的主 LLM 额度用完了，先睡觉，明天再继续"
+        args = {"house": home} if self.mp.active else {}
+        timeout = 420.0 if self.mp.active else 300.0
+        try:
+            ack = self.rest.command("sleep", args, timeout=timeout)
+        except StardewRestError as exc:
+            self.last_error = f"预算耗尽自动睡觉失败：{type(exc).__name__}: {exc}"
+            self._idle_until = time.time() + 300.0
+            self._log_runtime("budget_sleep", ok=False, elapsed=round(time.time() - started, 3),
+                              error=self.last_error[:240])
+            return
+        ok = bool(ack.get("ok"))
+        if ok:
+            self._idle_until = time.time() + 30.0
+        else:
+            self.last_error = f"预算耗尽自动睡觉未被游戏接受：{str(ack.get('result') or '')[:200]}"
+            self._idle_until = time.time() + 300.0
+        self._log_runtime("budget_sleep", ok=ok, elapsed=round(time.time() - started, 3),
+                          message=str(ack.get("result") or "")[:240])
+
     def _request_macro_plan(self, user_intent: Optional[str] = None, reason: str = "") -> None:
         """请求主 LLM 宏计划并严格解析。"""
         started = time.time()
@@ -292,12 +400,19 @@ class ControlPlanningMixin:
         brief = self._state_brief()
         # 统一用规范化的 day_stamp（不含星期），避免与快照路径格式不一致导致账本反复清零
         self.ledger.start_day(str(getattr(self.live_context, "day_stamp", "") or brief.get("game_day") or ""))
-        if not self._can_main_llm():
-            self.live_context.current_activity = "主 LLM 预算耗尽，保留当前界面/状态"
+        can_plan = self._can_ui_llm() if user_intent else self._can_main_llm()
+        if not can_plan:
+            self.live_context.current_activity = "主 LLM 预算耗尽，先睡觉到明天"
+            self._cancel_task()
+            self.macro = None
+            self.macro_queue.clear()
             self.active_step = None
-            # 预算耗尽后不要每个 tick 都重试：否则日志刷屏、白耗 CPU，也没法恢复。
+            self.last_error = ""
+            # 预算耗尽后不要每个 tick 都重试；有 LLM 时直接本地睡觉跨天，不空等。
             self._idle_until = time.time() + 60.0
             _log("budget_exhausted", calls_today=self.ledger.calls_today)
+            if self.llm_chat_fn is not None:
+                self._sleep_on_budget()
             return
         system = (
             "你是星露谷数字人「星露谷中的自己」的决策者。只输出一个 JSON 对象：\n"
@@ -319,7 +434,7 @@ class ControlPlanningMixin:
             "决策顺序：1) 有 user_intent 只做它，缺前提最多补 1 步前置；2) 没有就自己决定此刻最值得做的一件事；"
             "3) 确实无事才 wait。\n"
             "从 state 里真实存在的人/宠物/地点/物品自己决定；不要按固定的活动顺序，也不要默认某一种活动。\n"
-            "pets[].petted_today=true 表示今天已经摸过，不要再摸，换别的互动；没有这个标记才考虑摸。\n"
+            "摸宠物只是顺路可选的轻松互动，不是每天开局的必做任务；标注 petted_today=true 说明今天已摸过无需重复，雨天宠物多在室内不必专门去找。\n"
             "recent_activities 里如果同一类活动已经连续多次，考虑换一件不同的事；只是提示，不强制。\n"
             "state.passed_out / knocked_out_notice / survival_notice 非空时，说明上一天被打晕、晕倒或保命跑回家；"
             "系统只给事实，感受和记忆由你自己写进 notes/日记；先确认钱/背包损失，不要当成正常睡醒。\n"
@@ -335,7 +450,8 @@ class ControlPlanningMixin:
             "  节日：普通节日进场用 festival_action(action=enter)；冬日夜市（冬 15–17 日 17:00 后）是可选的，"
             "不是必须去。想去就 capability=\"go_map\"、params={\"map\":\"Beach\"}；已经在夜市时摊位用 "
             "area_exploration 逛，不要用 shop/festival 目标；不想逛就 go_map 离开或回农场，不要反复试同一个目标。\n"
-            "出货规则：指定出货某几样东西用 goal_type=\"capability\"、params={\"capability\":\"ship_items\",\"items\":[\"沙丁鱼\",\"木材\"]}；全部非工具出货用 capability=\"ship_all\"。\n"
+            "出货规则：ship_items(items=[...]) 只出货你列出的具体物品；ship_all 会把背包里所有非工具物品（含种子、食物、材料）全部放进出货箱，想保留种子/食物时请用 ship_items 指定要卖的物品。\n"
+            "农田状态：state.farm.thirsty 表示需要浇水的作物数，state.farm.ready 表示可收获数；是否浇水、什么时候浇由你结合天气与体力自行决定。\n"
             "睡觉规则：未到 20:00 且体力 > 40 时不要规划 home/sleep 步骤，除非用户明确要求。\n"
             "价格/材料没有现成数据时自己估、自己记在 notes；猜错就按游戏失败结果自己承担、自己改。\n"
             "时间：state.game_clock 是游戏刻 HH:MM；现实换算见 real_time_note。要限时就把 stop_condition 写成 "
@@ -344,7 +460,7 @@ class ControlPlanningMixin:
             "- 矿洞：{\"mine\":{\"game_hours\":3,\"target_floor\":10,\"target_ores\":10}}；"
             "挖到点/受阻后再让你审查是否继续。\n"
             "- 农田：{\"farm\":{\"plot_id\":\"P3\",\"width\":5,\"height\":6,\"seed\":\"防风草种子\","
-            "\"ops\":[\"clear\",\"till\",\"plant\"]}}；地块从 state.farm.plots 选，宽高按种子数决定，别把田开小。\n"
+            "\"ops\":[\"clear\",\"till\",\"plant\",\"water\"]}}；地块从 state.farm.plots 选，ops 可自由组合 clear/till/plant/water/harvest，宽高按种子数决定，别把田开小。\n"
             "- 机器：{\"machine\":{}} 收产物；{\"machine\":{\"item\":\"铜矿石\"}} 给空机器放料。"
             "按 state.machines 的数量决定值不值得去。\n"
             "notes：你自己记的短记（价格猜测、升级结论等），可错；按之后的对话框/失败结果自己改，≤200字。\n"

@@ -992,6 +992,107 @@ def main() -> int:
           (not skipped) and calls_after_skip == 0 and force_rest.location_calls == 1,
           f"skipped={skipped} calls={force_rest.location_calls}")
 
+    # 29) 联机预算耗尽：白天队友干活时回屋轻待命不阻塞；队友上床或到 22:00 立刻上床睡
+    class _BudgetRest:
+        def __init__(self, clock=1400, host_in_bed=False):
+            self.loc = "Farm"
+            self.clock = clock
+            self.host_in_bed = host_in_bed
+            self.commands = []
+
+        def state(self):
+            return {
+                "ready": True,
+                "save": "mp_test",
+                "meta": {
+                    "game": {"year": 1, "season": "spring", "day": 9, "time": self.clock},
+                    "player": {"location": self.loc, "tile_x": 5, "tile_y": 5,
+                               "health": 100, "max_health": 100, "energy": 200, "max_energy": 270},
+                    "inventory": [],
+                    "pets": [{"name": "Apples", "location": "FarmHouse", "x": 8, "y": 8, "petted_today": False}],
+                    "multiplayer": {
+                        "is_host": False,
+                        "mode": "hybrid",
+                        "home_map": "FarmHouse_me",
+                        "players": [
+                            {"name": "Me", "is_host": False, "is_me": True, "map": self.loc, "pos": [5, 5], "in_bed": False},
+                            {"name": "Friend", "is_host": True, "is_me": False, "map": "Farm", "pos": [20, 20], "in_bed": self.host_in_bed},
+                        ],
+                        "houses": [],
+                        "chat_inbox": {"seq": 0, "unread": []},
+                        "ready_check": {"active": False},
+                    },
+                },
+            }
+
+        def command(self, tool, args, timeout=60.0, **kw):
+            self.commands.append((tool, args))
+            return {"ok": True, "result": "成功：上床睡觉了"}
+
+        def events(self):
+            return []
+
+    class _BudgetExec:
+        def __init__(self, rest):
+            self.rest = rest
+            self.traveled = []
+
+        def _travel(self, dest, result, progress=None, exact_map=False):
+            self.traveled.append((dest, exact_map))
+            self.rest.loc = dest
+            return True
+
+    b_rest = _BudgetRest(clock=1400, host_in_bed=False)
+    b_exec = _BudgetExec(b_rest)
+    b_ctl = StardewAgentController(rest=b_rest, world=None, wt_service=None,
+                                   executor=b_exec, memory=None,
+                                   llm_chat_fn=lambda _m: "{}", config={})
+    b_ctl.mp.update(b_rest.state()["meta"])
+    brief_pets = b_ctl._state_brief().get("pets") or []
+    check("未摸宠物不输出 petted_today=False 打卡灯",
+          len(brief_pets) == 1 and "petted_today" not in brief_pets[0],
+          str(brief_pets))
+
+    b_ctl.live_context.day_stamp = "Y1-spring-09"
+    b_ctl.ledger.start_day("Y1-spring-09")
+    b_ctl.ledger.calls_today = b_ctl.max_llm_calls_day
+    b_ctl._request_macro_plan()
+    check("联机白天队友干活：回屋待命、不阻塞调 sleep",
+          b_exec.traveled == [("FarmHouse_me", True)]
+          and b_ctl._budget_waiting_bed is True
+          and not b_rest.commands,
+          f"traveled={b_exec.traveled} waiting={b_ctl._budget_waiting_bed} cmds={b_rest.commands}")
+
+    # 队友还在干活且还是白天：tick 保持待命，不发 sleep
+    b_ctl._live_refresh_ts = time.time()
+    out_wait = b_ctl.tick()
+    check("待命期间白天 tick 轻量保持等待",
+          out_wait.get("budget_waiting_bed") is True and not b_rest.commands,
+          str(out_wait))
+
+    # 队友一上床：下一 tick 立刻跟睡
+    b_rest.host_in_bed = True
+    out_sleep = b_ctl.tick()
+    check("队友上床后下一 tick 立刻触发 sleep",
+          out_sleep.get("budget_sleep") is True
+          and b_rest.commands == [("sleep", {"house": "FarmHouse_me"})]
+          and b_ctl._budget_waiting_bed is False,
+          f"out={out_sleep} cmds={b_rest.commands}")
+
+    # 挂机服务器场景：host 一直不在床，到 22:00 自动上床
+    b_rest2 = _BudgetRest(clock=2200, host_in_bed=False)
+    b_rest2.loc = "FarmHouse_me"
+    b_ctl._budget_sleep_ts = 0.0
+    b_ctl._budget_waiting_bed = True
+    b_ctl.rest = b_rest2
+    b_ctl.mp.update(b_rest2.state()["meta"])
+    out_late = b_ctl.tick()
+    check("晚间 22:00 即使挂机服 host 未上床也自动睡",
+          out_late.get("budget_sleep") is True
+          and b_rest2.commands == [("sleep", {"house": "FarmHouse_me"})],
+          f"out={out_late} cmds={b_rest2.commands}")
+    b_ctl.mp._meta = {}
+
     passed = sum(1 for r in results if r)
     print(f"\n结果：{passed}/{len(results)} 通过")
     return 0 if passed == len(results) else 1

@@ -73,7 +73,7 @@ def test_runtime() -> None:
         rest=rest, world=w, memory=mem,
         llm_chat_fn=lambda m: (calls.append(1), "{}")[1],
     )
-    ctl.ledger.calls_today = 20
+    ctl.ledger.calls_today = ctl.max_llm_calls_day
     for mt, ex in (
         ("ShippingMenu", {}),
         ("LevelUpMenu", {"is_profession_chooser": False, "choices": []}),

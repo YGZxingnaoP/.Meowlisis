@@ -308,7 +308,13 @@ class ExecutorPrimitivesMixin:
             after_farm = dict((self._meta().get("farm") or {}))
             key = {"harvest": "ready", "water_crops": "thirsty",
                    "plant_seeds": "empty_dirt", "till_area": "empty_dirt"}[cmd]
-            if int(before_farm.get(key) or 0) == int(after_farm.get(key) or 0):
+            before_val = int(before_farm.get(key) or 0)
+            after_val = int(after_farm.get(key) or 0)
+            already_none = (
+                (cmd == "water_crops" and (before_val == 0 or "没有需要浇水的作物" in result.message))
+                or (cmd == "harvest" and (before_val == 0 or "没有可以收获的作物" in result.message))
+            )
+            if before_val == after_val and not already_none:
                 result.message = (result.message + f"（农场 {key} 未变化，判定没有实际动作）")[:400]
                 result.ok = False
                 result.needs_escalation = True

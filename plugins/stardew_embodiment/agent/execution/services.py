@@ -222,7 +222,7 @@ def ship_all(executor, rest: StardewRestClient, progress: Optional[ProgressFn] =
     if failed:
         return _fail(moved, "部分物品未能放进发货箱：" + "；".join(failed))
     moved.ok = True
-    moved.message = f"已把 {len(names)} 种非工具物品放进发货箱"
+    moved.message = f"已把 {len(names)} 种非工具物品放进发货箱：{'、'.join(names)}"
     return moved
 
 
