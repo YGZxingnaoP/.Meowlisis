@@ -189,7 +189,11 @@ class WorldFarmMixin:
             if self._crop_index is not None:
                 return self._crop_index
             idx: Dict[str, List[Dict[str, Any]]] = {}
-            for m in self.map_names():
+            # 只扫真正的种植地图；Forest 的春季大葱是野外 HoeDirt，不是农田作物，
+            # 不能进 crop_index，否则第二天会污染 WT 的 crop_maps。
+            for m in ("Farm", "Greenhouse", "IslandWest", "IslandNorth"):
+                if not self.has_map(m):
+                    continue
                 try:
                     crops = self.crops(m)
                 except Exception:

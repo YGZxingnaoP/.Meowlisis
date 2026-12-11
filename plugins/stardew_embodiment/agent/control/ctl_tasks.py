@@ -16,6 +16,7 @@ class ControlTasksMixin:
     def _task_rejected(self, step: MacroPlanStep, reason: str) -> str:
         """WT 拒收/合法升级：清步并交主 LLM，禁止继续落回 _ground_and_execute。"""
         self.last_error = reason
+        self._log_runtime("wt_reject", source="task", step=step.step_id, reason=str(reason)[:400])
         step.status = "escalated"
         self.active_step = None
         self._escalate(ExecResult(ok=False, needs_escalation=True, escalation_reason=reason))
@@ -83,14 +84,9 @@ class ControlTasksMixin:
             return "started"
         farm = params.get("farm")
         if isinstance(farm, dict):
-            if self.wt is None:
-                raise RuntimeError("FarmTask 启动前 WT 未装配")
-            try:
-                wt_out, _report, _meta = self._ground_step(step)
-            except WTError as exc:
-                return self._task_rejected(step, f"WT 拒收，无法启动农活：{exc}")
-            if wt_out.destination_resolution_mode == "escalate_to_main_llm" or wt_out.needs_escalation.get("required"):
-                return self._task_rejected(step, f"WT 判定农活需升级：{wt_out.arrival_action.escalation_reason}")
+            # FarmTask 自己按真实农田逐步执行，不需要 WT 再“接地”一次。
+            # 之前这里先让 WT 判农活，WT 会套模板说“背包缺少喷壶”并拒收，
+            # 导致农活永远起不来；FarmTask 的每一步已有 executor 的真实校验。
             from ..farm_task import FarmTask
 
             win = parse_window(step.stop_condition)
@@ -102,7 +98,6 @@ class ControlTasksMixin:
                 progress=self._set_progress,
                 end_clock=int(win[1]) if win else 0,
             )
-            self.live_context.current_activity = self._describe_grounding(wt_out)
             self._task_stall = 0
             self._task_review_pending = False
             self.live_context.current_activity = f"开始农活：{self.task.brief()}"

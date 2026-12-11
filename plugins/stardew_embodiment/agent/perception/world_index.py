@@ -248,15 +248,33 @@ class WorldIndexMixin:
 
     def _build_adjacency(self) -> None:
         adj: Dict[str, List[Dict[str, Any]]] = {}
+
+        def npc_only_edge(src: str, dst: str, x: Any, y: Any) -> bool:
+            """BusStop (22,8) → Desert 是 NPC 专用入口，玩家未修巴士时不能当可达边。"""
+            try:
+                return src == "BusStop" and dst == "Desert" and int(x) == 22 and int(y) == 8
+            except (TypeError, ValueError):
+                return False
+
         for e in self.graph_edges:
             src = str(e.get("from") or "")
             dst = str(e.get("to") or "")
             if not src or not dst:
                 continue
+            fx = e.get("from_x")
+            fy = e.get("from_y")
+            if fx is None:
+                fx = e.get("x")
+            if fy is None:
+                fy = e.get("y")
+            if npc_only_edge(src, dst, fx, fy):
+                continue
             adj.setdefault(src, []).append(e)
             adj.setdefault(dst, [])
         for name in self.map_names():
             for door in self.tile_warps(name):
+                if npc_only_edge(name, str(door["to"]), door["x"], door["y"]):
+                    continue
                 edge = {
                     "from": name, "from_x": door["x"], "from_y": door["y"],
                     "to": door["to"], "from_kind": door["kind"],

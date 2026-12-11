@@ -111,7 +111,7 @@ FIELDS = [
      "help": "队友说话时用独立预算回一句，不占用每日宏规划额度"},
     {"key": "multiplayer.max_chat_replies_per_day", "label": "每日聊天快回上限", "type": "num", "default": 30,
      "min": 1, "max": 500, "step": 1},
-    {"key": "multiplayer.world_sync_interval_sec", "label": "农场/多小屋热同步间隔（秒）", "type": "num", "default": 45,
+    {"key": "multiplayer.world_sync_interval_sec", "label": "农场/多小屋热同步间隔（秒）", "type": "num", "default": 120,
      "min": 5, "max": 600, "step": 5,
      "help": "队友会随时建屋/放箱/收菜，联机时按这个周期重新拉取农场与全部小屋网格"},
     {"key": "multiplayer.p0_sleep_clock", "label": "联机强制回家时间（HHMM）", "type": "num", "default": 2420,

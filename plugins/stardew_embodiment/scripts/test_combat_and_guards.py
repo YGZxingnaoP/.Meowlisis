@@ -8,6 +8,7 @@ from __future__ import annotations
 import sys
 import time
 from pathlib import Path
+from types import SimpleNamespace
 
 PLUGIN = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(PLUGIN))
@@ -16,7 +17,7 @@ from agent.control.controller import StardewAgentController  # noqa: E402
 from agent.execution.exec_base import ExecutorBaseMixin  # noqa: E402
 from agent.execution.exec_primitives import ExecutorPrimitivesMixin  # noqa: E402
 from agent.execution.services import run_service  # noqa: E402
-from agent.grounding.wt_service import WorldTranslatorV3Service  # noqa: E402
+from agent.grounding.wt_service import WTError, WorldTranslatorV3Service  # noqa: E402
 from agent.schemas_v2 import (  # noqa: E402
     ArrivalActionSpec,
     DestinationSpec,
@@ -24,6 +25,7 @@ from agent.schemas_v2 import (  # noqa: E402
     TargetHint,
     WTOutputV2,
 )
+from agent.social.mp_sync import MultiplayerSync  # noqa: E402
 from agent.tasks.mine_combat import MineCombatMixin  # noqa: E402
 from agent.tasks.mine_task import MineTask  # noqa: E402
 from agent.world_data import WorldData  # noqa: E402
@@ -478,6 +480,517 @@ def main() -> int:
           and generic_wt.move_strategy == "track_entity"
           and generic_wt.destination.target_tile is None,
           f"entity={generic_wt.destination.target_entity_id} strategy={generic_wt.move_strategy}")
+
+    # 21) WT 误报“背包缺少斧”时，真实有工具就修复，不让主 LLM 空转
+    class _ToolExec:
+        def _has_tool(self, token):
+            return token in ("axe", "pickaxe", "wateringcan", "fishingrod")
+
+    talk_ctl.executor = _ToolExec()
+    false_wt = WTOutputV2(
+        schema_version=3, map="Farm", destination_resolution_mode="escalate_to_main_llm",
+        semantic_intent={},
+        destination=DestinationSpec(map_name="Farm", area_type="resource_area", target_tile=(40, 20)),
+        move_strategy="none",
+        arrival_action=ArrivalActionSpec(execution_owner="escalate_main_llm",
+                                         primitive_cmd="none",
+                                         escalation_reason="背包缺少斧，无法执行 chop_tree"),
+        relevant_objects=[], dynamic_entities_summary=[],
+        environment_summary={"target_accessibility": "unknown"},
+        needs_escalation={"required": True, "reason": "背包缺少斧，无法执行 chop_tree"},
+    )
+    false_step = MacroPlanStep(step_id="s1", intent_text="砍树",
+                               goal_type="location_activity",
+                               target_hint=TargetHint(kind="tree", location_hint="Farm"))
+    talk_ctl._repair_false_tool_escalation(false_wt, false_step)
+    check("WT 假缺斧有 tile 时修复",
+          false_wt.arrival_action.primitive_cmd == "chop_tree"
+          and not false_wt.needs_escalation.get("required"),
+          f"cmd={false_wt.arrival_action.primitive_cmd} esc={false_wt.needs_escalation}")
+
+    water_wt = WTOutputV2(
+        schema_version=3, map="Farm", destination_resolution_mode="escalate_to_main_llm",
+        semantic_intent={},
+        destination=DestinationSpec(map_name=None, area_type="escalate", target_tile=None),
+        move_strategy="none",
+        arrival_action=ArrivalActionSpec(execution_owner="escalate_main_llm",
+                                         primitive_cmd="none",
+                                         escalation_reason="背包缺少喷壶，无法执行 refill_can"),
+        relevant_objects=[], dynamic_entities_summary=[],
+        environment_summary={"target_accessibility": "unknown"},
+        needs_escalation={"required": True, "reason": "背包缺少喷壶，无法执行 refill_can"},
+    )
+    water_step = MacroPlanStep(step_id="s2", intent_text="灌水",
+                               goal_type="location_activity",
+                               target_hint=TargetHint(kind="water_source", location_hint="Farm"))
+    talk_ctl.live_context.location = "Farm"
+    talk_ctl._repair_false_tool_escalation(water_wt, water_step)
+    check("WT 假缺喷壶可无 tile 灌水",
+          water_wt.arrival_action.primitive_cmd == "refill_can"
+          and water_wt.destination.map_name == "Farm"
+          and not water_wt.needs_escalation.get("required"),
+          f"cmd={water_wt.arrival_action.primitive_cmd} map={water_wt.destination.map_name}")
+
+    # 22) 联机客机 location_hint=FarmHouse：映射成自己的小屋后不能无限 travel_keep
+    class _GuestWorld:
+        @staticmethod
+        def known_maps():
+            return ["Farm", "FarmHouse", "FarmHouseb2e8501d"]
+
+        @staticmethod
+        def map_payload(_name):
+            return {}
+
+    class _RejectWT:
+        @staticmethod
+        def ground_step(*_a, **_k):
+            raise WTError("guest-loop-test")
+
+    class _GuestTravelExec:
+        def __init__(self, ctl):
+            self.ctl = ctl
+            self.dests = []
+
+        def _travel(self, dest, result, progress):
+            self.dests.append(dest)
+            # 真实游戏里跨图成功后玩家就落在自己小屋里；下个 tick 快照会刷新到这张图。
+            self.ctl.live_context.location = "FarmHouseb2e8501d"
+            result.message = f"到达 {dest}"
+            result.steps = 1
+            return True
+
+    guest_ctl = StardewAgentController(rest=_Rest(META_MINE), world=_GuestWorld(),
+                                       wt_service=_RejectWT(), executor=None,
+                                       memory=None, llm_chat_fn=None, config={})
+    guest_ctl.mp._meta = {"is_host": False, "home_map": "FarmHouseb2e8501d"}
+    guest_exec = _GuestTravelExec(guest_ctl)
+    guest_ctl.executor = guest_exec
+    guest_ctl.live_context.location = "Farm"
+    guest_step = MacroPlanStep(step_id="g1", intent_text="回屋看电视",
+                               goal_type="location_activity",
+                               target_hint=TargetHint(kind="tv", location_hint="FarmHouse"))
+    first_travel = guest_ctl._ground_and_execute(guest_step)
+    second = guest_ctl._ground_and_execute(guest_step)
+    for _ in range(5):
+        last = guest_ctl._ground_and_execute(guest_step)
+    guest_ctl.mp._meta = {}
+    check("客机 FarmHouse 只预跨图一次并映射到自己的小屋",
+          first_travel.mode == "travel_keep" and guest_exec.dests == ["FarmHouseb2e8501d"],
+          f"mode={first_travel.mode} dests={guest_exec.dests}")
+    check("客机进小屋后不再无限 travel_keep",
+          second.mode == "wt_reject" and last.mode == "wt_reject"
+          and len(guest_exec.dests) == 1,
+          f"second={second.mode} last={last.mode} dests={guest_exec.dests}")
+
+    # 23) 室内 WT 假缺喷壶：不能在屋里灌水，改去真实水边（Farm）
+    class _WaterWorld:
+        fishing = {"Farm": [{"stand": [10, 20], "dir": 2, "clear": 1}]}
+
+    water_ctl = StardewAgentController(rest=_Rest(META_MINE), world=_WaterWorld(),
+                                       wt_service=object(), executor=None,
+                                       memory=None, llm_chat_fn=None, config={})
+    water_ctl.executor = _ToolExec()
+    water_ctl.live_context.location = "FarmHouse"
+    indoor_wt = WTOutputV2(
+        schema_version=3, map="FarmHouse", destination_resolution_mode="escalate_to_main_llm",
+        semantic_intent={},
+        destination=DestinationSpec(map_name="FarmHouse", area_type="escalate", target_tile=None),
+        move_strategy="none",
+        arrival_action=ArrivalActionSpec(execution_owner="escalate_main_llm",
+                                         primitive_cmd="none",
+                                         escalation_reason="背包缺少喷壶，无法执行 refill_can"),
+        relevant_objects=[], dynamic_entities_summary=[],
+        environment_summary={"target_accessibility": "unknown"},
+        needs_escalation={"required": True, "reason": "背包缺少喷壶，无法执行 refill_can"},
+    )
+    indoor_step = MacroPlanStep(step_id="s3", intent_text="灌水", goal_type="location_activity",
+                                target_hint=TargetHint(kind="water_source", location_hint="FarmHouse"))
+    water_ctl._repair_false_tool_escalation(indoor_wt, indoor_step)
+    check("室内假缺喷壶自动回 Farm 灌水",
+          indoor_wt.arrival_action.primitive_cmd == "refill_can"
+          and indoor_wt.destination.map_name == "Farm"
+          and indoor_wt.destination_resolution_mode == "cross_map_known_entity"
+          and indoor_wt.move_strategy == "cross_map_then_act"
+          and not indoor_wt.needs_escalation.get("required"),
+          f"cmd={indoor_wt.arrival_action.primitive_cmd} map={indoor_wt.destination.map_name} "
+          f"mode={indoor_wt.destination_resolution_mode} strategy={indoor_wt.move_strategy}")
+
+    # 24) 砍树升级时 target_tile 为 None：从真实世界索引补最近的树格
+    class _TreeIndex:
+        @staticmethod
+        def _map_objects(name):
+            if name == "Farm":
+                return {"trees": [{"x": 30, "y": 40}, {"x": 13, "y": 21}], "rocks": []}
+            return {}
+
+    class _TreeWT:
+        world_index = _TreeIndex()
+
+    tree_ctl = StardewAgentController(rest=_Rest(META_MINE), world=_WaterWorld(),
+                                      wt_service=_TreeWT(), executor=None,
+                                      memory=None, llm_chat_fn=None, config={})
+    tree_ctl.executor = _ToolExec()
+    tree_ctl.live_context.location = "Farm"
+    no_tile_wt = WTOutputV2(
+        schema_version=3, map="Farm", destination_resolution_mode="escalate_to_main_llm",
+        semantic_intent={},
+        destination=DestinationSpec(map_name="Farm", area_type="resource_area", target_tile=None),
+        move_strategy="none",
+        arrival_action=ArrivalActionSpec(execution_owner="escalate_main_llm",
+                                         primitive_cmd="none",
+                                         escalation_reason="背包缺少斧，无法执行 chop_tree"),
+        relevant_objects=[], dynamic_entities_summary=[],
+        environment_summary={"target_accessibility": "unknown"},
+        needs_escalation={"required": True, "reason": "背包缺少斧，无法执行 chop_tree"},
+    )
+    no_tile_step = MacroPlanStep(step_id="s4", intent_text="砍树", goal_type="location_activity",
+                                 target_hint=TargetHint(kind="tree", location_hint="Farm"))
+    tree_ctl._repair_false_tool_escalation(
+        no_tile_wt, no_tile_step, {"player": {"tile_x": 12, "tile_y": 20}})
+    check("砍树 target_tile=None 时补最近真实树格",
+          no_tile_wt.arrival_action.primitive_cmd == "chop_tree"
+          and tuple(no_tile_wt.destination.target_tile or ()) == (13, 21)
+          and no_tile_wt.map == "Farm"
+          and not no_tile_wt.needs_escalation.get("required"),
+          f"tile={no_tile_wt.destination.target_tile} cmd={no_tile_wt.arrival_action.primitive_cmd}")
+
+    # 24b) 真实场景：kind=crop（浇水），WT 却写“背包缺少喷壶，无法执行 refill_can”
+    crop_ctl = StardewAgentController(rest=_Rest(META_MINE), world=_WaterWorld(),
+                                      wt_service=object(), executor=None,
+                                      memory=None, llm_chat_fn=None, config={})
+    crop_ctl.executor = _ToolExec()
+    crop_ctl.live_context.location = "FarmHouse"
+    crop_wt = WTOutputV2(
+        schema_version=3, map="FarmHouse", destination_resolution_mode="escalate_to_main_llm",
+        semantic_intent={},
+        destination=DestinationSpec(map_name="FarmHouse", area_type="escalate", target_tile=None),
+        move_strategy="none",
+        arrival_action=ArrivalActionSpec(execution_owner="escalate_main_llm", primitive_cmd="none",
+                                         escalation_reason="背包缺少喷壶，无法执行 refill_can，交主 LLM 决定补工具或改计划"),
+        relevant_objects=[], dynamic_entities_summary=[],
+        environment_summary={"target_accessibility": "unknown"},
+        needs_escalation={"required": True,
+                          "reason": "背包缺少喷壶，无法执行 refill_can，交主 LLM 决定补工具或改计划"},
+    )
+    crop_step = MacroPlanStep(step_id="s5", intent_text="给12块地浇水",
+                              goal_type="location_activity",
+                              target_hint=TargetHint(kind="crop", location_hint="FarmHouse"))
+    crop_ctl._repair_false_tool_escalation(
+        crop_wt, crop_step, {"player": {"tile_x": 5, "tile_y": 5},
+                             "inventory": [{"name": "喷壶", "count": 1}]})
+    check("kind=crop 浇水按语义修成 water_crops（不是 refill_can）",
+          crop_wt.arrival_action.primitive_cmd == "water_crops"
+          and crop_wt.destination.map_name == "Farm"
+          and not crop_wt.needs_escalation.get("required"),
+          f"cmd={crop_wt.arrival_action.primitive_cmd} map={crop_wt.destination.map_name}")
+
+    # 24c) 非浇水 crop（收获）不修成 refill_can；water_shore 才按钓鱼修
+    harvest_wt = WTOutputV2(
+        schema_version=3, map="Farm", destination_resolution_mode="escalate_to_main_llm",
+        semantic_intent={},
+        destination=DestinationSpec(map_name="Farm", area_type="escalate", target_tile=None),
+        move_strategy="none",
+        arrival_action=ArrivalActionSpec(execution_owner="escalate_main_llm", primitive_cmd="none",
+                                         escalation_reason="背包缺少喷壶，无法执行 refill_can，交主 LLM 决定补工具或改计划"),
+        relevant_objects=[], dynamic_entities_summary=[],
+        environment_summary={"target_accessibility": "unknown"},
+        needs_escalation={"required": True,
+                          "reason": "背包缺少喷壶，无法执行 refill_can，交主 LLM 决定补工具或改计划"},
+    )
+    harvest_step = MacroPlanStep(step_id="s6", intent_text="收获防风草",
+                                 goal_type="location_activity",
+                                 target_hint=TargetHint(kind="crop", location_hint="Farm"))
+    crop_ctl._repair_false_tool_escalation(
+        harvest_wt, harvest_step, {"inventory": [{"name": "喷壶", "is_tool": True}]})
+    check("非浇水 crop 不强行改成 refill_can",
+          harvest_wt.arrival_action.primitive_cmd == "none"
+          and harvest_wt.needs_escalation.get("required"),
+          f"cmd={harvest_wt.arrival_action.primitive_cmd} esc={harvest_wt.needs_escalation}")
+
+    fish_ctl = StardewAgentController(rest=_Rest(META_MINE), world=_WaterWorld(),
+                                      wt_service=object(), executor=None,
+                                      memory=None, llm_chat_fn=None, config={})
+    fish_ctl.executor = _ToolExec()
+    fish_ctl.live_context.location = "Farm"
+    fish_wt = WTOutputV2(
+        schema_version=3, map="Farm", destination_resolution_mode="escalate_to_main_llm",
+        semantic_intent={},
+        destination=DestinationSpec(map_name="Farm", area_type="escalate", target_tile=None),
+        move_strategy="none",
+        arrival_action=ArrivalActionSpec(execution_owner="escalate_main_llm", primitive_cmd="none",
+                                         escalation_reason="背包缺少喷壶，无法执行 fish，交主 LLM 决定补工具或改计划"),
+        relevant_objects=[], dynamic_entities_summary=[],
+        environment_summary={"target_accessibility": "unknown"},
+        needs_escalation={"required": True,
+                          "reason": "背包缺少喷壶，无法执行 fish，交主 LLM 决定补工具或改计划"},
+    )
+    fish_step = MacroPlanStep(step_id="s7", intent_text="去农场水边钓鱼",
+                              goal_type="location_activity",
+                              target_hint=TargetHint(kind="water_shore", location_hint="Farm"))
+    fish_ctl._repair_false_tool_escalation(fish_wt, fish_step, {"player": {"has_rod": True},
+                                                                 "inventory": []})
+    check("water_shore 按 kind 修成 fish（不被误报的喷壶带偏）",
+          fish_wt.arrival_action.primitive_cmd == "fish"
+          and fish_wt.destination.map_name == "Farm"
+          and not fish_wt.needs_escalation.get("required"),
+          f"cmd={fish_wt.arrival_action.primitive_cmd} map={fish_wt.destination.map_name}")
+
+    # 24d) 全链路：_ground_and_execute 收到假缺喷壶的升级，必须修复并真正执行 refill_can
+    class _FullWorld:
+        fishing = {"Farm": [{"stand": [10, 20], "dir": 2, "clear": 1}]}
+
+        @staticmethod
+        def known_maps():
+            return ["Farm", "FarmHouse"]
+
+        @staticmethod
+        def map_payload(_name):
+            return {}
+
+    chain_wt = WTOutputV2(
+        schema_version=3, map="FarmHouse", destination_resolution_mode="escalate_to_main_llm",
+        semantic_intent={},
+        destination=DestinationSpec(map_name="FarmHouse", area_type="escalate", target_tile=None),
+        move_strategy="none",
+        arrival_action=ArrivalActionSpec(execution_owner="escalate_main_llm", primitive_cmd="none",
+                                         escalation_reason="背包缺少喷壶，无法执行 refill_can，交主 LLM 决定补工具或改计划"),
+        relevant_objects=[], dynamic_entities_summary=[],
+        environment_summary={"target_accessibility": "unknown"},
+        needs_escalation={"required": True,
+                          "reason": "背包缺少喷壶，无法执行 refill_can，交主 LLM 决定补工具或改计划"},
+    )
+
+    class _EscalateWT:
+        @staticmethod
+        def ground_step(*_a, **_k):
+            return chain_wt, SimpleNamespace(valid=True, errors=[])
+
+    class _FullExec:
+        def __init__(self):
+            self.executed = []
+
+        @staticmethod
+        def _has_tool(token):
+            return token in ("axe", "pickaxe", "wateringcan", "fishingrod")
+
+        def execute(self, wt, step, on_progress=None):
+            self.executed.append((wt.arrival_action.primitive_cmd, wt.destination.map_name))
+            return ExecResult(ok=True, action=wt.arrival_action.primitive_cmd, steps=1)
+
+    chain_rest = _Rest({**META_MINE, "player": {"location": "FarmHouse", "tile_x": 5, "tile_y": 5},
+                        "inventory": [{"name": "喷壶", "count": 1, "is_tool": True}]})
+    chain_exec = _FullExec()
+    chain_ctl = StardewAgentController(rest=chain_rest, world=_FullWorld(), wt_service=_EscalateWT(),
+                                       executor=chain_exec, memory=None, llm_chat_fn=None, config={})
+    chain_ctl.live_context.location = "FarmHouse"
+    chain_out = chain_ctl._ground_and_execute(crop_step)
+    check("假缺喷壶升级在 _ground_and_execute 全链路被修复执行",
+          chain_out.ok and chain_exec.executed == [("water_crops", "Farm")],
+          f"executed={chain_exec.executed} out={chain_out.to_dict()}")
+
+    # 24e) 新档无鱼竿：pet 仍喂训练分布的满工具/True；water_shore 本地拦下不调 WT
+    class _BaselineWorld:
+        @staticmethod
+        def known_maps():
+            return ["Farm"]
+
+        @staticmethod
+        def map_payload(_name):
+            return {"objects": []}
+
+    class _CaptureWT:
+        def __init__(self):
+            self.calls = []
+            self.out = WTOutputV2(
+                schema_version=3, map="Farm", destination_resolution_mode="exact_local_entity",
+                semantic_intent={},
+                destination=DestinationSpec(map_name="Farm", area_type="pet_area",
+                                            target_tile=[10, 9], target_entity_id="pet:Apples"),
+                move_strategy="track_entity",
+                arrival_action=ArrivalActionSpec(execution_owner="local_primitive",
+                                                 primitive_cmd="pet_animal", primitive_args={}),
+                relevant_objects=[], dynamic_entities_summary=[],
+                environment_summary={"target_accessibility": "unknown"},
+                needs_escalation={"required": False, "reason": ""},
+            )
+
+        def ground_step(self, step, current_map, pos, weather, clock, tools,
+                        local_objs, local_ents, extra):
+            self.calls.append({"tools": list(tools), "has_rod": extra.get("has_rod")})
+            return self.out, SimpleNamespace(valid=True, errors=[])
+
+    class _BaselineExec:
+        @staticmethod
+        def _has_tool(token):
+            return token in ("axe", "pickaxe", "wateringcan")
+
+        @staticmethod
+        def execute(*_a, **_k):
+            return ExecResult(ok=True, action="pet_animal", steps=1)
+
+    baseline_rest = _Rest({
+        "game": {"year": 1, "season": "spring", "day": 3, "time": 900},
+        "player": {"location": "Farm", "tile_x": 10, "tile_y": 10, "has_rod": False,
+                   "inventory_slots": 12, "used_slots": 5},
+        "inventory": [{"name": "斧头", "is_tool": True}, {"name": "锄头", "is_tool": True},
+                      {"name": "喷壶", "is_tool": True}, {"name": "十字镐", "is_tool": True},
+                      {"name": "镰刀", "is_tool": True}],
+        "pets": [{"name": "Apples", "location": "Farm", "x": 10, "y": 9}],
+        "npcs": [],
+    })
+    capture_wt = _CaptureWT()
+    baseline_ctl = StardewAgentController(rest=baseline_rest, world=_BaselineWorld(),
+                                          wt_service=capture_wt, executor=_BaselineExec(),
+                                          memory=None, llm_chat_fn=None, config={})
+    baseline_ctl.live_context.location = "Farm"
+    pet_step = MacroPlanStep(step_id="s8", intent_text="摸摸Apples",
+                             goal_type="entity_interaction",
+                             target_hint=TargetHint(kind="pet", name="Apples", location_hint="Farm"))
+    baseline_ctl._ground_step(pet_step)
+    check("无鱼竿新档 pet 仍喂训练分布的满工具 + has_rod=True",
+          capture_wt.calls and capture_wt.calls[0]["tools"] == list(baseline_ctl._WT_BASELINE_TOOLS)
+          and capture_wt.calls[0]["has_rod"] is True,
+          str(capture_wt.calls[:1]))
+
+    calls_before = len(capture_wt.calls)
+    shore_step = MacroPlanStep(step_id="s9", intent_text="去农场水边钓鱼",
+                               goal_type="location_activity",
+                               target_hint=TargetHint(kind="water_shore", location_hint="Farm"))
+    blocked = False
+    blocked_msg = ""
+    try:
+        baseline_ctl._ground_step(shore_step)
+    except WTError as exc:
+        blocked = True
+        blocked_msg = str(exc)
+    check("无鱼竿 water_shore 在本地拦下、不调 WT",
+          blocked and "鱼竿" in blocked_msg and len(capture_wt.calls) == calls_before,
+          f"blocked={blocked} msg={blocked_msg[:80]} calls={len(capture_wt.calls)}")
+
+    # 25) 联机热同步：过门不触发，只有在家地图且超过 interval 才刷当前图
+    class _SyncRest:
+        def __init__(self):
+            self.location_calls = []
+            self.graph_calls = 0
+
+        def location(self, name, passability=True):
+            self.location_calls.append((name, bool(passability)))
+            return {"width": 20, "height": 20, "type": "X", "display": name}
+
+        def world_graph(self):
+            self.graph_calls += 1
+            return {"nodes": [{"name": "Farm"}], "edges": []}
+
+        def clear_location_cache(self):
+            pass
+
+    def _mp_meta(day, loc):
+        return {"game": {"year": 1, "season": "spring", "day": day},
+                "player": {"location": loc}}
+
+    mp = MultiplayerSync()
+    mp.settings = SimpleNamespace(enabled=True, world_sync_interval_sec=120, default_mode="hybrid")
+    mp._meta = {"is_host": False, "home_map": "FarmHouseb2e8501d",
+                "houses": [{"id": "cabin", "map": "FarmHouseb2e8501d", "owner": "Me", "is_mine": True}]}
+    sync_rest = _SyncRest()
+    sync_world = WorldData()
+    force_out = mp.maybe_sync(sync_rest, sync_world, None, _mp_meta(1, "Farm"), force=True)
+    calls_after_force = len(sync_rest.location_calls)
+    graphs_after_force = sync_rest.graph_calls
+    door_out = mp.maybe_sync(sync_rest, sync_world, None, _mp_meta(1, "Town"))
+    mp._last_sync -= 121.0
+    town_out = mp.maybe_sync(sync_rest, sync_world, None, _mp_meta(1, "Town"))
+    no_door_pull = (len(sync_rest.location_calls) == calls_after_force
+                    and sync_rest.graph_calls == graphs_after_force)
+    mp._last_sync -= 121.0
+    farm_out = mp.maybe_sync(sync_rest, sync_world, None, _mp_meta(1, "Farm"))
+    farm_calls = sync_rest.location_calls[calls_after_force:]
+    check("过门/在镇上不触发 mp_sync 全量拉图",
+          force_out.get("graph") and door_out.get("skipped") and town_out.get("skipped") == "off_home"
+          and no_door_pull,
+          f"door={door_out.get('skipped')} town={town_out.get('skipped')} calls={len(sync_rest.location_calls)}")
+    check("回到 Farm 且超 interval 只刷当前图",
+          farm_out.get("ok") and farm_calls == [("Farm", True)]
+          and sync_rest.graph_calls == graphs_after_force,
+          f"calls={farm_calls} graph_calls={sync_rest.graph_calls}")
+
+    # 26) 升级冷却：同一 kind 的失败换措辞也要共享冷却，且命中时清空队列
+    esc_ctl = StardewAgentController(
+        rest=_Rest(META_MINE), world=None, wt_service=None, executor=None, memory=None,
+        llm_chat_fn=lambda _msgs: '{"mode":"wait","thought":"先等等","mood":"平静","plan_steps":[]}',
+        config={})
+    esc_ctl.playing = True
+    esc_ctl._current_step_kind = "tree"
+    boom = ExecResult(ok=False, mode="exec_fail", needs_escalation=True,
+                      escalation_reason="背包缺少斧，无法执行 chop_tree")
+    esc_ctl._escalate(boom)
+    esc_ctl.macro_queue = [mk_step("回家睡觉", "home")]
+    esc_ctl._escalate_until = time.time() + 10.0
+    esc_ctl._idle_until = 0.0
+    # 小模型换个措辞（喷壶/fish）但仍是同一个 kind：必须命中同一冷却，而不是重新规划
+    variant = ExecResult(ok=False, mode="exec_fail", needs_escalation=True,
+                         escalation_reason="背包缺少喷壶，无法执行 fish")
+    esc_ctl._escalate(variant)
+    check("升级冷却按 kind 归并、命中时清空队列",
+          not esc_ctl.macro_queue and abs(esc_ctl._idle_until - esc_ctl._escalate_until) < 1e-6,
+          f"queue={len(esc_ctl.macro_queue)} idle={esc_ctl._idle_until} until={esc_ctl._escalate_until}")
+
+    # 27) 站格排序：正交 4 邻（到目标距离 1）必须排在斜角（距离 2）之前
+    class _StandRest:
+        def __init__(self):
+            self.payload = {
+                "width": 7, "height": 7,
+                "passability": [[True] * 7 for _ in range(7)],
+                "objects": [], "terrain_features": [],
+            }
+
+        @staticmethod
+        def state():
+            return {"meta": {"player": {"tile_x": 3, "tile_y": 3}}}
+
+        def location_cached(self, _name, timeout=3.0):
+            return dict(self.payload)
+
+    class _StandExec(ExecutorBaseMixin):
+        def __init__(self):
+            super().__init__(_StandRest(), None)
+
+    stand_exec = _StandExec()
+    stands = stand_exec._adjacent_stands("Farm", (3, 3))
+    orthogonal = {(3, 2), (2, 3), (4, 3), (3, 4)}
+    check("斜角不抢正交 4 邻",
+          len(stands) >= 4 and {tuple(s) for s in stands[:4]} == orthogonal,
+          str(stands[:6]))
+
+    # 28) 刚同步过（旧 15s 窗口）：地形动作成功后仍必须 force 刷新当前图
+    class _ForceRest:
+        def __init__(self):
+            self.location_calls = 0
+            self.cleared = 0
+
+        def location(self, _name, passability=True):
+            self.location_calls += 1
+            return {"width": 10, "height": 10, "type": "Farm", "display": "Farm"}
+
+        def clear_location_cache(self):
+            self.cleared += 1
+
+        @staticmethod
+        def state():
+            return {"meta": {"player": {"location": "Farm"}}}
+
+    force_world = WorldData()
+    force_rest = _ForceRest()
+    force_ctl = StardewAgentController(rest=force_rest, world=force_world, wt_service=None,
+                                       executor=None, memory=None, llm_chat_fn=None, config={})
+    force_ctl.live_context.location = "Farm"
+    force_world.mark_synced("Farm")
+    skipped = force_ctl._refresh_current_map("Farm", min_interval=0.5, force=False)
+    calls_after_skip = force_rest.location_calls
+    force_ctl._after_action_refresh(ExecResult(ok=True, action="chop_tree"))
+    check("刚同步后地形动作仍强制刷新当前图",
+          (not skipped) and calls_after_skip == 0 and force_rest.location_calls == 1,
+          f"skipped={skipped} calls={force_rest.location_calls}")
 
     passed = sum(1 for r in results if r)
     print(f"\n结果：{passed}/{len(results)} 通过")

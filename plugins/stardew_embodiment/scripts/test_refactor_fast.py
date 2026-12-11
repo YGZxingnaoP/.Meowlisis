@@ -306,11 +306,25 @@ def test_mp_self_filter() -> bool:
     return ok
 
 
+def test_mp_sync_targets() -> bool:
+    mp = MultiplayerSync()
+    mp._meta = {"houses": [
+        {"id": "host_house", "map": "FarmHouse"},
+        {"id": "cabin_1", "map": "FarmHousea091e108", "owner": "Other"},
+        {"id": "cabin_2", "map": "FarmHouseb2e8501d", "owner": "Me", "is_mine": True},
+    ]}
+    names = mp._sync_targets(None, "FarmHouseb2e8501d")
+    ok = check("热同步不再全量扫小屋", names == ["Farm", "FarmHouseb2e8501d", "FarmHouse"],
+               str(names))
+    return ok
+
+
 def main() -> int:
     tests = [("契约", test_contract), ("游戏刻", test_clock), ("记忆", test_memory),
              ("农场数据", test_farm_data), ("MineTask", test_mine_task),
              ("FarmTask", test_farm_task), ("界面", test_ui),
-             ("WT 自动启动配置", test_wt_autostart_config), ("联机排除自己", test_mp_self_filter)]
+             ("WT 自动启动配置", test_wt_autostart_config), ("联机排除自己", test_mp_self_filter),
+             ("联机热同步瘦身", test_mp_sync_targets)]
     for name, fn in tests:
         try:
             fn()

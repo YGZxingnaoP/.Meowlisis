@@ -58,16 +58,18 @@ multiplayer:
   default_mode: hybrid          # C# 没给模式时的兜底
   quick_chat_reply: true
   max_chat_replies_per_day: 30  # 独立预算，不占 max_llm_calls_per_day
-  world_sync_interval_sec: 45
+  world_sync_interval_sec: 120
   p0_sleep_clock: 2420          # 联机提前回家等队友
   allow_propose: false
 ```
 
 ## 关键行为
 
-- **热同步**：进档 / 跨天 / 每 45s（且没有长任务在跑时）拉 `/world/world_graph` 与
-  `/world/location`（Farm + 全部小屋 + 当前图），覆盖 `WorldData._maps/_adj`，清空
-  `wt_index` 与 `world` 的作物/农田缓存。失败只记 `last_error`，不影响主循环。
+- **热同步**：进档 / 跨天强制拉一次 `/world/world_graph` 与 `/world/location`
+  （Farm + 全部小屋 + 当前图）；平时只在 Farm / 自己小屋 / FarmHouse 且超过
+  `world_sync_interval_sec`（默认 120s）时刷新当前图，不再因为过门就整图重拉。
+  覆盖 `WorldData._maps/_adj`，成功后才清空 `wt_index` 与 `world` 的作物/农田缓存。
+  失败只记 `last_error`，不影响主循环。
 - **WT 边界**：客机在自己小屋 → 喂给 WT 的地图改成 `FarmHouse`；WT 输出 `FarmHouse`
   目的地 → 执行前改回自己的小屋并清掉 `target_tile`（小屋布局不一定完全一致）。
   在别人屋里 → 不调 WT，返回 `go_map(map=Farm)` 或 `mp_visit_house` 的提示。

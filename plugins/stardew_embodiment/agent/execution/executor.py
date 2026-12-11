@@ -37,7 +37,8 @@ class StardewExecutorV2(ExecutorBaseMixin, ExecutorPrimitivesMixin, ExecutorPlac
                 or (wt.needs_escalation or {}).get("reason")
                 or "需主 LLM 决策"
             )
-            result.ok = True
+            # 升级不是成功：ok=True 会让主 LLM 把“没做的事”当成已完成。
+            result.ok = False
             return finish()
 
         complex_menu = self._complex_menu(meta)
@@ -144,6 +145,7 @@ class StardewExecutorV2(ExecutorBaseMixin, ExecutorPrimitivesMixin, ExecutorPlac
 
         if kind in ("pet", "animal") and wt.arrival_action.primitive_cmd in ("pet_animal", "interact", "collect_forage"):
             ptile = tile
+            tried_stands: set = set()
             for round_i in range(3):
                 pet = self._live_pet(entity_name)
                 if not pet or not pet.get("tile"):
@@ -159,13 +161,19 @@ class StardewExecutorV2(ExecutorBaseMixin, ExecutorPrimitivesMixin, ExecutorPlac
                     progress(f"宠物实时位置 {pet_map}{ptile}（第 {round_i+1} 轮）")
                 me0 = self._pos(self._meta())
                 if abs(ptile[0] - me0[0]) + abs(ptile[1] - me0[1]) > 1:
-                    stand = self._adjacent_stand(self._map(self._meta()), ptile)
-                    if not stand:
+                    stands = self._adjacent_stands(self._map(self._meta()), ptile,
+                                                   exclude=tried_stands)
+                    moved = False
+                    for stand in stands[:4]:
+                        tried_stands.add(stand)
                         if progress:
-                            progress(f"{entity_name} 周围没有可站格，直接尝试交互")
-                    elif not self._walk_to(stand, result, progress):
+                            progress(f"走到 {entity_name or '宠物'} 旁边 {stand}")
+                        if self._walk_to(stand, result, progress):
+                            moved = True
+                            break
+                    if not moved:
                         if progress:
-                            progress(f"走到 {stand} 失败：{result.message[:60]}")
+                            progress(f"{entity_name} 周围可站格都走不到，提前放弃")
                         break
                 now = self._live_pet(entity_name)
                 me = self._pos(self._meta())
@@ -180,6 +188,14 @@ class StardewExecutorV2(ExecutorBaseMixin, ExecutorPrimitivesMixin, ExecutorPlac
             if ptile is None:
                 result.needs_escalation = True
                 result.escalation_reason = f"拿不到 {entity_name or '宠物'} 的实时坐标，交主 LLM"
+                return finish()
+            me = self._pos(self._meta())
+            if abs(ptile[0] - me[0]) + abs(ptile[1] - me[1]) > 1:
+                # 站格都走不到时不能硬调 Mod interact：Mod 会因“禁止内部寻路”直接失败。
+                result.needs_escalation = True
+                result.escalation_reason = (
+                    f"追不到 {entity_name or '宠物'}：最近可站格走不到，距离仍 >1，交主 LLM"
+                )
                 return finish()
             result.ok = self._run_primitive(wt, step, result, progress, target_tile=ptile, target_name=entity_name)
             self._apply_owner(wt, result)
@@ -205,10 +221,13 @@ class StardewExecutorV2(ExecutorBaseMixin, ExecutorPrimitivesMixin, ExecutorPlac
             repaired = self._repair_fish_tile(cur_m, tile or self._pos(meta), progress)
             if repaired is not None:
                 tile, fish_dir = repaired
-        if tile and wt.move_strategy in ("move_to_tile", "cross_map_then_act", "move_to_area"):
+        area_cmds = {"water_crops", "harvest", "plant_seeds", "till_area", "clear_area"}
+        if (tile and wt.move_strategy in ("move_to_tile", "cross_map_then_act", "move_to_area")
+                and wt.arrival_action.primitive_cmd not in area_cmds):
             walk_target = tile
             if wt.arrival_action.primitive_cmd in (
-                "interact", "chop_tree", "mine_rock", "use_tool", "store_items", "tidy_backpack", "ship_items"
+                "interact", "pet_animal", "chop_tree", "mine_rock", "use_tool",
+                "store_items", "tidy_backpack", "ship_items"
             ):
                 stand = self._adjacent_stand(self._map(self._meta()), tile)
                 if stand is not None:

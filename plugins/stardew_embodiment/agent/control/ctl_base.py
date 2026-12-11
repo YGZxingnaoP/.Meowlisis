@@ -165,6 +165,8 @@ class ControlBaseMixin:
         self._p0_ts = 0.0
         self._p0_action = ""
         self._current_step_intent = ""
+        self._current_step_kind = ""
+        self._plan_started_ts = 0.0
         self._ui_signature = ""
         self._ui_ts = 0.0
         self._ui_seq_done = 0
@@ -182,7 +184,24 @@ class ControlBaseMixin:
         self._damage_ts = 0.0
         self._events_ts = 0.0
         self._map_refresh_ts = 0.0
+        self._map_refresh_ts_by_map: Dict[str, float] = {}
         self._wt_reject_streak: Dict[tuple, int] = {}
+        # 同一步最多预跨图 1 次（联机客机 location_hint 与真实小屋地图不同名时防死循环）
+        self._travel_tries: Dict[str, int] = {}
+        # 连续失败的 target_hint.kind 短期冷却：只作为给主 LLM 的禁用提示，不硬拦
+        self._kind_fail_until: Dict[str, float] = {}
+        # 插件层运行日志回调：controller 只产生事件，写文件由 plugin._runtime_log 负责
+        self.on_runtime_log: Any = None
+
+    def _log_runtime(self, kind: str, **fields: Any) -> None:
+        """把计划/拒收/执行/联机同步等事件交给插件日志（未装配时静默跳过）。"""
+        fn = getattr(self, "on_runtime_log", None)
+        if not callable(fn):
+            return
+        try:
+            fn(kind, **fields)
+        except Exception:  # noqa: BLE001 - 日志失败不能影响游玩
+            pass
 
     def start_playing(self, save: Optional[str] = None) -> Dict[str, Any]:
         info: Dict[str, Any] = {"ok": False}
@@ -255,6 +274,9 @@ class ControlBaseMixin:
     def _tick_interval(self) -> float:
         """矿洞里跑 MineTask 时把 tick 压到 80ms（刚受击 20ms），消除动作之间的发呆窗口。"""
         if self.task is None:
+            # 有下一步要执行时别固定白等 1 秒；只有真正空队列发呆才用 poll_interval。
+            if getattr(self, "active_step", None) is not None or getattr(self, "macro_queue", None):
+                return 0.15
             return max(1.0, self.poll_interval)
         loc = str(getattr(self.live_context, "location", "") or "")
         if MINE_INTERIOR_RE.search(loc):
@@ -363,7 +385,17 @@ class ControlBaseMixin:
             busy = (self.task is not None or self.active_step is not None
                     or bool(getattr(self, "_p0_action", "")))
             if not busy:
-                self.mp.maybe_sync(self.rest, self.world, self.wt, meta)
+                started = time.time()
+                sync_out = self.mp.maybe_sync(self.rest, self.world, self.wt, meta)
+                if isinstance(sync_out, dict) and not sync_out.get("skipped"):
+                    self._log_runtime(
+                        "mp_sync",
+                        elapsed=round(time.time() - started, 3),
+                        ok=bool(sync_out.get("ok")),
+                        graph=bool(sync_out.get("graph")),
+                        maps=list(sync_out.get("maps") or [])[:8],
+                        errors=list(sync_out.get("errors") or [])[:3],
+                    )
             self.social.observe(self, meta)
         except Exception as exc:  # noqa: BLE001 - 联机层异常不能打穿控制循环
             self.last_error = f"联机层异常：{type(exc).__name__}: {exc}"

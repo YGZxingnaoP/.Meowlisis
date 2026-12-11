@@ -21,7 +21,7 @@ from ..schemas_v2 import (
 from .affordances import build_capabilities
 from .ctl_base import MINE_INTERIOR_RE
 
-MAIN_LLM_TIMEOUT_SEC = 45.0
+MAIN_LLM_TIMEOUT_SEC = 30.0
 TARGET_KIND_ENUM = "|".join(sorted(VALID_TARGET_KINDS))
 
 class ControlPlanningMixin:
@@ -280,6 +280,13 @@ class ControlPlanningMixin:
 
     def _request_macro_plan(self, user_intent: Optional[str] = None, reason: str = "") -> None:
         """请求主 LLM 宏计划并严格解析。"""
+        started = time.time()
+        self._plan_started_ts = started
+
+        def _log(outcome: str, **extra: Any) -> None:
+            self._log_runtime("plan", elapsed=round(time.time() - started, 3),
+                              outcome=outcome, user_intent=bool(user_intent), **extra)
+
         if not user_intent and self._sticky_user_goal and time.time() - self._sticky_user_ts < 1800:
             user_intent = self._sticky_user_goal
         brief = self._state_brief()
@@ -288,6 +295,9 @@ class ControlPlanningMixin:
         if not self._can_main_llm():
             self.live_context.current_activity = "主 LLM 预算耗尽，保留当前界面/状态"
             self.active_step = None
+            # 预算耗尽后不要每个 tick 都重试：否则日志刷屏、白耗 CPU，也没法恢复。
+            self._idle_until = time.time() + 60.0
+            _log("budget_exhausted", calls_today=self.ledger.calls_today)
             return
         system = (
             "你是星露谷数字人「星露谷中的自己」的决策者。只输出一个 JSON 对象：\n"
@@ -317,7 +327,7 @@ class ControlPlanningMixin:
             "不要假装没发生。\n"
             "专项服务（仅在常规 WT 动作不覆盖且你主动决定时使用）：goal_type=\"capability\"，params={\"capability\":...}：\n"
             "  制作/料理/进食/取物：craft(recipe,count?)、cook(recipe,count?)、eat(item)、take_items(items)；\n"
-            "  建设/养殖/升级：build(building)、upgrade_house、upgrade_tool(tool?)、buy_animal(animal)、care_animals(door?)、place_item(item)；\n"
+            "  建设/养殖/升级：build(building)、upgrade_house、upgrade_tool(tool?)、buy_animal(animal)、care_animals(仅鸡舍/畜棚动物，不含猫狗宠物)、place_item(item)；\n"
             "  社交/收集/城镇：give_gift(npc,item)、gift_info(npc)、donate_museum、donate_bundles(check_only?)、crack_geodes(item?)、quest_board(accept?)、check_crab_pots；\n"
             "  出货/节日/设施：ship_items(items=[物品名,...])、ship_all、festival_action(action=enter|greet|start|leave|grange)、facility_batch(action)。\n"
             "  战斗：fight(radius?,max_seconds?)；矿洞里没在挖矿任务时被怪贴脸会先自动自卫，你也可以主动调它清怪。\n"
@@ -369,6 +379,7 @@ class ControlPlanningMixin:
             self._idle_until = time.time() + 15.0
             self.ledger.record_main_llm(approx_prompt, 0)
             self.active_step = None
+            _log("llm_error", error=f"{type(exc).__name__}: {exc}"[:240])
             return
         self.ledger.record_main_llm(approx_prompt, len(str(raw)) // 2)
         resp, errors = parse_strict_macro_response(str(raw), audit=self.audit, context_tag="macro_plan")
@@ -386,6 +397,7 @@ class ControlPlanningMixin:
                 self.live_context.current_activity = "主 LLM 重写失败，保留现场"
                 self._idle_until = time.time() + 60.0
                 self.active_step = None
+                _log("llm_retry_error", error=f"{type(exc).__name__}: {exc}"[:240])
                 return
             self.ledger.record_main_llm(approx_prompt, len(str(raw2)) // 2)
             resp2, errors2 = parse_strict_macro_response(str(raw2), audit=self.audit,
@@ -398,6 +410,7 @@ class ControlPlanningMixin:
             self.last_error = f"主 LLM 输出不合规：{errors[:2]}"
             self.live_context.current_activity = "主 LLM 输出不合规，保留现场，不本地兜底"
             self.active_step = None
+            _log("parse_error", errors=[str(e) for e in errors[:3]])
             return
         self._apply_macro(resp)
 
@@ -437,6 +450,24 @@ class ControlPlanningMixin:
         self.live_context.current_mood = resp.mood
         if resp.mode == "wait" or not self.macro_queue:
             self.live_context.current_activity = "暂时没有新计划，先发会儿呆"
+        tries = getattr(self, "_travel_tries", None)
+        if isinstance(tries, dict):
+            tries.clear()
+        # 上一次执行错误已经喂给这轮 LLM 了，不能永久粘在 state.last_error 里：
+        # 否则“喷壶”这种一次性误报会污染之后每一轮计划和聊天。
+        self.last_error = ""
+        started = float(getattr(self, "_plan_started_ts", 0.0) or 0.0)
+        step_detail = [
+            {"kind": str(getattr(s.target_hint, "kind", "") or ""),
+             "hint": str(getattr(s.target_hint, "location_hint", "") or ""),
+             "name": str(getattr(s.target_hint, "name", "") or ""),
+             "intent": str(s.intent_text or "")[:40]}
+            for s in (resp.plan_steps or [])[:5]
+        ]
+        self._log_runtime("plan", elapsed=round(time.time() - started, 3) if started else 0.0,
+                          outcome="ok", mode=str(resp.mode or ""),
+                          steps=len(resp.plan_steps or []), queue=len(self.macro_queue),
+                          thought=str(resp.thought or "")[:120], plan_steps=step_detail)
 
     def _replan(self, reason: str = "", user_intent: Optional[str] = None) -> None:
         """清空当前计划并重新请求。"""
@@ -481,24 +512,39 @@ class ControlPlanningMixin:
 
     def _escalate(self, result: ExecResult) -> None:
         """把失败交回主 LLM 重规划。"""
-        key = f"{result.mode}:{result.escalation_reason or result.message}"[:200]
+        reason_text = str(result.escalation_reason or result.message or "").strip()
         now = time.time()
-        self.live_context.current_activity = f"需要主 LLM 接管：{result.escalation_reason or result.message}"
+        kind = str(getattr(self, "_current_step_kind", "") or "")
+        # 小模型同一个失败会换措辞（喷壶/鱼竿/斧/refill_can/fish…）。若按完整 reason 做 key，
+        # 每次换词都会重置 streak，形成 1~2 秒一次的重规划死循环；按“模式+kind”归并冷却。
+        key = f"{result.mode}:{kind or self._current_step_intent or reason_text}"[:200]
+        detail = f"{result.mode}:{reason_text}"[:200]
+        self.live_context.current_activity = f"需要主 LLM 接管：{reason_text}"
+        self.last_error = f"执行受阻：{detail}"[:500]
         if self.llm_chat_fn is None:
             self.active_step = None
             self.macro_queue.clear()
             self._escalate_until = now + 30.0
             self._last_escalation = key
+            self._log_runtime("escalate", outcome="no_llm", key=key, hint_kind=kind,
+                              reason=reason_text[:300])
             if self.memory is not None:
                 try:
-                    self.memory.add_short_term(f"执行受阻：{key}"[:200], source="stardew_v2")
+                    self.memory.add_short_term(f"执行受阻：{detail}"[:200], source="stardew_v2")
                 except Exception:
                     pass
             return
         if key == self._last_escalation and now < self._escalate_until:
             self.active_step = None
+            # 冷却命中必须清空队列：否则会跳过失败的前置步骤（如先出货/砍树），
+            # 下一拍直接执行后面的 sleep/买东西，造成“跳步误执行”。
             self.macro_queue.clear()
-            self._idle_until = max(float(getattr(self, "_idle_until", 0.0) or 0.0), self._escalate_until)
+            self._idle_until = max(
+                float(getattr(self, "_idle_until", 0.0) or 0.0),
+                self._escalate_until,
+            )
+            self._log_runtime("escalate", outcome="cooldown", key=key, hint_kind=kind,
+                              idle_until=round(self._escalate_until, 3), reason=reason_text[:300])
             return
         streaks = getattr(self, "_fail_streaks", None)
         if not isinstance(streaks, dict):
@@ -507,11 +553,24 @@ class ControlPlanningMixin:
         streak = int(streaks.get(short_key, 0)) + 1
         streaks[short_key] = streak
         self._last_escalation = key
-        cooldown = 20.0 if streak == 1 else (45.0 if streak == 2 else 90.0)
+        cooldown = 5.0 if streak == 1 else (12.0 if streak == 2 else 25.0)
         self._escalate_until = now + cooldown
+        self._log_runtime("escalate", outcome="replan", key=key, hint_kind=kind, streak=streak,
+                          cooldown=cooldown, reason=reason_text[:300])
+        bans = getattr(self, "_kind_fail_until", None)
+        if not isinstance(bans, dict):
+            bans = self._kind_fail_until = {}
+        if kind and streak >= 2:
+            # 同类目标连续失败：给主 LLM 一个短期禁用提示，别一直重发同一种 target_hint.kind。
+            bans[kind] = now + max(cooldown, 30.0)
+        for k, until in list(bans.items()):
+            if float(until or 0.0) <= now:
+                bans.pop(k, None)
+        banned = [k for k, until in bans.items() if float(until or 0.0) > now]
         if streak >= 2:
+            extra = (f"；近期不要再用 target_hint.kind={'、'.join(banned)}" if banned else "")
             self._loop_guard_notice = (
-                f"警告：同类受阻已连续发生 {streak} 次（{short_key}）。严禁重复相同步骤，"
+                f"警告：同类受阻已连续发生 {streak} 次（{short_key}）。严禁重复相同步骤{extra}，"
                 "请改用 capability（如 ship_items/ship_all/go_shop）或切换其他行动目标。"
             )
         else:
@@ -521,9 +580,9 @@ class ControlPlanningMixin:
             self._sticky_user_ts = 0.0
         if self.memory is not None:
             try:
-                self.memory.add_short_term(f"执行受阻：{key}"[:200], source="stardew_v2")
+                self.memory.add_short_term(f"执行受阻：{detail}"[:200], source="stardew_v2")
             except Exception:
                 pass
-        detail = str(getattr(result, "message", "") or "").strip()
-        reason = f"escalate:{key}" + (f"；具体失败：{detail[:160]}" if detail else "")
+        detail_msg = str(getattr(result, "message", "") or "").strip()
+        reason = f"escalate:{detail}" + (f"；具体失败：{detail_msg[:160]}" if detail_msg else "")
         self._request_macro_plan(user_intent=self._sticky_user_goal or self._current_step_intent or None, reason=reason)

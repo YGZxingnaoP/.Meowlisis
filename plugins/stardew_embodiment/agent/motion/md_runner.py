@@ -220,6 +220,10 @@ class MoveDecisionRunnerV3:
                         map_obj.passable[front[1], front[0]] = True
                         self._cleared.add(front)
                         stuck = 0
+                        try:
+                            self.world.mark_dirty(str(map_obj.name))
+                        except Exception:
+                            pass
                         if on_progress:
                             on_progress(f"破障成功 {front}")
                     else:

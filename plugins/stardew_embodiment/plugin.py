@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import os
+import json
 import socket
 import subprocess
 import sys
@@ -14,7 +15,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional
 from urllib.parse import urlsplit
 
-MAIN_LLM_TIMEOUT_SEC = 45.0
+MAIN_LLM_TIMEOUT_SEC = 30.0
 UI_DECISION_TIMEOUT_SEC = 15.0
 
 try:
@@ -230,16 +231,49 @@ class Plugin(ToolboxPlugin):
             memory=self.memory,
         )
         self.controller.on_moment_candidate = self.share_bridge.handle_moment_async
+        # 控制器/联机层的轻量运行日志统一写到 logs/plugin_runtime.log
+        self.controller.on_runtime_log = self._runtime_log
+
+    def _runtime_log(self, kind: str, **fields: Any) -> None:
+        """轻量运行日志：只记轮次/耗时/错误，不写 prompt 原文。"""
+        try:
+            path = Path(__file__).resolve().parent / "logs" / "plugin_runtime.log"
+            path.parent.mkdir(parents=True, exist_ok=True)
+            row = {"ts": round(time.time(), 3), "kind": str(kind)}
+            row.update(fields)
+            with path.open("a", encoding="utf-8") as f:
+                f.write(json.dumps(row, ensure_ascii=False) + "\n")
+        except Exception:  # noqa: BLE001 - 日志失败不能影响游玩
+            pass
 
     def _make_llm_fn(self):
-        """封装主 LLM 调用（45s 硬超时 + 空 content 检测）。"""
+        """封装主 LLM 调用（30s 硬超时 + 空 content 检测）。"""
         ctx = self.ctx
         if ctx is None:
             return None
+        llm_obj = None
+        if callable(getattr(ctx, "llm", None)):
+            try:
+                llm_obj = ctx.llm()
+            except Exception:  # noqa: BLE001
+                llm_obj = None
+        if llm_obj is not None:
+            # 与 dashboard 对齐：低温度、不重试、短超时，避免一次抖动拖死整轮。
+            try:
+                llm_obj.temperature = 0.4
+            except Exception:  # noqa: BLE001
+                pass
+            client = getattr(llm_obj, "client", None)
+            if client is not None:
+                for attr, value in (("max_retries", 0), ("timeout", 25.0)):
+                    try:
+                        setattr(client, attr, value)
+                    except Exception:  # noqa: BLE001
+                        pass
         if callable(getattr(ctx, "llm_chat", None)):
             raw_chat = ctx.llm_chat
         else:
-            llm = ctx.llm()
+            llm = llm_obj or ctx.llm()
             chat = getattr(llm, "chat", None)
             if not callable(chat):
                 raise RuntimeError("主 LLM 对象没有可调用的 chat()")
@@ -269,22 +303,68 @@ class Plugin(ToolboxPlugin):
                     return content
             return None
 
+        def _finish_reason_of(resp: Any) -> Any:
+            """OpenAI ChatCompletion 的 finish_reason 在 choices[0]，不在顶层。"""
+            if resp is None:
+                return None
+            if isinstance(resp, dict):
+                choices = resp.get("choices") or []
+                if choices and isinstance(choices[0], dict):
+                    return choices[0].get("finish_reason")
+                return resp.get("finish_reason")
+            choices = getattr(resp, "choices", None)
+            if choices:
+                return getattr(choices[0], "finish_reason", None)
+            return getattr(resp, "finish_reason", None)
+
+        def _purpose_of(messages: Any) -> str:
+            """粗分 LLM 用途，避免宏计划/界面/日记/分享在日志里混成一团。"""
+            text = ""
+            for m in messages or []:
+                try:
+                    if str(m.get("role")) == "system":
+                        text = str(m.get("content") or "")
+                        break
+                except AttributeError:
+                    continue
+            if "决策者" in text or "macro_plan" in text:
+                return "macro_plan"
+            if "界面" in text:
+                return "ui_decision"
+            if "日记" in text or "睡前" in text:
+                return "night_diary"
+            if "分享" in text:
+                return "share"
+            return "other"
+
         def _fn(messages):
+            started = time.time()
+            purpose = _purpose_of(messages)
+            self._runtime_log("llm_request", n_messages=len(messages or []), purpose=purpose)
             pool = concurrent.futures.ThreadPoolExecutor(max_workers=1)
             try:
                 future = pool.submit(raw_chat, messages)
                 try:
                     resp = future.result(timeout=MAIN_LLM_TIMEOUT_SEC)
                 except concurrent.futures.TimeoutError as exc:
+                    self._runtime_log("llm_timeout", elapsed=round(time.time() - started, 3),
+                                      purpose=purpose, timeout=MAIN_LLM_TIMEOUT_SEC)
                     raise TimeoutError(f"主 LLM 调用超过 {MAIN_LLM_TIMEOUT_SEC:.0f}s 硬超时") from exc
             finally:
                 pool.shutdown(wait=False, cancel_futures=True)
             content = _content_of(resp)
             if content is None:
+                self._runtime_log("llm_bad_response", elapsed=round(time.time() - started, 3),
+                                  purpose=purpose, resp_type=type(resp).__name__)
                 raise RuntimeError(f"主 LLM 返回无法解析的内容：{type(resp).__name__}")
             if not content.strip():
-                finish = getattr(resp, "finish_reason", None)
+                finish = _finish_reason_of(resp)
+                self._runtime_log("llm_empty", elapsed=round(time.time() - started, 3),
+                                  purpose=purpose, finish=str(finish))
                 raise RuntimeError(f"主 LLM 返回空 content（疑似 reasoning 耗尽，finish_reason={finish!r}）")
+            self._runtime_log("llm_response", elapsed=round(time.time() - started, 3),
+                              purpose=purpose, chars=len(content),
+                              finish=str(_finish_reason_of(resp)))
             return content
 
         return _fn
@@ -401,6 +481,7 @@ class Plugin(ToolboxPlugin):
 
     def start_playing(self) -> Dict[str, Any]:
         """连接游戏、加载存档并启动控制线程。"""
+        self._runtime_log("start_request")
         if self.wt_service is None or self.executor is None:
             self._build_runtime(self.config)
         blocked = str(getattr(self, "startup_error", "") or "")
@@ -412,7 +493,10 @@ class Plugin(ToolboxPlugin):
             return {"ok": False, "reason": str(exc)}
         wt = self._ensure_wt_service()
         if not wt.get("ok"):
-            return {"ok": False, "reason": str(wt.get("reason") or "WT 模型服务未就绪")}
+            reason = str(wt.get("reason") or "WT 模型服务未就绪")
+            self._runtime_log("start_failed", where="wt", reason=reason[:300])
+            return {"ok": False, "reason": reason}
+        self._runtime_log("wt_ready", **{k: v for k, v in wt.items() if k in ("already", "started", "pid")})
         self.controller.stop_thread()
         self._build_runtime(self.config)
         self.world.update_live(self._fetch_live())
@@ -428,6 +512,7 @@ class Plugin(ToolboxPlugin):
 
     def stop_playing(self) -> None:
         """停止游玩并退出状态。"""
+        self._runtime_log("stop_request")
         self.controller.stop_playing()
         if self.ctx is not None and hasattr(self.ctx, "state"):
             self.ctx.state().exit()
@@ -439,6 +524,7 @@ class Plugin(ToolboxPlugin):
     def _sync_multiplayer_world(self) -> None:
         """进档/重连后立刻热同步农场与全部小屋网格（单机自动跳过）。"""
         self.mp_sync_error = ""
+        started = time.time()
         try:
             from .agent.social.mp_sync import get_mp_sync
 
@@ -446,10 +532,16 @@ class Plugin(ToolboxPlugin):
             meta = self.rest.state().get("meta") or {}
             sync.update(meta)
             if sync.active:
-                sync.maybe_sync(self.rest, self.world, self.wt_service, meta, force=True)
+                out = sync.maybe_sync(self.rest, self.world, self.wt_service, meta, force=True)
                 self.mp_sync_error = sync.last_sync_error
+                self._runtime_log("mp_sync", elapsed=round(time.time() - started, 3),
+                                  ok=bool(out.get("ok")), graph=bool(out.get("graph")),
+                                  maps=list(out.get("maps") or [])[:8],
+                                  errors=list(out.get("errors") or [])[:3], force=True)
         except Exception as exc:  # noqa: BLE001 - 同步失败不能阻止开玩（单机也不该被影响）
             self.mp_sync_error = f"{type(exc).__name__}: {exc}"
+            self._runtime_log("mp_sync", elapsed=round(time.time() - started, 3),
+                              ok=False, force=True, errors=[self.mp_sync_error[:240]])
 
     def push_user_suggestion(self, text: str) -> None:
         self.controller.push_user_suggestion(text)

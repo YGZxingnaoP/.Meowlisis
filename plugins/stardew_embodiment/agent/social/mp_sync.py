@@ -17,7 +17,7 @@ from typing import Any, Dict, List, Optional
 
 from ..perception.world_index import MapInfo
 
-DEFAULT_SYNC_INTERVAL = 45.0
+DEFAULT_SYNC_INTERVAL = 120.0
 _OWN_HOME_HINTS = ("my_cabin", "my", "mine", "home", "我的小屋", "自己家", "我家", "小屋")
 _HOST_HOME_HINTS = ("host_house", "host", "主机", "房主", "主居家")
 _ANY_HOME_HINTS = ("nearest", "any", "就近", "随便")
@@ -235,9 +235,18 @@ class MultiplayerSync:
 
     # ───────────────────────── 世界热同步 ─────────────────────────
 
+    @property
+    def last_sync_ts(self) -> float:
+        """最近一次真正执行热同步的时间戳（0 表示还没同步过）。"""
+        return float(self._last_sync)
+
     def maybe_sync(self, rest: Any, world: Any = None, wt: Any = None,
                    meta: Optional[Dict[str, Any]] = None, force: bool = False) -> Dict[str, Any]:
-        """按间隔/跨天/换图条件热同步农场与全部小屋网格；失败只记错，不影响主循环。"""
+        """按间隔/跨天热同步农场与全部小屋网格；失败只记错，不影响主循环。
+
+        平时只在玩家位于 Farm / 自己小屋 / FarmHouse 且超过 interval 时刷新当前图，
+        不再因为“过了一次门”就整图重拉并清空缓存（那是切图卡顿的根源）。
+        """
         if not self.active:
             return {"ok": True, "skipped": "solo_or_disabled"}
         meta = meta or {}
@@ -246,50 +255,59 @@ class MultiplayerSync:
         cur = str((meta.get("player") or {}).get("location") or "")
         interval = float(getattr(self.settings, "world_sync_interval_sec", DEFAULT_SYNC_INTERVAL) or DEFAULT_SYNC_INTERVAL)
         now = time.time()
+        home = self.home_map
+        home_like = bool(cur) and (cur in ("Farm", "FarmHouse") or (home and cur == home))
         with self._lock:
-            if not force and (now - self._last_sync) < interval and day == self._last_day and cur == self._last_map:
-                return {"ok": True, "skipped": "fresh"}
+            fresh = (now - self._last_sync) < interval
+            day_changed = day != self._last_day
+            if not force and not day_changed and (fresh or not home_like):
+                # fresh：还没到周期；off_home：在镇/矿洞/商店等非家地图，别为了过门重拉全图。
+                return {"ok": True, "skipped": "fresh" if fresh else "off_home"}
 
         errors: List[str] = []
         names = self._sync_targets(world, cur)
-        graph_ok = self._sync_graph(rest, world, errors)
-        maps_ok = self._sync_maps(rest, world, names, errors)
-        self._invalidate_caches(world, wt, rest)
+        # 全量图/全部小屋只在首次、跨天或显式 force 时拉；平时只刷新当前所在的 1 张图。
+        # 以前切一次门就串行重拉 Farm + 8 个 Cellar + 全部小屋，直接把游戏主线程锁死。
+        if force or day_changed:
+            graph_ok = self._sync_graph(rest, world, errors)
+            maps_ok = self._sync_maps(rest, world, names, errors)
+            synced = list(names)
+        else:
+            graph_ok = False
+            refresh = [cur] if cur else names[:1]
+            maps_ok = self._sync_maps(rest, world, refresh, errors)
+            synced = list(refresh)
+        if maps_ok:
+            self._invalidate_caches(world, wt, rest)
         with self._lock:
             self._last_sync = now
             self._last_day = day
             self._last_map = cur
             self._last_sync_error = "；".join(errors[:3])
             if maps_ok:
-                self._synced_maps = list(names)
+                self._synced_maps = list(synced)
         return {
             "ok": bool(graph_ok or maps_ok),
             "graph": bool(graph_ok),
-            "maps": list(names) if maps_ok else [],
+            "maps": list(synced) if maps_ok else [],
             "errors": errors[:5],
         }
 
     def _sync_targets(self, world: Any, cur_map: str) -> List[str]:
+        """联机热同步只拿 Farm + 当前地图 + 自己家/主机家，不再全量扫 Cellar/全部小屋。"""
         names: List[str] = ["Farm"]
-        for h in self.houses():
-            m = str(h.get("map") or "").strip()
-            if m:
-                names.append(m)
         if cur_map:
             names.append(cur_map)
+        for h in self.houses():
+            m = str(h.get("map") or "").strip()
+            if not m:
+                continue
+            if h.get("is_mine") or str(h.get("id") or "") == "host_house":
+                names.append(m)
         out: List[str] = []
         for n in names:
             if n and n not in out:
                 out.append(n)
-        # 数据库里没有的地图（新小屋）也照样拉：世界图里出现的都算真实地图
-        if world is not None:
-            try:
-                for item in (getattr(world, "graph_nodes", None) or []):
-                    n = str(item.get("name") or "")
-                    if n and n not in out and (n == "Farm" or n.startswith(("Cabin", "Cellar", "FarmHouse"))):
-                        out.append(n)
-            except Exception:
-                pass
         return out
 
     def _sync_graph(self, rest: Any, world: Any, errors: List[str]) -> bool:
@@ -345,6 +363,12 @@ class MultiplayerSync:
             except Exception as exc:  # noqa: BLE001
                 errors.append(f"{name} 网格写入失败：{type(exc).__name__}: {exc}")
                 continue
+            try:
+                marker = getattr(world, "mark_synced", None)
+                if callable(marker):
+                    marker(name)
+            except Exception as exc:  # noqa: BLE001
+                errors.append(f"{name} 同步时间戳写入失败：{type(exc).__name__}: {exc}")
             ok = True
         return ok
 

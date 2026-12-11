@@ -360,13 +360,26 @@ class GroundedWorldIndex:
             index = w.crop_index() if kind == "crop" else w.forage_index()
             for m, items in index.items():
                 if kind == "crop":
-                    tiles = [[c["x"], c["y"]] for c in items if c["ready"]]
+                    # 浇水/看作物时不能只给“成熟”格：Farm 新种作物未成熟，若被踢出
+                    # crop_maps，WT 会去选 Forest 的野生大葱。优先 ready，其次活作物。
+                    ready = [[c["x"], c["y"]] for c in items
+                             if c.get("ready") and not c.get("dead")]
+                    alive = [c for c in items if not c.get("dead")]
+                    if ready:
+                        tiles = ready
+                        reason = f"{m} 真实成熟作物 {len(ready)} 处"
+                    elif alive:
+                        tiles = [[c["x"], c["y"]] for c in alive]
+                        reason = f"{m} 生长中作物 {len(alive)} 处"
+                    else:
+                        tiles = []
                 else:
                     tiles = [[c["x"], c["y"]] for c in items]
+                    reason = f"{m} 真实地面采集物 {len(tiles)} 处"
                 if tiles:
                     areas.append({
                         "map_name": m, "area_type": w.area_type(m), "target_tile": tiles[0],
-                        "reason": f"{m} 真实{'成熟作物' if kind == 'crop' else '地面采集物'} {len(tiles)} 处",
+                        "reason": reason,
                         "confidence": 0.8,
                     })
             areas.sort(key=lambda a: hops(str(a["map_name"])))

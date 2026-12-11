@@ -1440,7 +1440,7 @@ namespace StardewEmbodiment
             {
                 if (Pathfinder.AdjacentStandTiles(loc, w).Count == 0)
                     continue;
-                foreach (var s in GoAdjacent(w, o))
+                foreach (var s in GoAdjacentAuto(w, o))
                     yield return s;
                 if (!o.Ok)
                     continue;

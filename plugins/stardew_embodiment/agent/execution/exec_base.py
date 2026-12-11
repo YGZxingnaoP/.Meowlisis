@@ -253,6 +253,7 @@ class ExecutorBaseMixin:
             return False
         if progress:
             progress(f"追上 {name}（每轮重读实时坐标）")
+        tried_stands: set = set()
         for round_i in range(max_rounds):
             meta = self._meta()
             ent = self._find_entity(meta, kind, name)
@@ -278,14 +279,29 @@ class ExecutorBaseMixin:
             px, py = self._pos(meta)
             if abs(px - tile[0]) + abs(py - tile[1]) <= 1:
                 return True
-            stand = self._adjacent_stand(emap, tile) if emap == self._map(meta) else None
-            if stand is None:
+            stands_fn = getattr(self, "_adjacent_stands", None)
+            if callable(stands_fn):
+                stands = (stands_fn(emap, tile, exclude=tried_stands)
+                          if emap == self._map(meta) else [])
+            else:
+                one = self._adjacent_stand(emap, tile) if emap == self._map(meta) else None
+                stands = [one] if one else []
+            if not stands:
                 if progress:
                     progress(f"{name} 在 {emap}{tile}，周围没有可站格，直接尝试交互")
                 break
-            if progress:
-                progress(f"{name} 在 {emap}{tile}（第 {round_i + 1} 轮），走到旁边 {stand}")
-            self._walk_to(stand, result, progress)
+            moved = False
+            for stand in stands[:4]:
+                tried_stands.add(stand)
+                if progress:
+                    progress(f"{name} 在 {emap}{tile}（第 {round_i + 1} 轮），走到旁边 {stand}")
+                if self._walk_to(stand, result, progress):
+                    moved = True
+                    break
+            if not moved:
+                if progress:
+                    progress(f"{name} 周围可站格都走不到，提前放弃，避免 27s 空撞")
+                return False
             meta = self._meta()
             ent = self._find_entity(meta, kind, name)
             pos = (ent or {}).get("position") if ent else None
@@ -325,18 +341,23 @@ class ExecutorBaseMixin:
             )
         return result
 
-    def _adjacent_stand(self, map_name: str, tile: Tuple[int, int]) -> Optional[Tuple[int, int]]:
-        """返回目标格附近「真实可站」的格子（优先 1 格，其次 2 格半径）。"""
+    def _adjacent_stands(self, map_name: str, tile: Tuple[int, int],
+                         exclude: Optional[set] = None) -> List[Tuple[int, int]]:
+        """返回目标格附近「真实可站」的格子，按离玩家距离排序。
+
+        过滤 passability、objects 和 terrain_features 里的树/灌木/围栏等阻挡物；
+        接入 MoveDecision 时优先返回 A* 可达的站格，避免 _track 死撞同一个不可达点。
+        """
         try:
             payload = self.rest.location_cached(map_name, 3.0)
         except StardewRestError:
-            return None
+            return []
         if not payload:
-            return None
+            return []
         width = int(payload.get("width") or 0)
         height = int(payload.get("height") or 0)
         if not (width and height):
-            return None
+            return []
         grid = payload.get("passability")
         blocked = set()
         for obj in payload.get("objects") or []:
@@ -344,9 +365,19 @@ class ExecutorBaseMixin:
                 blocked.add((int(obj.get("x")), int(obj.get("y"))))
             except (TypeError, ValueError):
                 continue
+        for tf in payload.get("terrain_features") or []:
+            typ = str(tf.get("type") or "").lower()
+            if any(k in typ for k in ("tree", "bush", "fence", "log", "stump", "boulder")):
+                try:
+                    blocked.add((int(tf.get("x")), int(tf.get("y"))))
+                except (TypeError, ValueError):
+                    continue
+        excludes = set(exclude or ())
 
         def standable(x: int, y: int) -> bool:
             if not (0 <= x < width and 0 <= y < height):
+                return False
+            if (x, y) in excludes:
                 return False
             if grid is not None:
                 try:
@@ -360,16 +391,29 @@ class ExecutorBaseMixin:
 
         pl = (self._meta().get("player") or {})
         me = (int(pl.get("tile_x") or 0), int(pl.get("tile_y") or 0))
-
+        cands: List[Tuple[int, int]] = []
         for dx, dy in ((0, 1), (-1, 0), (1, 0), (0, -1)):
             cand = (tile[0] + dx, tile[1] + dy)
             if standable(*cand):
-                return cand
-        for dy in range(-1, 2):
-            for dx in range(-1, 2):
-                if max(abs(dx), abs(dy)) != 1:
-                    continue
-                cand = (tile[0] + dx, tile[1] + dy)
-                if standable(*cand):
-                    return cand
-        return None
+                cands.append(cand)
+        cands.sort(key=lambda c: (abs(c[0] - tile[0]) + abs(c[1] - tile[1]),
+                                  abs(c[0] - me[0]) + abs(c[1] - me[1])))
+        if self.move_v3 is not None and self.world is not None:
+            try:
+                service = self.move_v3.service
+                map_obj = service.load_map(payload or self.world.map_payload(map_name), map_name)
+                if map_obj is not None:
+                    # A* 已成功加载地图：只返回真正可达的站格；全不可达就返回空，
+                    # 不能再回落到“看起来可站”的格子上白撞。
+                    return [c for c in cands
+                            if service.plan_astar(map_obj, me, c,
+                                                  allow_destroy=True, max_break_cost=6)]
+            except Exception:  # noqa: BLE001 - A* 不可用时退回距离排序
+                pass
+        return cands
+
+    def _adjacent_stand(self, map_name: str, tile: Tuple[int, int],
+                        exclude: Optional[set] = None) -> Optional[Tuple[int, int]]:
+        """返回目标格附近「真实可站」的正交 4 邻格（不返回斜角）。"""
+        stands = self._adjacent_stands(map_name, tile, exclude=exclude)
+        return stands[0] if stands else None

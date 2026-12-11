@@ -97,7 +97,7 @@ class MultiplayerConfig:
     default_mode: str = "hybrid"
     quick_chat_reply: bool = True
     max_chat_replies_per_day: int = 30
-    world_sync_interval_sec: int = 45
+    world_sync_interval_sec: int = 120
     p0_sleep_clock: int = 2420
     allow_propose: bool = False
 
@@ -185,7 +185,7 @@ class StardewConfig:
             default_mode=_str(multiplayer.get("default_mode"), "hybrid").lower() or "hybrid",
             quick_chat_reply=_bool(multiplayer.get("quick_chat_reply"), True),
             max_chat_replies_per_day=_int(multiplayer.get("max_chat_replies_per_day"), 30, 1, 500),
-            world_sync_interval_sec=_int(multiplayer.get("world_sync_interval_sec"), 45, 5, 600),
+            world_sync_interval_sec=_int(multiplayer.get("world_sync_interval_sec"), 120, 5, 600),
             p0_sleep_clock=_int(multiplayer.get("p0_sleep_clock"), 2420, 2200, 2550),
             allow_propose=_bool(multiplayer.get("allow_propose"), False),
         )
