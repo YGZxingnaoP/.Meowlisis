@@ -68,6 +68,8 @@
     {"pattern": "(?<![记认算赖还查对报销转入出挂平冲结坏烂旧新老总细笔水涂情心])账(?!单|本|目|户|号|款|务|期|房|册|上|面|套|龄|实|证|表|卡|页)", "replacement": "事", "regex": true},
     {"pattern": "这个账我记住了", "replacement": "这个事我可记着"},
     {"pattern": "这话我记下了", "replacement": "这话我记着"},
+    {"pattern": "我收下了", "replacement": "收到"},
+    {"pattern": "收下了", "replacement": "收到了"},
     {"pattern": "这话我收下了", "replacement": "这话我听到了"},
     {"pattern": "你这句话我记着", "replacement": "你这话我记着"},
     {"pattern": "我记下了", "replacement": "我注意到了哦"},

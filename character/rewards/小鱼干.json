@@ -4,14 +4,8 @@
   "battery_per_unit": 10.0,
   "startup_cost": 0.1,
   "total_acquired": 31.6,
-  "balance": 5.1,
+  "balance": 5.0,
   "history": [
-    {
-      "ts": 1793700694,
-      "type": "startup",
-      "delta": -0.1,
-      "note": "启动消耗"
-    },
     {
       "ts": 1793704230,
       "type": "manual_add",
@@ -602,6 +596,12 @@
     },
     {
       "ts": 1796993536,
+      "type": "startup",
+      "delta": -0.1,
+      "note": "启动消耗"
+    },
+    {
+      "ts": 1797254870,
       "type": "startup",
       "delta": -0.1,
       "note": "启动消耗"
