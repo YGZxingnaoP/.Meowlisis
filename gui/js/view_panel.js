@@ -169,8 +169,12 @@
     GuiWsViewer.prototype._schedule = function () {
         var self = this;
         if (self.closing) return;
+        clearTimeout(self._retryTimer);
         self.retry = Math.min(self.retry + 1, 6);
-        setTimeout(function () { self._connect(); }, 500 * self.retry);
+        self._retryTimer = setTimeout(function () {
+            self._retryTimer = null;
+            self._connect();
+        }, 500 * self.retry);
     };
 
     GuiWsViewer.prototype._connect = function () {
@@ -227,6 +231,8 @@
 
     GuiWsViewer.prototype.stop = function () {
         this.closing = true;
+        clearTimeout(this._retryTimer);
+        this._retryTimer = null;
         this._closeDecoder();
         var socket = this.ws;
         this.ws = null;

@@ -4,9 +4,21 @@
  */
 
 Object.assign(App, {
-    bindDictEditors() {
+    _scope(scope) {
+        if (scope && typeof scope.querySelectorAll === 'function') return scope;
+        if (window.Modal && typeof Modal.activeBody === 'function') {
+            const b = Modal.activeBody();
+            if (b) return b;
+        }
+        return document;
+    },
+
+    bindDictEditors(scope) {
+        const root = this._scope(scope);
         // 简单键值对（group_bots：机器人名 → QQ号）
-        document.querySelectorAll('[data-kv-editor]').forEach(editor => {
+        root.querySelectorAll('[data-kv-editor]').forEach(editor => {
+            if (editor.dataset.bound === '1') return;
+            editor.dataset.bound = '1';
             const path = editor.dataset.kvEditor;
             const container = editor.parentElement;
             const hidden = container.querySelector(`input[data-path="${path}"]`);
@@ -38,7 +50,9 @@ Object.assign(App, {
         });
 
         // 每群配置（group_per_group：群号 → 触发基数/pass次数）
-        document.querySelectorAll('[data-gc-editor]').forEach(editor => {
+        root.querySelectorAll('[data-gc-editor]').forEach(editor => {
+            if (editor.dataset.bound === '1') return;
+            editor.dataset.bound = '1';
             const path = editor.dataset.gcEditor;
             const container = editor.parentElement;
             const hidden = container.querySelector(`input[data-path="${path}"]`);
@@ -107,9 +121,11 @@ Object.assign(App, {
             if (content) content.classList.add('active');
         });
     },
-    bindSplitFlagEditor() {
-        const editor = document.querySelector('[data-split-flag-editor]');
-        if (!editor) return;
+    bindSplitFlagEditor(scope) {
+        const root = this._scope(scope);
+        const editor = root.querySelector('[data-split-flag-editor]');
+        if (!editor || editor.dataset.bound === '1') return;
+        editor.dataset.bound = '1';
         const hidden = editor.querySelector('input[data-path]');
         const tagsEl = editor.querySelector('.split-tags');
         const addInput = editor.querySelector('.split-add-input');
@@ -151,8 +167,11 @@ Object.assign(App, {
             sync();
         });
     },
-    bindWordTagEditor() {
-        document.querySelectorAll('[data-word-tag-editor]').forEach(editor => {
+    bindWordTagEditor(scope) {
+        const root = this._scope(scope);
+        root.querySelectorAll('[data-word-tag-editor]').forEach(editor => {
+            if (editor.dataset.bound === '1') return;
+            editor.dataset.bound = '1';
             const hidden = editor.querySelector('input[data-path]');
             const tagsEl = editor.querySelector('.split-tags');
             const addInput = editor.querySelector('.split-add-input');
@@ -180,7 +199,9 @@ Object.assign(App, {
                 e.preventDefault();
                 const w = addInput.value.trim();
                 if (!w) return;
-                if (tagsEl.querySelector(`[data-word="${this._escAttr(w)}"]`)) {
+                const exists = Array.from(tagsEl.querySelectorAll('.split-tag'))
+                    .some(t => t.dataset.word === w);
+                if (exists) {
                     addInput.value = '';
                     return;
                 }
@@ -194,12 +215,15 @@ Object.assign(App, {
             });
         });
     },
-    bindTriggerMode() {
-        document.querySelectorAll('select[data-trigger-mode]').forEach(sel => {
+    bindTriggerMode(scope) {
+        const root = this._scope(scope);
+        root.querySelectorAll('select[data-trigger-mode]').forEach(sel => {
+            if (sel.dataset.bound === '1') return;
+            sel.dataset.bound = '1';
             const group = sel.dataset.triggerMode;
             const apply = () => {
                 const mode = sel.value;
-                document.querySelectorAll(`[data-mode-group="${group}"]`).forEach(g => {
+                root.querySelectorAll(`[data-mode-group="${group}"]`).forEach(g => {
                     const show = g.dataset.modeShow;
                     if (mode === 'both') {
                         g.style.display = '';

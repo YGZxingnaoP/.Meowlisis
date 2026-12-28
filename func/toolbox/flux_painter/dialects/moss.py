@@ -36,9 +36,12 @@ class MossDialect:
         return getattr(conn.config, "moss", {}) or {}
 
     def unet(self, conn):
-        """取当前家族的底图模型文件名。"""
+        """取当前家族的底模文件名：顶层 unet_model 若本身是 MOSS 则优先（单一真值）。"""
+        top = str(getattr(conn.config, "unet_model", "") or "").strip()
+        if top and "moss" in top.lower():
+            return top
         return (str(self._m(conn).get("unet_model") or "").strip()
-                or str(getattr(conn.config, "unet_model", "") or "").strip()
+                or top
                 or self.unet_default)
 
     def clip(self, conn):
@@ -62,12 +65,13 @@ class MossDialect:
         return [{"name": name, "strength": strength}]
 
     def _core(self, conn, positive, negative, width, height, prefix, clip_type,
-              steps, cfg, with_dmd, with_slg, seed):
+              steps, cfg, with_dmd, with_slg, seed,
+              sampler=None, scheduler=None, shift=None, slg_layers=None):
         """按给定参数织 MOSS 主图（两档共用）。"""
         m = self._m(conn)
-        sampler = str(m.get("sampler_name") or "euler")
-        scheduler = str(m.get("scheduler") or "sgm_uniform")
-        shift = float(m.get("shift", 5.0) or 5.0)
+        sampler = str(sampler or m.get("sampler_name") or "euler")
+        scheduler = str(scheduler or m.get("scheduler") or "sgm_uniform")
+        shift = float(shift if shift is not None else (m.get("shift", 5.0) or 5.0))
         sampling = str(m.get("sampling") or "flow")
 
         g = {
@@ -91,10 +95,13 @@ class MossDialect:
                                   "sampling": sampling}}
             model_src = ["10", 0]
 
+        loaded_loras = set()
         if with_dmd:
             for i, lora in enumerate(self.loras(conn), start=11):
+                lname = str(lora["name"])
+                loaded_loras.add(lname)
                 g[str(i)] = {"class_type": "LoraLoaderModelOnly",
-                             "inputs": {"lora_name": str(lora["name"]),
+                             "inputs": {"lora_name": lname,
                                         "strength_model": float(lora.get("strength", 0.7)),
                                         "model": model_src}}
                 model_src = [str(i), 0]
@@ -109,7 +116,7 @@ class MossDialect:
             start = 21
             for i, lora in enumerate(extra, start=start):
                 name = str(lora.get("name") or "").strip()
-                if not name:
+                if not name or name in loaded_loras:
                     continue
                 if existing and name not in existing:
                     if name not in missing:
@@ -118,6 +125,7 @@ class MossDialect:
                             "[flux_painter] MOSS 额外 LoRA 未就位，已跳过: %s"
                             "（放进 models/loras 后自动生效）" % name)
                     continue
+                loaded_loras.add(name)
                 g[str(i)] = {"class_type": "LoraLoaderModelOnly",
                              "inputs": {"lora_name": name,
                                         "strength_model": float(lora.get("strength", 0.8)),
@@ -125,7 +133,7 @@ class MossDialect:
                 model_src = [str(i), 0]
 
         if with_slg:
-            layers = str(m.get("slg_layers") or "22")
+            layers = str(slg_layers if slg_layers is not None else (m.get("slg_layers") or "22"))
             g["13"] = {"class_type": "SkipLayerGuidanceDiTSimple",
                        "inputs": {"model": model_src,
                                   "double_layers": str(m.get("slg_double_layers") or ""),
@@ -153,13 +161,18 @@ class MossDialect:
         seed = seed if seed is not None else random.randint(0, 2 ** 63 - 1)
         width, height = conn._align16(width), conn._align16(height)
         m = self._m(conn)
-        steps = steps if steps is not None else int(m.get("dmd_steps", 16) or 16)
-        cfg = cfg if cfg is not None else float(m.get("dmd_cfg", 3.5) or 3.5)
+        ov = conn.config.resolve_lora_overrides("moss") if hasattr(conn.config, "resolve_lora_overrides") else {}
+        steps = steps if steps is not None else int(ov.get("steps", m.get("dmd_steps", 16) or 16))
+        cfg = cfg if cfg is not None else float(ov.get("cfg", m.get("dmd_cfg", 3.5) or 3.5))
         return self._core(conn, positive, negative, width, height, prefix, clip_type,
                           steps=steps, cfg=cfg,
-                          with_dmd=bool(m.get("fast_use_dmd", False)),
-                          with_slg=bool(m.get("fast_slg", True)),
-                          seed=seed)
+                          with_dmd=bool(ov.get("fast_use_dmd", m.get("fast_use_dmd", False))),
+                          with_slg=bool(ov.get("fast_slg", m.get("fast_slg", True))),
+                          seed=seed,
+                          sampler=sampler or ov.get("sampler_name"),
+                          scheduler=scheduler or ov.get("scheduler"),
+                          shift=(model_sampling_shift if model_sampling_shift is not None else ov.get("shift")),
+                          slg_layers=ov.get("slg_layers"))
 
     def build_pro_graph(self, conn, positive, negative, width, height, prefix="flux",
                         clip_type=None, seed=None, params=None):
@@ -167,10 +180,15 @@ class MossDialect:
         seed = seed if seed is not None else random.randint(0, 2 ** 63 - 1)
         width, height = conn._align16(width), conn._align16(height)
         m = self._m(conn)
+        ov = conn.config.resolve_lora_overrides("moss") if hasattr(conn.config, "resolve_lora_overrides") else {}
         return self._core(conn, positive, negative, width, height, prefix, clip_type,
-                          steps=int(m.get("sft_steps", 50) or 50),
-                          cfg=float(m.get("sft_cfg", 3.5) or 3.5),
-                          with_dmd=False, with_slg=True, seed=seed)
+                          steps=int(ov.get("steps", m.get("sft_steps", 50) or 50)),
+                          cfg=float(ov.get("cfg", m.get("sft_cfg", 3.5) or 3.5)),
+                          with_dmd=False, with_slg=True, seed=seed,
+                          sampler=ov.get("sampler_name"),
+                          scheduler=ov.get("scheduler"),
+                          shift=ov.get("shift"),
+                          slg_layers=ov.get("slg_layers"))
 
     EDIT_LORA_NODE = "95"
 
@@ -228,14 +246,16 @@ class MossDialect:
                                 "models", "loras")
             if os.path.isdir(base):
                 out = set()
-                for n in os.listdir(base):
-                    if not n.lower().endswith(".safetensors"):
-                        continue
-                    try:
-                        if os.path.getsize(os.path.join(base, n)) > (1 << 20):
-                            out.add(n)
-                    except OSError:
-                        continue
+                for root, _dirs, files in os.walk(base):
+                    for n in files:
+                        if not n.lower().endswith(".safetensors"):
+                            continue
+                        full = os.path.join(root, n)
+                        try:
+                            if os.path.getsize(full) > (64 << 10):
+                                out.add(os.path.relpath(full, base).replace("\\", "/"))
+                        except OSError:
+                            continue
                 return out
         except Exception:
             pass

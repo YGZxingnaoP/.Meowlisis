@@ -37,9 +37,8 @@ Object.assign(App, {
                     this.showToast('保存失败: ' + e.message, true);
                 }
             });
-            setTimeout(() => {
-                this.bindWordTagEditor();
-            }, 10);
+            const scope = (window.Modal && Modal.activeBody) ? Modal.activeBody() : document;
+            this.bindWordTagEditor(scope);
         } catch (e) {
             console.error('Error rendering silence panel:', e);
             this.showToast('面板渲染失败: ' + e.message, true);
@@ -65,33 +64,35 @@ Object.assign(App, {
             });
 
             // 渲染易错词替换规则
-            const rulesEl = document.getElementById('replaceRulesList');
+            const scope = (window.Modal && Modal.activeBody) ? Modal.activeBody() : document;
+            const rulesEl = scope.querySelector('#replaceRulesList');
             if (rulesEl) {
                 const rules = (this.config.sensevoice && this.config.sensevoice.replace_rules) || {};
                 rulesEl.innerHTML = Config.replaceRulesPanel(rules);
             }
-            this.bindReplaceRuleEvents();
+            this.bindReplaceRuleEvents(scope);
 
-            await this.loadSpeakers();
-            this.bindSpeakerEvents();
+            await this.loadSpeakers(scope);
+            this.bindSpeakerEvents(scope);
         } catch (e) {
             console.error('Error rendering sensevoice panel:', e);
             this.showToast('面板渲染失败: ' + e.message, true);
         }
     },
-    bindReplaceRuleEvents() {
-        const addBtn = document.getElementById('addReplaceRuleBtn');
-        if (addBtn) {
+    bindReplaceRuleEvents(scope) {
+        const root = this._scope(scope);
+        const addBtn = root.querySelector('#addReplaceRuleBtn');
+        const list = root.querySelector('#replaceRulesList');
+        if (addBtn && list && addBtn.dataset.bound !== '1') {
+            addBtn.dataset.bound = '1';
             addBtn.addEventListener('click', () => {
-                const list = document.getElementById('replaceRulesList');
                 const empty = list.querySelector('.help-text');
                 if (empty) empty.remove();
                 list.insertAdjacentHTML('beforeend', Config.replaceRuleRow('', []));
             });
         }
-
-        const list = document.getElementById('replaceRulesList');
-        if (!list) return;
+        if (!list || list.dataset.bound === '1') return;
+        list.dataset.bound = '1';
 
         // 错误词输入：回车添加 tag
         list.addEventListener('keydown', (e) => {
@@ -124,17 +125,19 @@ Object.assign(App, {
             if (btn) btn.closest('.split-tag').remove();
         });
     },
-    async loadSpeakers() {
+    async loadSpeakers(scope) {
+        const root = this._scope(scope);
         try {
             const speakers = await API.getSpeakers();
-            this.renderSpeakerList(speakers);
+            this.renderSpeakerList(speakers, root);
         } catch (e) {
-            const list = document.getElementById('speakerList');
+            const list = root.querySelector('#speakerList');
             if (list) list.innerHTML = '<div class="help-text">' + this._t('加载声纹列表失败') + '</div>';
         }
     },
-    renderSpeakerList(speakers) {
-        const container = document.getElementById('speakerList');
+    renderSpeakerList(speakers, scope) {
+        const root = this._scope(scope);
+        const container = root.querySelector('#speakerList');
         if (!container) return;
         if (!speakers.length) {
             container.innerHTML = '<div class="help-text">' + this._t('暂无声纹用户，请新建或一键生成') + '</div>';
@@ -209,9 +212,11 @@ Object.assign(App, {
         };
         inp.click();
     },
-    bindSpeakerEvents() {
-        const buildBtn = document.getElementById('speakerBuildBtn');
-        if (buildBtn) {
+    bindSpeakerEvents(scope) {
+        const root = this._scope(scope);
+        const buildBtn = root.querySelector('#speakerBuildBtn');
+        if (buildBtn && buildBtn.dataset.bound !== '1') {
+            buildBtn.dataset.bound = '1';
             buildBtn.addEventListener('click', async () => {
                 try {
                     await API.buildAllSpeakers();
@@ -223,8 +228,9 @@ Object.assign(App, {
             });
         }
 
-        const createBtn = document.getElementById('speakerCreateBtn');
-        if (createBtn) {
+        const createBtn = root.querySelector('#speakerCreateBtn');
+        if (createBtn && createBtn.dataset.bound !== '1') {
+            createBtn.dataset.bound = '1';
             createBtn.addEventListener('click', () => {
                 this.showCreateSpeakerForm();
             });

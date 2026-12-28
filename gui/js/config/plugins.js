@@ -117,13 +117,7 @@ Object.assign(Config, {
         if (!file) return;
         const id = this._pluginCurrentId || '';
         try {
-            const res = await fetch(`/api/plugins/${encodeURIComponent(id)}/sprite?asset=${encodeURIComponent(asset)}`, {
-                method: 'POST',
-                headers: { 'Content-Type': 'image/png' },
-                body: file,
-            });
-            const data = await res.json().catch(() => ({}));
-            if (!res.ok || data.ok !== true) throw new Error(data.reason || data.message || ('HTTP ' + res.status));
+            await API.uploadPluginSprite(id, asset, file);
             this._spriteStamp += 1;
             this._refreshSpritePreviews();
             this._skinLog(inputEl, this._t('已保存') + `：${asset}.png（${Math.round(file.size / 1024)} KB）`);
@@ -145,95 +139,35 @@ Object.assign(Config, {
         const id = this._pluginCurrentId || '';
         this._skinLog(button, this._t('执行中') + '……');
         try {
-            const res = await fetch(`/api/plugins/${encodeURIComponent(id)}/action`, {
-                method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({ action, slug: this._val('skin.active', 'default') || 'default' }),
+            const data = await API.runPluginAction(id, {
+                action,
+                slug: this._val('skin.active', 'default') || 'default',
             });
-            const data = await res.json().catch(() => ({}));
             this._skinLog(button, (data.log || data.message || JSON.stringify(data)).slice(0, 4000));
         } catch (err) {
             this._skinLog(button, this._t('失败') + '：' + err.message);
         }
     },
 
-    // ---------- LoRA 列表编辑器（插件用；与绘画卡同款，但独立实现） ----------
+    // ---------- LoRA 列表编辑器（复用统一 window.LoraEditor，支持自动识别前缀） ----------
     _loraRows(label, path, def, help) {
-        let list = this._val(path, def);
-        if (typeof list === 'string') {
-            try { list = JSON.parse(list); } catch (e) { list = []; }
-        }
-        if (!Array.isArray(list)) list = [];
-        const esc = (t) => String(t == null ? '' : t)
-            .replace(/&/g, '&amp;').replace(/"/g, '&quot;')
-            .replace(/</g, '&lt;').replace(/>/g, '&gt;');
-        const rows = list.map(x => this._loraRow(x)).join('');
-        return `<div class="form-group"><label>${this._t(label)}</label>
-            <div class="kv-editor" id="plugin-lora-box"
-                 oninput="Config.loraSync('${path}')" onchange="Config.loraSync('${path}')">${rows}</div>
-            <button type="button" class="btn btn-secondary"
-                onclick="Config.loraAdd('${path}')">${this._t('添加 LoRA')}</button>
-            <input type="hidden" data-path="${path}" data-loras="1" id="plugin-lora-value"
-                   value="${esc(JSON.stringify(list))}">
-            ${help ? `<div class="help-text">${this._t(help)}</div>` : ''}</div>`;
-    },
-
-    _loraRow(item) {
-        item = item || { name: '', strength: 0.8, enabled: true, trigger: '' };
-        const esc = (t) => String(t == null ? '' : t)
-            .replace(/&/g, '&amp;').replace(/"/g, '&quot;')
-            .replace(/</g, '&lt;').replace(/>/g, '&gt;');
-        return `<div class="kv-lora-row" style="display:flex;align-items:center;gap:6px;margin:4px 0;">
-            <input type="checkbox" data-lora-enabled title="${this._t('启用')}" style="flex:none;"
-                ${item.enabled !== false ? 'checked' : ''}>
-            <input type="text" data-lora-name value="${esc(item.name)}"
-                placeholder="${this._t('lora 文件名')}" style="flex:1;min-width:0;">
-            <input type="number" data-lora-strength value="${Number(item.strength) || 0}"
-                min="-5" max="2" step="0.05" title="${this._t('权重')}" style="flex:none;width:84px;">
-            <input type="text" data-lora-trigger value="${esc(item.trigger)}"
-                placeholder="${this._t('触发词')}" title="${this._t('触发词')}"
-                style="flex:none;width:100px;">
-            <button type="button" class="kv-remove" title="${this._t('删除')}"
-                onclick="Config.loraRemove(this)">&times;</button>
-        </div>`;
-    },
-
-    loraCollect() {
-        const box = document.getElementById('plugin-lora-box');
-        const out = [];
-        if (!box) return out;
-        box.querySelectorAll('.kv-lora-row').forEach(row => {
-            const nameEl = row.querySelector('[data-lora-name]');
-            const name = ((nameEl && nameEl.value) || '').trim();
-            if (!name) return;
-            const sEl = row.querySelector('[data-lora-strength]');
-            const strength = parseFloat(sEl && sEl.value);
-            const tEl = row.querySelector('[data-lora-trigger]');
-            out.push({
-                name,
-                strength: isNaN(strength) ? 0.8 : strength,
-                enabled: row.querySelector('[data-lora-enabled]').checked,
-                trigger: ((tEl && tEl.value) || '').trim(),
+        const list = this._val(path, def);
+        const unet = String(this._val('models.unet', '') || '').toLowerCase();
+        const family = unet.indexOf('moss') >= 0 ? 'moss' : (unet.indexOf('anima') >= 0 ? 'anima' : 'all');
+        if (window.LoraEditor) {
+            return window.LoraEditor.render({
+                path,
+                label,
+                family,
+                items: list,
+                excludeDmd: family === 'moss',
+                showPreset: false,
+                showFilter: true,
+                autoAppend: false,
+                help,
             });
-        });
-        return out;
-    },
-
-    loraSync(path) {
-        const hid = document.getElementById('plugin-lora-value');
-        if (hid) hid.value = JSON.stringify(this.loraCollect());
-    },
-
-    loraAdd(path) {
-        const box = document.getElementById('plugin-lora-box');
-        if (box) box.insertAdjacentHTML('beforeend', this._loraRow(null));
-        this.loraSync(path);
-    },
-
-    loraRemove(btn) {
-        const row = btn.closest('.kv-lora-row');
-        if (row) row.remove();
-        this.loraSync();
+        }
+        return this._area(label, path, JSON.stringify(list || []), help);
     },
 
     applyPluginUpdates(id, updates) {

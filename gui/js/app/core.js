@@ -245,13 +245,21 @@ const App = {
     },
 
     async openPluginPanel(id, srcEl) {
+        const schema = (Config.pluginSchemas || {})[id] || {};
+        const hasLoraField = Array.isArray(schema.fields) && schema.fields.some(f => f && f.type === 'loras');
         try {
-            await Config.preloadPluginConfig(id);
+            const jobs = [Config.preloadPluginConfig(id)];
+            if (hasLoraField && !Config.fluxAssets) {
+                jobs.push(API.getFluxAssets(false).then(a => {
+                    Config.fluxAssets = a;
+                    if (window.LoraEditor) LoraEditor.setAssets(a);
+                }).catch(() => null));
+            }
+            await Promise.all(jobs);
         } catch (e) {
             this.showToast('插件配置读取失败: {msg}', true, { msg: e.message });
             return;
         }
-        const schema = (Config.pluginSchemas || {})[id] || {};
         // 插件面板不是轨道上的卡画面板：来源卡必须显式给出（没有就置空）。
         // 否则 Modal.show 的高级设置补丁会拿"上一次点过的卡"（例如工具箱卡）当来源，
         // 按那张卡的 Config.SIMPLE 白名单把插件字段全当成多余项删掉 → 第一次点开是空面板，
@@ -265,8 +273,15 @@ const App = {
         }, srcEl);
     },
 
+    _saveToastFor(hint) {
+        if (hint === 'restart_comfy') return '配置已保存（重启绘画引擎后生效）';
+        if (hint === 'restart_main') return '配置已保存（重启主程序生效）';
+        return '配置已保存（已热重载）';
+    },
+
     // 普通配置面板（保存到 config.yml）,
-    _openConfigPanel(title, fn, onSave, srcEl) {
+    _openConfigPanel(title, fn, onSave, srcEl, opts) {
+        opts = opts || {};
         try {
             const html = fn();
             Modal.show(title, html, async () => {
@@ -278,29 +293,29 @@ const App = {
                     }
                     return;
                 }
-                const updates = Config.collectValues();
-                Config.applyUpdates(updates, this.config);
                 try {
+                    const updates = Config.collectValues();
+                    Config.applyUpdates(updates, this.config);
                     await API.saveConfig(this.config);
-                    this.showToast('配置已保存');
+                    this.showToast(this._saveToastFor(opts.reloadHint));
                 } catch (e) {
                     this.showToast('保存失败: {msg}', true, { msg: e.message });
                 }
             }, srcEl);
+            const scope = (window.Modal && Modal.activeBody) ? Modal.activeBody() : document;
+            this.bindTabs();
+            this.bindSplitFlagEditor(scope);
+            this.bindWordTagEditor(scope);
+            this.bindTriggerMode(scope);
+            this.bindDictEditors(scope);
+            this.bindSessdataVerify(scope);
+            this.bindBiliLogin(scope);
+            this.bindVtsParamsQuery(scope);
+            if (typeof opts.onAfterRender === 'function') opts.onAfterRender(scope, opts.panel);
         } catch (e) {
             console.error('Error rendering panel:', e);
             this.showToast('面板渲染失败: {msg}', true, { msg: e.message });
         }
-        setTimeout(() => {
-            this.bindTabs();
-            this.bindSplitFlagEditor();
-            this.bindWordTagEditor();
-            this.bindTriggerMode();
-            this.bindDictEditors();
-            this.bindSessdataVerify();
-            this.bindBiliLogin();
-            this.bindVtsParamsQuery();
-        }, 10);
     },
 
     // ============ 基本设置面板：礼物 / API / 端口 三个页签 ============,
@@ -357,7 +372,7 @@ const App = {
                 }
             });
             this.loadRewards();
-            setTimeout(() => this.bindTabs(), 10);   // 页签切换：礼物 / API / 端口
+            this.bindTabs();   // 页签切换：礼物 / API / 端口
         } catch (e) {
             console.error('Error rendering basic panel:', e);
             this.showToast('面板渲染失败: {msg}', true, { msg: e.message });
@@ -378,13 +393,13 @@ const App = {
     },
 
     async loadRewards() {
-        const box = document.getElementById('rewardManage');
+        const root = (window.Modal && Modal.activeBody) ? Modal.activeBody() : document;
+        const box = root ? root.querySelector('#rewardManage') : document.getElementById('rewardManage');
         if (!box) return;
         this._ensureRewardStyle();
         box.innerHTML = '<div class="help-text">加载中...</div>';
         try {
-            const res = await fetch('/api/rewards');
-            const data = await res.json();
+            const data = await API.getRewards();
             const kinds = (data && data.kinds) || [];
             if (!kinds.length) {
                 box.innerHTML = '<div class="help-text">' + this._t('暂无奖励项，点击下方新建') + '</div>';
@@ -482,15 +497,7 @@ const App = {
 
     async rewardPost(payload) {
         try {
-            const res = await fetch('/api/rewards', {
-                method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify(payload)
-            });
-            const data = await res.json();
-            if (!res.ok || data.status !== 'ok') {
-                throw new Error(data.message || ('操作失败: ' + res.status));
-            }
+            await API.postReward(payload);
             this.loadRewards();
             this.showToast('奖励已更新');
         } catch (e) {

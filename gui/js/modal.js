@@ -123,5 +123,16 @@ const Modal = {
 
     getBody() {
         return this.body;
+    },
+
+    /** 当前活跃的配置容器：弹窗打开时返回 #modalBody，高级设置打开时返回 #advBody */
+    activeBody() {
+        if (this.overlay && this.overlay.classList.contains('show') && this.body) {
+            return this.body;
+        }
+        if (window.Adv && typeof Adv.isOpen === 'function' && Adv.isOpen() && Adv.bodyEl) {
+            return Adv.bodyEl;
+        }
+        return this.body;
     }
 };

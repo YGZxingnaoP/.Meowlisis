@@ -4,28 +4,27 @@
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>日志中心 · Meowlisis</title>
-<link rel="stylesheet" href="css/logs.css?v=20261112a">
+<link rel="stylesheet" href="css/logs.css?v=20261228b">
+<link rel="stylesheet" href="css/logs_panels.css?v=20261228b">
 </head>
 <body>
 
 <div class="lh-app">
-
-    <!-- ==================== 侧边栏：服务 + 启停 ==================== -->
+    <!-- ==================== 侧边栏：服务 + 内存 + 启停 ==================== -->
     <aside class="lh-side">
         <div class="lh-brand">
             <span class="lh-brand-dot"></span>
-            <span data-i18n="日志中心">日志中心</span>
+            <span class="lh-brand-title" data-i18n="日志中心">日志中心</span>
             <button class="lh-icon-btn" id="btnReload" data-i18n-title="刷新服务列表">⟳</button>
         </div>
-        <!-- 语言切换：放进侧边栏，避免悬浮遮挡顶栏的启动/停止按钮 -->
         <div class="lh-lang">
             <div id="langSwitch" class="lang-switch">
                 <button type="button" data-lang="zh-CN" class="lang-btn">中文</button>
                 <button type="button" data-lang="en" class="lang-btn">EN</button>
             </div>
         </div>
-        <div class="lh-side-hint" data-i18n="点服务名看日志 · ▶ 启动 / ■ 停止">点服务名看日志 · ▶ 启动 / ■ 停止</div>
-        <nav class="lh-list" id="svcList"><!-- JS 渲染 --></nav>
+        <div class="lh-side-hint" data-i18n="点服务名看日记 · ▶ 启动 / ■ 停止">点服务名看日记 · ▶ 启动 / ■ 停止</div>
+        <nav class="lh-list" id="svcList"></nav>
         <div class="lh-side-foot">
             <label class="lh-switch">
                 <input type="checkbox" id="autoScroll" checked>
@@ -35,16 +34,16 @@
         </div>
     </aside>
 
-    <!-- ==================== 主区：日志 ==================== -->
+    <!-- ==================== 主区：遥测 + 三引擎进度 + 事件流 ==================== -->
     <main class="lh-main">
         <header class="lh-bar">
             <div class="lh-title">
-                <span id="curName">主程序</span>
+                <span id="curName" data-i18n="主程序">主程序</span>
                 <span class="lh-state" id="curState">—</span>
                 <span class="lh-file" id="curFile"></span>
             </div>
             <div class="lh-tools">
-                <input type="text" id="filter" class="lh-input" placeholder="过滤关键字（支持 | 或）">
+                <input type="text" id="filter" class="lh-input" data-i18n-title="过滤关键字（支持 | 或）" placeholder="搜索事件…">
                 <button class="lh-btn" id="btnRaw" data-i18n="原始日志">原始日志</button>
                 <button class="lh-btn" id="btnPause" data-i18n="暂停">暂停</button>
                 <button class="lh-btn" id="btnClear" data-i18n="清空">清空</button>
@@ -53,19 +52,30 @@
             </div>
         </header>
 
-        <!-- 场景页签 + 只看问题：日志主区按"在干什么"分，不按级别分 -->
+        <!-- 实时遥测与三引擎可视化监控区 -->
+        <section class="lh-monitor" id="lhMonitor">
+            <div class="lh-telemetry" id="lhTelemetry"></div>
+            <div class="lh-prog" id="prog">
+                <div class="pg-card pg-paint" id="progPaint"></div>
+                <div class="pg-card pg-sovits" id="progSovits"></div>
+                <div class="pg-card pg-asr" id="progAsr"></div>
+            </div>
+        </section>
+
+        <!-- 场景页签 + 只看问题 -->
         <div class="lh-bar2">
-            <div class="lh-scenes" id="scenes"><!-- JS 渲染 --></div>
-            <button type="button" class="lh-scene" id="onlyProblems">
-                <i>⚠️</i><span data-i18n="只看问题">只看问题</span>
+            <div class="lh-scenes" id="scenes"></div>
+            <button type="button" class="lh-scene lh-prob-btn" id="onlyProblems">
+                <i>🔔</i><span data-i18n="只看问题">只看问题</span>
             </button>
         </div>
 
-        <!-- 折叠预算：被吞掉的技术日志按类别计数（不丢信息，可展开） -->
+        <!-- 折叠杂项预算条 -->
         <div class="lh-budget" id="budget" hidden></div>
 
+        <!-- NapCat 登录二维码 -->
         <section class="lh-qr" id="qrBox" hidden>
-            <img class="lh-qr-img" id="qrImg" alt="登录二维码">
+            <img class="lh-qr-img" id="qrImg" data-i18n-alt="登录二维码" alt="登录二维码">
             <div class="lh-qr-side">
                 <div class="lh-qr-t" data-i18n="扫码登录 QQ">扫码登录 QQ</div>
                 <div class="lh-qr-hint" id="qrHint"></div>
@@ -74,30 +84,28 @@
             </div>
         </section>
 
-        <section class="lh-prog" id="prog">
-            <div class="pg-card" id="progPaint"></div>
-            <div class="pg-card" id="progTts"></div>
-        </section>
-
+        <!-- 专用面板（CatPaws / 手机摄像头） -->
         <section class="lh-panel" id="svcPanel" hidden></section>
 
+        <!-- 事件流视图 -->
         <section class="lh-view" id="view">
             <div class="lh-empty" id="empty" data-i18n="选择左侧服务查看事件">选择左侧服务查看事件</div>
             <div class="lh-lines" id="lines"></div>
         </section>
 
-        <!-- 原文抽屉：点一行才出现，不占常驻空间 -->
+        <!-- 原文抽屉 -->
         <aside class="lh-drawer" id="drawer" hidden>
             <div class="lh-drawer-head">
                 <span id="drawerTitle" data-i18n="原文">原文</span>
-                <button type="button" class="lh-icon-btn" id="drawerClose" title="关闭">✕</button>
+                <button type="button" class="lh-btn lh-btn-xs" id="drawerCopy" data-i18n="复制">复制</button>
+                <button type="button" class="lh-icon-btn" id="drawerClose" data-i18n-title="关闭">✕</button>
             </div>
             <pre class="lh-drawer-body" id="drawerRaw"></pre>
         </aside>
 
         <footer class="lh-foot">
-            <span id="statLines">0 条事件</span>
-            <span id="statBg">后台 0 行</span>
+            <span id="statLines">0</span>
+            <span id="statBg">0</span>
             <span id="statSize">—</span>
             <span id="statRate">—</span>
             <span class="lh-grow"></span>
@@ -107,14 +115,16 @@
 </div>
 <div class="lh-toast" id="toast"></div>
 
-<!-- 语言包与 i18n 运行时（先加载，保证渲染点可用） -->
-<script src="locales/zh-CN.js"></script>
-<script src="locales/en.js"></script>
-<script src="js/i18n.js"></script>
-<script src="js/logs.js?v=20261112a"></script>
-<script src="js/view_panel.js?v=20261027a"></script>
-<script src="js/logs_camera.js?v=20261027a"></script>
-<script src="js/logs_catpaws.js?v=20261027a"></script>
-<script src="js/logs_progress.js?v=20261112a"></script>
+<script src="locales/zh-CN.js?v=34"></script>
+<script src="locales/en.js?v=51"></script>
+<script src="js/i18n.js?v=34"></script>
+<script src="js/view_panel.js?v=20261228a"></script>
+<script src="js/logs/camera.js?v=20261228c"></script>
+<script src="js/logs/catpaws.js?v=20261228c"></script>
+<script src="js/logs/core.js?v=20261228b"></script>
+<script src="js/logs/services.js?v=20261228b"></script>
+<script src="js/logs/stream.js?v=20261228b"></script>
+<script src="js/logs/monitor.js?v=20261228b"></script>
+<script src="js/logs/boot.js?v=20261228b"></script>
 </body>
 </html>

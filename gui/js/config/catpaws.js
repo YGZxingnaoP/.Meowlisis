@@ -261,8 +261,20 @@
             '</div></div>';
     };
 
+    CW._root = function (el) {
+        if (el && el.closest) {
+            var box = el.closest('#modalBody, #advBody');
+            if (box) return box;
+        }
+        if (window.Modal && typeof Modal.activeBody === 'function') {
+            var active = Modal.activeBody();
+            if (active) return active;
+        }
+        return document.getElementById('modalBody');
+    };
+
     CW._sign = function (btn) {
-        var root = document.getElementById('modalBody');
+        var root = this._root(btn);
         if (!root || !btn || btn.disabled) return;
         var tip = root.querySelector('[data-cwp-sign-tip]');
         var setTip = function (text, bad) {
@@ -274,16 +286,7 @@
         btn.disabled = true;
         btn.textContent = CW._t('读取中…');
         var finish = function () { btn.disabled = false; btn.textContent = label; };
-        var read = function (url, opt) {
-            return fetch(url, opt || { cache: 'no-store' }).then(function (r) {
-                if (r.status === 404) throw new Error(CW._t('接口未就绪：重启一次 GUI'));
-                return r.json().catch(function () { return {}; }).then(function (j) {
-                    if (!r.ok) throw new Error(j.message || ('HTTP ' + r.status));
-                    return j;
-                });
-            });
-        };
-        read('/api/catpaws/sign').then(function (j) {
+        API.getCatpawsSign().then(function (j) {
             var runner = (j.runner || {}).id || '';
             var catcam = (j.catcam || {}).id || '';
             if (!runner || !catcam) {
@@ -301,11 +304,7 @@
                 finish();
                 return;
             }
-            return read('/api/catpaws/sign/apply', {
-                method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
-                body: '{}'
-            }).then(function (k) {
+            return API.applyCatpawsSign().then(function (k) {
                 setTip(CW._t('已写回：') + (k.suffix || j.suffix || '-'));
                 finish();
             });
@@ -315,8 +314,8 @@
         });
     };
 
-    CW.collect = function () {
-        var root = document.getElementById('modalBody');
+    CW.collect = function (scope) {
+        var root = scope || this._root();
         if (!root) return null;
         var out = {};
         var nodes = root.querySelectorAll('[data-cwp]');
@@ -367,7 +366,7 @@
 
     // ---- 标签编辑器 / 端口类型切换：文档级事件委托，面板重绘不用重绑 ----
     CW._syncTags = function (path) {
-        var root = document.getElementById('modalBody');
+        var root = this._root();
         if (!root) return;
         var editor = root.querySelector('[data-cwp-tag-editor="' + path + '"]');
         if (!editor) return;
@@ -385,7 +384,7 @@
     };
 
     CW._renderTags = function (path) {
-        var root = document.getElementById('modalBody');
+        var root = this._root();
         if (!root) return;
         var list = root.querySelector('[data-cwp-tag-list="' + path + '"]');
         if (!list) return;
@@ -410,7 +409,7 @@
     CW._addTag = function (path, word) {
         var body = String(word || '').replace(/[,\uFF0C;\uFF1B]/g, ' ').trim();
         if (!body) return;
-        var root = document.getElementById('modalBody');
+        var root = this._root();
         var list = root && root.querySelector('[data-cwp-tag-list="' + path + '"]');
         if (!list) return;
         var exists = Array.prototype.some.call(list.querySelectorAll('[data-cwp-tag-word]'), function (chip) {
@@ -428,7 +427,7 @@
     };
 
     CW._toggleProvider = function (value) {
-        var root = document.getElementById('modalBody');
+        var root = this._root();
         if (!root) return;
         Array.prototype.forEach.call(root.querySelectorAll('[data-cwp-provider]'), function (block) {
             block.style.display = (block.getAttribute('data-cwp-provider') === value) ? '' : 'none';

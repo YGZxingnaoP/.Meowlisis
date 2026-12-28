@@ -4,10 +4,14 @@
 const API = {
     baseUrl: '',
 
-    async getConfig() {
-        const res = await fetch('/api/config');
-        if (!res.ok) throw new Error('Failed to load config');
+    async _readJson(url, errMsg, opts) {
+        const res = await fetch(url, Object.assign({ cache: 'no-store' }, opts || {}));
+        if (!res.ok) throw new Error((errMsg || '请求失败') + ' (HTTP ' + res.status + ')');
         return res.json();
+    },
+
+    async getConfig() {
+        return this._readJson('/api/config', '加载配置失败');
     },
 
     /** 服务端当前配置的快照，用于计算增量（只提交改过的键） */
@@ -78,15 +82,11 @@ const API = {
     },
 
     async getPlugins() {
-        const res = await fetch('/api/plugins');
-        if (!res.ok) return [];
-        return res.json();
+        return this._readJson('/api/plugins', '加载插件列表失败');
     },
 
     async getPluginConfig(id) {
-        const res = await fetch('/api/plugins/' + encodeURIComponent(id) + '/config');
-        if (!res.ok) return {};
-        return res.json();
+        return this._readJson('/api/plugins/' + encodeURIComponent(id) + '/config', '加载插件配置失败');
     },
 
     async savePluginConfig(id, cfg) {
@@ -99,10 +99,85 @@ const API = {
         return res.json();
     },
 
-    async getTtsConfig() {
-        const res = await fetch('/api/tts_config');
-        if (!res.ok) return {};
+    async uploadPluginSprite(id, asset, file) {
+        const res = await fetch(`/api/plugins/${encodeURIComponent(id)}/sprite?asset=${encodeURIComponent(asset)}`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'image/png' },
+            body: file,
+        });
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok || data.ok !== true) {
+            throw new Error(data.reason || data.message || ('HTTP ' + res.status));
+        }
+        return data;
+    },
+
+    async runPluginAction(id, payload) {
+        const res = await fetch(`/api/plugins/${encodeURIComponent(id)}/action`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(payload || {}),
+        });
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok) throw new Error(data.message || ('HTTP ' + res.status));
+        return data;
+    },
+
+    async getFluxAssets(force) {
+        const url = '/api/flux_assets' + (force ? '?force=1' : '');
+        const data = await this._readJson(url, '扫描绘画模型与 LoRA 失败');
+        if (data && data.ok === false) throw new Error(data.message || '扫描失败');
+        return data;
+    },
+
+    async getRewards() {
+        return this._readJson('/api/rewards', '读取奖励失败');
+    },
+
+    async postReward(payload) {
+        const res = await fetch('/api/rewards', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(payload || {})
+        });
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok || data.status !== 'ok') {
+            throw new Error(data.message || ('操作失败: HTTP ' + res.status));
+        }
+        return data;
+    },
+
+    async getWebdriverStatus() {
+        return this._readJson('/api/webdriver/status', '查询浏览器驱动状态失败');
+    },
+
+    async installWebdriver() {
+        const res = await fetch('/api/webdriver/install', { method: 'POST' });
+        if (!res.ok) throw new Error('下载驱动失败 (HTTP ' + res.status + ')');
         return res.json();
+    },
+
+    async getCatpawsSign() {
+        const res = await fetch('/api/catpaws/sign', { cache: 'no-store' });
+        if (res.status === 404) throw new Error('接口未就绪：重启一次 GUI');
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok) throw new Error(data.message || ('HTTP ' + res.status));
+        return data;
+    },
+
+    async applyCatpawsSign() {
+        const res = await fetch('/api/catpaws/sign/apply', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: '{}'
+        });
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok) throw new Error(data.message || ('HTTP ' + res.status));
+        return data;
+    },
+
+    async getTtsConfig() {
+        return this._readJson('/api/tts_config', '读取 TTS 配置失败');
     },
 
     async saveTtsConfig(cfg) {
@@ -162,9 +237,7 @@ const API = {
     },
 
     async getAudioConfig() {
-        const res = await fetch('/api/audio');
-        if (!res.ok) return { config: {}, devices: [] };
-        return res.json();
+        return this._readJson('/api/audio', '读取音频配置失败');
     },
 
     async saveAudioConfig(cfg) {
@@ -249,9 +322,7 @@ const API = {
     },
 
     async getCharacterCards() {
-        const res = await fetch('/api/character_cards');
-        if (!res.ok) return [];
-        return res.json();
+        return this._readJson('/api/character_cards', '读取角色卡列表失败');
     },
 
     async saveCharacterCard(file, data) {
@@ -295,9 +366,7 @@ const API = {
     },
 
     async getFrontPrompt() {
-        const res = await fetch('/api/front_prompt');
-        if (!res.ok) return {};
-        return res.json();
+        return this._readJson('/api/front_prompt', '读取前置词失败');
     },
 
     async saveFrontPrompt(data) {
@@ -311,9 +380,7 @@ const API = {
     },
 
     async getArmorPrompt() {
-        const res = await fetch('/api/armor_prompt');
-        if (!res.ok) return {};
-        return res.json();
+        return this._readJson('/api/armor_prompt', '读取原则词失败');
     },
 
     async saveArmorPrompt(data) {
@@ -406,9 +473,7 @@ const API = {
     },
 
     async getDbPrefillConfig() {
-        const res = await fetch('/api/db_prefill_config');
-        if (!res.ok) return {};
-        return res.json();
+        return this._readJson('/api/db_prefill_config', '读取预填充配置失败');
     },
 
     async saveDbPrefillConfig(cfg) {
@@ -458,15 +523,11 @@ const API = {
     },
 
     async getBacklogUsers() {
-        const res = await fetch('/api/backlog/users');
-        if (!res.ok) return [];
-        return res.json();
+        return this._readJson('/api/backlog/users', '读取待办用户列表失败');
     },
 
     async getBacklog(user) {
-        const res = await fetch('/api/backlog?user=' + encodeURIComponent(user || ''));
-        if (!res.ok) return { username: user, to_do_list: [] };
-        return res.json();
+        return this._readJson('/api/backlog?user=' + encodeURIComponent(user || ''), '读取待办失败');
     },
 
     async getVtsParameters() {

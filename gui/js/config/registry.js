@@ -39,16 +39,30 @@
             return Array.from(panels.values());
         },
 
-        /** 打开面板：自定义 open 优先，其次用 App 的标准 Modal 流程 */
-        async open(id) {
+        /** 打开面板：统一处理 load / open / render / fields 与错误重试 */
+        async open(id, opts) {
+            opts = opts || {};
             const panel = panels.get(id);
             if (!panel) return false;
             if (typeof panel.load === 'function') {
                 try {
-                    panel.data = await panel.load(panel);
+                    panel.data = await panel.load(panel, opts);
                 } catch (e) {
                     console.error('[ConfigPanels] load failed:', id, e);
-                    if (window.App && App.showToast) App.showToast('面板加载失败: ' + (e && e.message ? e.message : e), true);
+                    const msg = (e && e.message) ? e.message : String(e);
+                    if (window.App && App.showToast) App.showToast('面板加载失败: ' + msg, true);
+                    if (window.Modal && typeof Modal.show === 'function') {
+                        const t = (s) => (window.Config && Config._t ? Config._t(s) : s);
+                        const esc = (s) => (window.U && U.esc ? U.esc(s) : String(s || ''));
+                        const html = `<div class="panel-error-box">
+                            <div class="help-text" style="color:#d9464e;">${esc(t('面板加载失败：') + msg)}</div>
+                            <button type="button" class="btn btn-secondary" data-panel-retry="${esc(id)}">${esc(t('重试'))}</button>
+                        </div>`;
+                        Modal.show(panel.title, html, null);
+                        const scope = Modal.activeBody ? Modal.activeBody() : document;
+                        const btn = scope && scope.querySelector('[data-panel-retry]');
+                        if (btn) btn.addEventListener('click', () => ConfigPanels.open(id, { force: true }));
+                    }
                     return false;
                 }
             }
@@ -56,18 +70,19 @@
                 await panel.open(panel);
                 return true;
             }
+            const panelOpts = { reloadHint: panel.reloadHint, onAfterRender: panel.onAfterRender, panel };
             if (typeof panel.render === 'function') {
                 if (!window.App || typeof App._openConfigPanel !== 'function') {
                     throw new Error('App._openConfigPanel unavailable');
                 }
-                App._openConfigPanel(panel.title, panel.render, panel.save);
+                App._openConfigPanel(panel.title, () => panel.render(panel), panel.save, null, panelOpts);
                 return true;
             }
             if (Array.isArray(panel.fields)) {
                 if (!window.ConfigForm || typeof window.ConfigForm.render !== 'function') {
                     throw new Error('ConfigForm unavailable');
                 }
-                window.App._openConfigPanel(panel.title, () => window.ConfigForm.render(panel), panel.save);
+                window.App._openConfigPanel(panel.title, () => window.ConfigForm.render(panel), panel.save, null, panelOpts);
                 return true;
             }
             return false;

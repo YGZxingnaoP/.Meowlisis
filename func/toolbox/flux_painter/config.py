@@ -89,7 +89,10 @@ class TBFluxPainterConfig:
         except (TypeError, ValueError):
             self.wait_timeout = 5400
         self.artist_sources = []
-        for item in (cf.get("artist_sources") or []):
+        raw_sources = cfg.get("artist_sources")
+        if raw_sources is None:
+            raw_sources = cf.get("artist_sources")
+        for item in (raw_sources or []):
             if isinstance(item, dict) and item.get("url"):
                 self.artist_sources.append({"name": str(item.get("name") or item["url"]),
                                             "url": str(item["url"])})
@@ -177,18 +180,7 @@ class TBFluxPainterConfig:
                 {"name": "anima-highres-aesthetic-boost.safetensors", "strength": 1.0, "enabled": True},
                 {"name": "anima_context_detailer_base10.safetensors", "strength": 0.5, "enabled": True},
             ]
-        self.lora_chain = []
-        if isinstance(raw_lora, list):
-            for item in raw_lora:
-                if not isinstance(item, dict) or not item.get("name"):
-                    continue
-                if not item.get("enabled", True):
-                    continue
-                self.lora_chain.append({
-                    "name": str(item["name"]).strip(),
-                    "strength": float(item.get("strength", 0.8)),
-                    "enabled": True,
-                })
+        self.lora_chain = self._parse_lora_list(raw_lora)
 
         self.review_enabled = bool(cfg.get("review_enabled", False))
         self.review_mode = str(cfg.get("review_mode", "onnx") or "onnx").strip().lower()
@@ -264,40 +256,95 @@ class TBFluxPainterConfig:
         return self.family == "moss"
 
     @staticmethod
-    def _load_moss(raw) -> dict:
+    def _clean_lora_preset(raw) -> dict:
+        """规范化单条 LoRA 可选的生图参数覆盖 preset（空值忽略）。"""
+        if not isinstance(raw, dict):
+            return {}
+        out = {}
+        for key in ("steps", "cfg", "shift"):
+            val = raw.get(key)
+            if val is None or val == "":
+                continue
+            try:
+                out[key] = int(val) if key == "steps" else float(val)
+            except (TypeError, ValueError):
+                continue
+        for key in ("sampler_name", "scheduler", "slg_layers"):
+            val = raw.get(key)
+            if val is None:
+                continue
+            s = str(val).strip()
+            if s:
+                out[key] = s
+        for key in ("fast_use_dmd", "fast_slg"):
+            val = raw.get(key)
+            if isinstance(val, bool):
+                out[key] = val
+            elif isinstance(val, str) and val.lower() in ("true", "false"):
+                out[key] = (val.lower() == "true")
+        return out
+
+    @classmethod
+    def _parse_lora_list(cls, items) -> list:
+        """统一解析 LoRA 链（兼容 list 与 JSON 字符串），仅保留 enabled=True 项。"""
+        if isinstance(items, str):
+            try:
+                import json as _json
+                items = _json.loads(items or "[]")
+            except Exception:
+                items = []
+        out = []
+        if not isinstance(items, list):
+            return out
+        for it in items:
+            if not isinstance(it, dict):
+                continue
+            name = str(it.get("name") or "").strip()
+            if not name or not it.get("enabled", True):
+                continue
+            try:
+                strength = float(it.get("strength", 0.8))
+            except (TypeError, ValueError):
+                strength = 0.8
+            out.append({
+                "name": name,
+                "strength": strength,
+                "enabled": True,
+                "trigger": str(it.get("trigger") or "").strip(),
+                "preset_enabled": bool(it.get("preset_enabled", False)),
+                "preset": cls._clean_lora_preset(it.get("preset")),
+            })
+        return out
+
+    def resolve_lora_overrides(self, family: str = None) -> dict:
+        """汇总当前家族已启用且开启「随 LoRA 覆盖」的参数 preset（后项覆盖前项）。"""
+        fam = str(family or self.family).lower()
+        chain = (self.moss.get("loras") or []) if fam == "moss" else (self.lora_chain or [])
+        merged = {}
+        for item in chain:
+            if not isinstance(item, dict) or not item.get("enabled", True):
+                continue
+            if not item.get("preset_enabled"):
+                continue
+            preset = item.get("preset")
+            if isinstance(preset, dict):
+                merged.update(preset)
+        return merged
+
+    @classmethod
+    def _load_moss(cls, raw) -> dict:
         """MOSS 方言参数块：与 anima 完全独立，缺项按官方推荐值兜底"""
         from func.toolbox.flux_painter.dialects.moss import (
             MOSS_CLIP, MOSS_DEFAULT_NEGATIVE, MOSS_DEFAULT_QUALITY, MOSS_DMD_LORA,
             MOSS_UNET, MOSS_VAE)
         m = raw if isinstance(raw, dict) else {}
 
-        def _f(key, dflt):
+        def _f(src, key, dflt):
             """取浮点配置（非法值回落默认）。"""
             try:
-                return float(m.get(key, dflt))
+                return float(src.get(key, dflt))
             except (TypeError, ValueError):
                 return float(dflt)
-
-        def _parse_loras(items):
-            """额外 LoRA 链：[{name, strength, enabled, trigger}]"""
-            if isinstance(items, str):
-                try:
-                    import json as _json
-                    items = _json.loads(items or "[]")
-                except Exception:
-                    items = []
-            out = []
-            for it in (items or []):
-                if not isinstance(it, dict) or not str(it.get("name") or "").strip():
-                    continue
-                if not it.get("enabled", True):
-                    continue
-                out.append({
-                    "name": str(it["name"]).strip(),
-                    "strength": float(it.get("strength", 0.8) or 0.0),
-                    "trigger": str(it.get("trigger") or "").strip(),
-                })
-            return out
 
         nsfw = m.get("nsfw") if isinstance(m.get("nsfw"), dict) else {}
         return {
@@ -306,18 +353,18 @@ class TBFluxPainterConfig:
             "vae_model": str(m.get("vae_model") or MOSS_VAE).strip(),
             "clip_device": str(m.get("clip_device") or "default").strip().lower(),
             "dmd_lora": str(m.get("dmd_lora") or MOSS_DMD_LORA).strip(),
-            "dmd_strength": _f("dmd_strength", 0.7),
+            "dmd_strength": _f(m, "dmd_strength", 0.7),
             "dmd_steps": int(m.get("dmd_steps", 16) or 16),
-            "dmd_cfg": _f("dmd_cfg", 3.5),
+            "dmd_cfg": _f(m, "dmd_cfg", 3.5),
             "fast_use_dmd": bool(m.get("fast_use_dmd", False)),
             "fast_slg": bool(m.get("fast_slg", True)),
             "sft_steps": int(m.get("sft_steps", 50) or 50),
-            "sft_cfg": _f("sft_cfg", 3.5),
+            "sft_cfg": _f(m, "sft_cfg", 3.5),
             "slg_layers": str(m.get("slg_layers", "22") or ""),
             "slg_double_layers": str(m.get("slg_double_layers", "") or ""),
-            "slg_start": _f("slg_start", 0.0),
-            "slg_end": _f("slg_end", 1.0),
-            "shift": _f("shift", 5.0),
+            "slg_start": _f(m, "slg_start", 0.0),
+            "slg_end": _f(m, "slg_end", 1.0),
+            "shift": _f(m, "shift", 5.0),
             "sampling": str(m.get("sampling") or "flow").strip().lower(),
             "sampler_name": str(m.get("sampler_name") or "euler").strip(),
             "scheduler": str(m.get("scheduler") or "sgm_uniform").strip(),
@@ -328,13 +375,16 @@ class TBFluxPainterConfig:
             "negative_prompt": str(m.get("negative_prompt") or MOSS_DEFAULT_NEGATIVE),
             "nsfw": {
                 "enabled": bool(nsfw.get("enabled", False)),
-                "threshold": _f("threshold", 0.45),
+                "threshold": _f(nsfw, "threshold", 0.45),
                 "fail_action": str(nsfw.get("fail_action") or "dm"),
             },
-            "img2img_denoise": _f("img2img_denoise", 0.55),            # 官方编辑 LoRA（moss_image_edit_lora_rank_64_bf16）：有图时叠加，纯文生图不加载
+            "img2img_denoise": _f(m, "img2img_denoise", 0.55),
+            "img2img_denoise_min": _f(m, "img2img_denoise_min", 0.35),
+            "img2img_denoise_max": _f(m, "img2img_denoise_max", 0.8),
+            # 官方编辑 LoRA（moss_image_edit_lora_rank_64_bf16）：有图时叠加，纯文生图不加载
             "edit_lora": str(m.get("edit_lora") or "").strip(),
-            "edit_lora_strength": _f("edit_lora_strength", 0.9),
-            "loras": _parse_loras(m.get("loras")),
+            "edit_lora_strength": _f(m, "edit_lora_strength", 0.9),
+            "loras": cls._parse_lora_list(m.get("loras")),
         }
 
     def moss_nsfw(self) -> dict:

@@ -44,18 +44,64 @@ class AnimaDialect:
         """Anima 的 LoRA 链（config.yml flux_painter.lora_chain）"""
         return [x for x in (getattr(conn.config, "lora_chain", []) or []) if x.get("name")]
 
+    @staticmethod
+    def _lora_names(conn):
+        try:
+            info = conn.object_info()
+            lst = (((info.get("LoraLoaderModelOnly") or {}).get("input") or {})
+                   .get("required") or {}).get("lora_name")
+            if isinstance(lst, (list, tuple)) and lst and isinstance(lst[0], (list, tuple)):
+                return {str(x) for x in lst[0]}
+        except Exception:
+            pass
+        try:
+            import os
+            base = os.path.join(getattr(conn.config, "comfy_node_dir", ".vendor/.ComfyNode"),
+                                "models", "loras")
+            if os.path.isdir(base):
+                out = set()
+                for root, _dirs, files in os.walk(base):
+                    for n in files:
+                        if not n.lower().endswith(".safetensors"):
+                            continue
+                        full = os.path.join(root, n)
+                        try:
+                            if os.path.getsize(full) > (64 << 10):
+                                out.add(os.path.relpath(full, base).replace("\\", "/"))
+                        except OSError:
+                            continue
+                return out
+        except Exception:
+            pass
+        return set()
+
+    def trigger_words(self, conn):
+        """Anima LoRA 自带的触发词；文件未就位的不算。"""
+        out = []
+        names = self._lora_names(conn)
+        for lora in self.loras(conn):
+            t = str(lora.get("trigger") or "").strip()
+            if not t or t in out:
+                continue
+            name = str(lora.get("name") or "")
+            if names and name not in names:
+                continue
+            out.append(t)
+        return out
+
     def build_graph(self, conn, positive, negative, width, height, seed=None,
                     prefix="flux", clip_type=None, steps=None,
                     cfg=None, sampler=None, scheduler=None, model_sampling_shift=None):
         """快速档最小图：UNET → LoRA 链 → shift → KSampler → 解码 → 保存"""
         seed = seed if seed is not None else random.randint(0, 2 ** 63 - 1)
         width, height = conn._align16(width), conn._align16(height)
-        cfg = cfg if cfg is not None else conn.config.sampler_cfg
-        steps = steps if steps is not None else conn.config.sampler_steps
-        sampler = sampler or conn.config.sampler_name
-        scheduler = scheduler or conn.config.sampler_scheduler
+        ov = conn.config.resolve_lora_overrides("anima") if hasattr(conn.config, "resolve_lora_overrides") else {}
+        cfg = cfg if cfg is not None else ov.get("cfg", conn.config.sampler_cfg)
+        steps = steps if steps is not None else ov.get("steps", conn.config.sampler_steps)
+        sampler = sampler or ov.get("sampler_name") or conn.config.sampler_name
+        scheduler = scheduler or ov.get("scheduler") or conn.config.sampler_scheduler
         shift = (model_sampling_shift if model_sampling_shift is not None
-                 else getattr(conn.config, "sampler_shift", None))
+                 else ov.get("shift", getattr(conn.config, "sampler_shift", None)))
         graph = {
             "1": {"class_type": "UNETLoader",
                   "inputs": {"unet_name": self.unet(conn), "weight_dtype": "default"}},

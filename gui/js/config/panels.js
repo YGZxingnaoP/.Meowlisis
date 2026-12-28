@@ -85,16 +85,7 @@
           help: '建议 1000（1 秒）；实际在最小与最大之间随机' },
         { type: 'list', path: 'tts.gpt-sovits.pause_sources', label: '适用来源(留空=全部)', default: [],
           help: '留空表示所有语音来源都停顿；填写来源名如 llm、toolbox_news（逗号分隔）则仅这些来源停顿' },
-    ], save: async () => {
-        const updates = Config.collectValues();
-        Config.applyUpdates(updates, App.config);
-        const gs = App.config && App.config.tts && App.config.tts['gpt-sovits'];
-        if (gs && typeof gs.pause_sources === 'string') {
-            gs.pause_sources = gs.pause_sources.split(/[,，\n]/).map(s => s.trim()).filter(Boolean);
-        }
-        await API.saveConfig(App.config);
-        App.showToast('配置已保存');
-    } });
+    ] });
 
     // ==================== 大脑 ====================
     panel('llm_model', 'LLM 模型', '大脑', { fields: [
@@ -278,9 +269,22 @@
         { type: 'number', path: 'turtle_soup.surface_len.hard', label: '高难度汤面字数',
           default: 40, min: 20, max: 100, step: 1, help: '高难度（hard）汤面目标字数' },
     ] });
-    panel('flux_painter', '绘画', '工具箱', { advanced: false, render: () => Config.fluxPainter() });
-    panel('flux_painter_service', '绘画·服务', '工具箱', render(() => Config.fluxPainterService()));
-    panel('flux_painter_model', '绘画·模型', '工具箱', render(() => Config.fluxPainterModel()));
-    panel('flux_painter_prompt', '绘画·提示词', '工具箱', render(() => Config.fluxPainterPrompt()));
-    panel('flux_painter_workflow', '绘画·工作流', '工具箱', render(() => Config.fluxPainterWorkflow()));
+    const loadFluxAssets = async (_panel, opts) => {
+        const force = !!(opts && opts.force);
+        if (!force && Config.fluxAssets) return Config.fluxAssets;
+        try {
+            const assets = await API.getFluxAssets(force);
+            Config.fluxAssets = assets;
+            if (window.LoraEditor) LoraEditor.setAssets(assets);
+            return assets;
+        } catch (e) {
+            console.warn('[flux_assets] load failed:', e);
+            return Config.fluxAssets || null;
+        }
+    };
+    panel('flux_painter', '绘画', '工具箱', { advanced: false, reloadHint: 'restart_comfy', load: loadFluxAssets, render: () => Config.fluxPainter() });
+    panel('flux_painter_service', '绘画·服务', '工具箱', { reloadHint: 'restart_comfy', render: () => Config.fluxPainterService() });
+    panel('flux_painter_model', '绘画·模型', '工具箱', { reloadHint: 'restart_comfy', load: loadFluxAssets, render: () => Config.fluxPainterModel() });
+    panel('flux_painter_prompt', '绘画·提示词', '工具箱', { reloadHint: 'restart_comfy', load: loadFluxAssets, render: () => Config.fluxPainterPrompt() });
+    panel('flux_painter_workflow', '绘画·工作流', '工具箱', { reloadHint: 'restart_comfy', load: loadFluxAssets, render: () => Config.fluxPainterWorkflow() });
 })();

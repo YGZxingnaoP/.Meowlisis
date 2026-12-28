@@ -693,17 +693,28 @@ def start_sensevoice():
         return jsonify({'status': 'error', 'message': str(e)}), 500
 
 
+def _fresh_flux_cfg():
+    """在 config_gui 进程内读取最新 flux_painter 配置（避开 singleton 旧值）。"""
+    from func.pipeline.config_reader import ConfigReader
+    from func.tools.singleton_mode import SingletonMeta
+    from func.toolbox.flux_painter.config import TBFluxPainterConfig
+    ConfigReader().reload()
+    SingletonMeta.reset_instance(TBFluxPainterConfig)
+    return TBFluxPainterConfig()
+
+
 @app.route('/api/start_painting_comfy', methods=['POST'])
 def start_painting_comfy():
     """启动内置 ComfyUI 绘画引擎（后台执行，不阻塞）"""
     try:
         import threading
-        from func.toolbox.flux_painter.config import TBFluxPainterConfig
         from func.toolbox.flux_painter.comfy_connector.comfy_painter import get_managed_painter
+
+        cfg = _fresh_flux_cfg()
 
         def _boot():
             try:
-                get_managed_painter(TBFluxPainterConfig()).start()
+                get_managed_painter(cfg).start()
             except Exception:
                 pass
 
@@ -717,9 +728,8 @@ def start_painting_comfy():
 def stop_painting_comfy():
     """停止由本面板启动的内置引擎（外部自建服务不受影响）"""
     try:
-        from func.toolbox.flux_painter.config import TBFluxPainterConfig
         from func.toolbox.flux_painter.comfy_connector.comfy_painter import get_managed_painter
-        get_managed_painter(TBFluxPainterConfig()).stop()
+        get_managed_painter(_fresh_flux_cfg()).stop()
         return jsonify({'status': 'ok'})
     except Exception as e:
         return jsonify({'status': 'error', 'message': str(e)}), 500
@@ -729,9 +739,8 @@ def stop_painting_comfy():
 def painting_comfy_status():
     """查询内置引擎是否在线（常驻服务：返回 pid/启动时间）"""
     try:
-        from func.toolbox.flux_painter.config import TBFluxPainterConfig
         from func.toolbox.flux_painter.comfy_connector.comfy_painter import get_managed_painter
-        cfg = TBFluxPainterConfig()
+        cfg = _fresh_flux_cfg()
         mgr = get_managed_painter(cfg)
         running = mgr.health()
         pid, started = mgr._load_pid()
@@ -1539,6 +1548,13 @@ try:
     catpaws_sign.register(app)
 except Exception as _catpaws_sign_e:
     print('[catpaws_sign] 注册失败:', _catpaws_sign_e)
+
+# ===== ComfyUI 模型与 LoRA 自动扫描识别（gui/tools/flux_assets.py） =====
+try:
+    from gui.tools import flux_assets
+    flux_assets.register(app, BASE_DIR)
+except Exception as _flux_assets_e:
+    print('[flux_assets] 注册失败:', _flux_assets_e)
 
 if __name__ == '__main__':
     # 端口预检：Werkzeug 默认 SO_REUSEADDR，Windows 上允许两个实例同时监听 1801，

@@ -51,20 +51,30 @@ const IdentityUI = {
             this.t('B站扫码登录') + '</button></div>' +
             '</div>';
     },
+    _scope() {
+        if (window.Modal && typeof Modal.activeBody === 'function') {
+            const b = Modal.activeBody();
+            if (b) return b;
+        }
+        return document;
+    },
+    _el(id) {
+        return this._scope().querySelector('#' + id) || document.getElementById(id);
+    },
     msg(text, bad) {
-        const el = document.getElementById('identityMsg');
+        const el = this._el('identityMsg');
         if (!el) return;
         el.textContent = text || '';
         el.style.color = bad ? '#e66' : '';
     },
     val(id) {
-        const el = document.getElementById(id);
+        const el = this._el(id);
         return el ? el.value.trim() : '';
     },
     clear() {
-        const box = document.getElementById('identityQuery');
+        const box = this._el('identityQuery');
         if (box) box.value = '';
-        const detail = document.getElementById('identityDetail');
+        const detail = this._el('identityDetail');
         if (detail) detail.innerHTML = '';
         this.detail = null;
         this.msg('');
@@ -72,25 +82,24 @@ const IdentityUI = {
     async post(url, payload) {
         const res = await fetch(url, {
             method: 'POST',
+            cache: 'no-store',
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify(payload || {})
         });
-        // 接口 500 / 404 时 res.json() 会抛，或者返回一个没有 status 的对象，
-        // 上层就会静默什么都不显示。这里统一抛出来，由调用方 try/catch 提示。
         if (!res.ok) throw new Error('HTTP ' + res.status);
         return await res.json();
     },
-    async query() {
+    async query(keepMsg) {
         const key = this.val('identityQuery');
         if (!key) { this.msg(this.t('先填编号 / 昵称 / QQ号 / B站uid'), true); return; }
         try {
-            const res = await fetch('/api/identity/user?ref=' + encodeURIComponent(key));
+            const res = await fetch('/api/identity/user?ref=' + encodeURIComponent(key), { cache: 'no-store' });
             if (!res.ok) {
                 this.msg(this.t('接口没响应') + '（' + res.status + '）：' + this.t('请重启配置管理器后再试'), true);
                 return;
             }
             const data = await res.json();
-            const detail = document.getElementById('identityDetail');
+            const detail = this._el('identityDetail');
             if (!data || !data.meowid) {
                 if (detail) detail.innerHTML = '';
                 this.detail = null;
@@ -98,7 +107,7 @@ const IdentityUI = {
                 return;
             }
             this.detail = data;
-            this.msg('');
+            if (!keepMsg) this.msg('');
             this.renderDetail();
         } catch (e) {
             this.msg(this.t('读取失败') + ': ' + e, true);
@@ -106,7 +115,7 @@ const IdentityUI = {
     },
     renderDetail() {
         const d = this.detail || {};
-        const box = document.getElementById('identityDetail');
+        const box = this._el('identityDetail');
         if (!box) return;
         let rows = '';
         (d.channels || []).forEach(p => {
@@ -155,7 +164,7 @@ const IdentityUI = {
         try {
             const data = await this.post('/api/identity/nickname', { meowid: this.detail.meowid, nickname: nickname });
             this.msg(data.message || (data.status === 'ok' ? this.t('昵称已更新') : this.t('改昵称失败')), data.status !== 'ok');
-            this.query();
+            this.query(true);
         } catch (e) {
             this.msg(this.t('改昵称失败') + ': ' + e.message, true);
         }
@@ -167,7 +176,7 @@ const IdentityUI = {
         try {
             const data = await this.post('/api/identity/bind', { meowid: this.detail.meowid, channel: platform, ext_account: account });
             this.msg(data.message || (data.status === 'ok' ? this.t('绑定成功') : this.t('绑定失败')), data.status !== 'ok');
-            this.query();
+            this.query(true);
         } catch (e) {
             this.msg(this.t('绑定失败') + ': ' + e.message, true);
         }
@@ -177,7 +186,7 @@ const IdentityUI = {
         try {
             const data = await this.post('/api/identity/unbind', { meowid: this.detail.meowid, channel: platform });
             this.msg(data.message || (data.status === 'ok' ? this.t('已解绑') : this.t('解绑失败')), data.status !== 'ok');
-            this.query();
+            this.query(true);
         } catch (e) {
             this.msg(this.t('解绑失败') + ': ' + e.message, true);
         }

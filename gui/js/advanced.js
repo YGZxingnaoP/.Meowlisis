@@ -175,7 +175,7 @@
                 this.onSave = null;
                 this.bodyEl.innerHTML = item.build ? item.build() : '';
                 Modal.initAutoGrow(this.bodyEl);
-                this.binds();
+                this.binds(this.bodyEl);
                 note.textContent = T('整块配置，可直接编辑并保存');
                 return;
             }
@@ -191,7 +191,10 @@
             this.onSave = null;
             this.bodyEl.innerHTML = '<div class="help-text">' + T('加载中…') + '</div>';
             const self = this;
-            this._guard = setTimeout(function () { self.hosting = false; }, 6000);
+            const reqToken = ++this._reqSeq;
+            this._guard = setTimeout(function () {
+                if (self._reqSeq === reqToken) self.hosting = false;
+            }, 6000);
             try {
                 if (item.kind === 'toolbox') {
                     if (window.App && App.onToolboxPlanetClick) App.onToolboxPlanetClick(item.id);
@@ -235,37 +238,33 @@
             });
         },
 
-        binds: function () {
+        _reqSeq: 0,
+
+        isOpen: function () {
+            const ov = document.getElementById('advOverlay');
+            return !!(ov && ov.classList.contains('show'));
+        },
+
+        binds: function (scope) {
+            const root = scope || this.bodyEl || document;
             try {
                 if (App.bindTabs) App.bindTabs();
-                if (App.bindSplitFlagEditor) App.bindSplitFlagEditor();
-                if (App.bindWordTagEditor) App.bindWordTagEditor();
-                if (App.bindDictEditors) App.bindDictEditors();
-                if (App.bindTriggerMode) App.bindTriggerMode();
-                if (App.bindSessdataVerify) App.bindSessdataVerify();
-                if (App.bindBiliLogin) App.bindBiliLogin();
-                if (App.bindVtsParamsQuery) App.bindVtsParamsQuery();
+                if (App.bindSplitFlagEditor) App.bindSplitFlagEditor(root);
+                if (App.bindWordTagEditor) App.bindWordTagEditor(root);
+                if (App.bindDictEditors) App.bindDictEditors(root);
+                if (App.bindTriggerMode) App.bindTriggerMode(root);
+                if (App.bindSessdataVerify) App.bindSessdataVerify(root);
+                if (App.bindBiliLogin) App.bindBiliLogin(root);
+                if (App.bindVtsParamsQuery) App.bindVtsParamsQuery(root);
             } catch (e) { console.error('[Adv] bind failed', e); }
         },
 
-        // 把 id=modalBody 让给中间区，令原面板的 collectValues()/绑定 照常工作
+        // 不再偷换 #modalBody ID：各收集器与绑定函数统一走 Modal.activeBody() / scope
         host: function () {
-            const real = document.getElementById('modalBody');
-            if (real && real !== this.bodyEl) {
-                if (real.id !== 'modalBody_stash') real.id = 'modalBody_stash';
-                // 顺手把上一个面板的 DOM 清掉：留着就是一堆"隐藏但仍在文档里"的同 id/同名节点，
-                // 面板绑定里的 document.querySelector / getElementById 会命中这些旧节点 →
-                // 高级设置里"验证 / 刷新 / 查询"按钮点了没反应。清空后文档里只剩活跃那一份。
-                real.innerHTML = '';
-            }
-            if (this.bodyEl) this.bodyEl.id = 'modalBody';
             this.hosting = true;
         },
 
         unhost: function () {
-            if (this.bodyEl) this.bodyEl.id = 'advBody';
-            const stashed = document.getElementById('modalBody_stash');
-            if (stashed) stashed.id = 'modalBody';
             this.hosting = false;
         },
 
@@ -276,10 +275,9 @@
             if (this.bodyEl) {
                 this.bodyEl.innerHTML = html;
                 Modal.initAutoGrow(this.bodyEl);
+                this.binds(this.bodyEl);
             }
             this.onSave = (typeof onSave === 'function') ? onSave : null;
-            const self = this;
-            setTimeout(function () { self.binds(); }, 10);
         },
 
         // ---- 原始配置：整棵 config 树 ----
@@ -340,27 +338,14 @@
             if (!document.body.classList.contains('modal-open')) document.body.style.overflow = '';
         },
 
-        // ---- 保存：面板自带 onSave 优先，否则通用收集 ----
+        // ---- 保存：面板自带 onSave 优先（由其自行弹准确提示），否则走统一 collectValues ----
         save: async function () {
             try {
                 if (this.onSave) {
                     await this.onSave();
-                    if (App.showToast) App.showToast(T('配置已保存（已热重载）'));
                     return;
                 }
-                const updates = [];
-                const scope = this.bodyEl;
-                scope.querySelectorAll('[data-path]').forEach(function (el) {
-                    const path = el.dataset.path;
-                    let value;
-                    if (el.dataset.json) {
-                        const t = el.value.trim();
-                        try { value = t ? JSON.parse(t) : {}; } catch (e) { throw new Error(T('JSON 格式错误：') + path); }
-                    } else if (el.type === 'checkbox') value = el.checked;
-                    else if (el.type === 'number') { if (el.value === '') return; value = parseFloat(el.value); }
-                    else value = el.value;
-                    updates.push({ path: path, value: value });
-                });
+                const updates = Config.collectValues(this.bodyEl);
                 Config.applyUpdates(updates, App.config);
                 await API.saveConfig(App.config);
                 if (App.showToast) App.showToast(T('配置已保存（已热重载）'));

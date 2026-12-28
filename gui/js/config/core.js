@@ -86,7 +86,7 @@ const Config = {
                 <div class="split-add-row">
                     <input type="text" class="split-add-input" placeholder="${this._t(placeholder) || this._t('输入后回车添加')}">
                 </div>
-                <input type="hidden" data-path="${path}" value='${this._escAttr(json)}'>
+                <input type="hidden" data-path="${path}" data-json="1" value='${this._escAttr(json)}'>
             </div>
             ${help ? `<div class="help-text">${this._t(help)}</div>` : ''}</div>`;
     },
@@ -95,7 +95,7 @@ const Config = {
     _dictHidden(path, obj) {
         const json = JSON.stringify(obj || {});
         const safe = json.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/'/g, '&#39;');
-        return `<input type="hidden" data-path="${path}" value='${safe}'>`;
+        return `<input type="hidden" data-path="${path}" data-json="1" value='${safe}'>`;
     },
 
     // 简单键值对编辑器（名 → QQ号），用于 group_bots,
@@ -156,28 +156,60 @@ const Config = {
     _esc(s) { return U.esc(s); },
     _escAttr(s) { return U.escAttr(s); },
 
+    _activeScope(scope) {
+        if (scope && typeof scope.querySelectorAll === 'function') return scope;
+        if (window.Modal && typeof Modal.activeBody === 'function') {
+            const b = Modal.activeBody();
+            if (b) return b;
+        }
+        return document.getElementById('modalBody') || document;
+    },
+
     // ============ 基本设置（根级 + app） ============,
-    collectValues() {
-        const inputs = document.querySelectorAll('#modalBody [data-path]');
+    collectValues(scope) {
+        const root = this._activeScope(scope);
+        const inputs = root.querySelectorAll('[data-path]');
         const updates = [];
         inputs.forEach(el => {
             const path = el.dataset.path;
             let value;
-            if (el.type === 'checkbox') value = el.checked;
-            else if (el.type === 'number') {
+            if (el.dataset.json === '1') {
+                const raw = String(el.value == null ? '' : el.value).trim();
+                try {
+                    value = raw ? JSON.parse(raw) : [];
+                } catch (e) {
+                    throw new Error(this._t('JSON 格式错误：') + path);
+                }
+            } else if (el.dataset.linesKv === '1') {
+                value = String(el.value == null ? '' : el.value).split(/\r?\n/)
+                    .map(line => {
+                        const t = line.trim();
+                        if (!t) return null;
+                        const parts = t.split('|').map(s => s.trim());
+                        return parts[0] ? { name: parts[0], url: parts[1] || '' } : null;
+                    }).filter(Boolean);
+            } else if (el.dataset.list === '1') {
+                value = String(el.value == null ? '' : el.value)
+                    .split(/[,，\n]/).map(s => s.trim()).filter(Boolean);
+            } else if (el.type === 'checkbox') {
+                value = el.checked;
+            } else if (el.type === 'number') {
                 // 情绪参数等「留空=不覆盖」的字段：空值跳过，避免写入 NaN/null
                 if (el.value === '' || el.value == null) return;
                 value = parseFloat(el.value);
-            } else value = el.value;
+            } else {
+                value = el.value;
+            }
             updates.push({ path, value });
         });
         return updates;
     },
 
     // 收集数据库来源站点（sites 编辑器）,
-    collectSources() {
+    collectSources(scope) {
+        const root = this._activeScope(scope);
         const result = {};
-        document.querySelectorAll('#sourceSiteList [data-source-site]').forEach(card => {
+        root.querySelectorAll('#sourceSiteList [data-source-site]').forEach(card => {
             const get = (field) => {
                 const el = card.querySelector(`[data-source-field="${field}"]`);
                 if (!el) return undefined;
@@ -202,20 +234,21 @@ const Config = {
     },
 
     // 收集新结构角色卡（共用字段 + setting 字典 + personality 字典）,
-    collectCharacterCard() {
+    collectCharacterCard(scope) {
+        const root = this._activeScope(scope);
         const obj = {};
-        document.querySelectorAll('#modalBody [data-char-field]').forEach(el => {
+        root.querySelectorAll('[data-char-field]').forEach(el => {
             obj[el.dataset.charField] = el.value;
         });
         const setting = {};
-        document.querySelectorAll('#settingList .dict-row').forEach(row => {
+        root.querySelectorAll('#settingList .dict-row').forEach(row => {
             const key = row.querySelector('[data-setting-key]').value.trim();
             const value = row.querySelector('[data-setting-value]').value;
             if (key) setting[key] = value;
         });
         obj.setting = setting;
         const personality = {};
-        document.querySelectorAll('#personalityList .dict-row').forEach(row => {
+        root.querySelectorAll('#personalityList .dict-row').forEach(row => {
             const key = row.querySelector('[data-personality-key]').value.trim();
             const value = row.querySelector('[data-personality-value]').value;
             if (key) personality[key] = value;
@@ -225,9 +258,10 @@ const Config = {
     },
 
     // 收集参考音频配置（支持多情绪三层结构：角色名 → 情绪 → 字段）,
-    collectRefAudio() {
+    collectRefAudio(scope) {
+        const root = this._activeScope(scope);
         const result = {};
-        document.querySelectorAll('#refAudioPanel [data-ref-audio-name]').forEach(el => {
+        root.querySelectorAll('#refAudioPanel [data-ref-audio-name]').forEach(el => {
             const name = el.dataset.refAudioName;
             const emotion = el.dataset.refAudioEmotion;
             const field = el.dataset.refAudioField;
@@ -245,11 +279,12 @@ const Config = {
         return result;
     },
 
-    // 收集 TTS 模型配置（从当前 modal 面板收集 data-tts-model 字段）,
-    collectTtsModel() {
+    // 收集 TTS 模型配置（从当前活动容器收集 data-tts-model 字段）,
+    collectTtsModel(scope) {
+        const root = this._activeScope(scope);
         const result = { custom: {} };
         const customKeys = ['device', 'is_half', 't2s_weights_path', 'vits_weights_path', 'version'];
-        document.querySelectorAll('#modalBody [data-tts-model]').forEach(el => {
+        root.querySelectorAll('[data-tts-model]').forEach(el => {
             const key = el.dataset.ttsModel;
             let value;
             if (el.type === 'checkbox') value = el.checked;

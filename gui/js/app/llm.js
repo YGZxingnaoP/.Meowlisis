@@ -16,14 +16,13 @@ Object.assign(App, {
                 this.showToast('保存失败: ' + e.message, true);
             }
         });
-        setTimeout(() => {
-            this.bindTabs();
-            this.bindSplitFlagEditor();
-            this.bindWordTagEditor();
-            this.bindDictEditors();
-            this.bindSessdataVerify();
-            this.bindBiliLogin();
-        }, 10);
+        const scope = (window.Modal && Modal.activeBody) ? Modal.activeBody() : document;
+        this.bindTabs();
+        this.bindSplitFlagEditor(scope);
+        this.bindWordTagEditor(scope);
+        this.bindDictEditors(scope);
+        this.bindSessdataVerify(scope);
+        this.bindBiliLogin(scope);
     },
 
     // ============ 主动回复子球：浏览 ============,
@@ -49,14 +48,15 @@ Object.assign(App, {
                 this.showToast('保存失败: ' + e.message, true);
             }
         });
-        setTimeout(() => {
-            this.bindBiliLogin();
-            this.bindWebBrowseRefresh();
-        }, 10);
+        const scope = (window.Modal && Modal.activeBody) ? Modal.activeBody() : document;
+        this.bindBiliLogin(scope);
+        this.bindWebBrowseRefresh(scope);
     },
-    bindWebBrowseRefresh() {
-        const btn = document.querySelector('.webbrowse-refresh-btn');
-        if (!btn) return;
+    bindWebBrowseRefresh(scope) {
+        const root = this._scope(scope);
+        const btn = root.querySelector('.webbrowse-refresh-btn');
+        if (!btn || btn.dataset.bound === '1') return;
+        btn.dataset.bound = '1';
         btn.addEventListener('click', async () => {
             btn.disabled = true;
             try {
@@ -64,8 +64,8 @@ Object.assign(App, {
                     API.getWebBrowseCache(),
                     API.getWebBrowseCollected()
                 ]);
-                const cacheEl = document.getElementById('webBrowseCacheList');
-                const collectedEl = document.getElementById('webBrowseCollectedList');
+                const cacheEl = root.querySelector('#webBrowseCacheList');
+                const collectedEl = root.querySelector('#webBrowseCollectedList');
                 if (cacheEl) cacheEl.innerHTML = Config._videoList(cache, false);
                 if (collectedEl) collectedEl.innerHTML = Config._videoList(collected, true);
                 this.showToast('列表已刷新');
@@ -78,12 +78,14 @@ Object.assign(App, {
     },
 
     // ============ Toolbox 子视图 ============,
-    bindSessdataVerify() {
-        const btn = document.querySelector('.sessdata-verify-btn');
-        if (!btn) return;
+    bindSessdataVerify(scope) {
+        const root = this._scope(scope);
+        const btn = root.querySelector('.sessdata-verify-btn');
+        if (!btn || btn.dataset.bound === '1') return;
+        btn.dataset.bound = '1';
         btn.addEventListener('click', async () => {
-            const input = document.querySelector('input[data-path="danmaku.blivedm.sessdata"]');
-            const resultEl = document.querySelector('.sessdata-verify-result');
+            const input = root.querySelector('input[data-path="danmaku.blivedm.sessdata"]');
+            const resultEl = root.querySelector('.sessdata-verify-result');
             const sessdata = (input && input.value || '').trim();
             if (!sessdata) {
                 if (resultEl) resultEl.textContent = '请先输入 SESSDATA';
@@ -98,8 +100,11 @@ Object.assign(App, {
             }
         });
     },
-    bindBiliLogin() {
-        document.querySelectorAll('.bili-login-btn').forEach(btn => {
+    bindBiliLogin(scope) {
+        const root = this._scope(scope);
+        root.querySelectorAll('.bili-login-btn').forEach(btn => {
+            if (btn.dataset.bound === '1') return;
+            btn.dataset.bound = '1';
             const target = btn.dataset.target || 'danmaku';
             btn.addEventListener('click', () => this.openBiliLogin(target));
         });
@@ -216,20 +221,16 @@ Object.assign(App, {
 
     async openLlmPromptPanel() {
         try {
-            let frontData = {};
-            try {
-                frontData = await API.getFrontPrompt() || {};
-            } catch (e) {
-                console.warn('加载前置词失败:', e);
-            }
+            const frontData = await API.getFrontPrompt() || {};
             const html = Config.llm_prompt(frontData);
             Modal.show('LLM 提示词设置', html, async () => {
                 try {
+                    const scope = (window.Modal && Modal.activeBody) ? Modal.activeBody() : document;
                     const front = {
-                        prompt: document.getElementById('frontPromptInput')?.value || '',
-                        prompt_active: document.getElementById('activeFrontPromptInput')?.value || '',
-                        prompt_napcat: document.getElementById('napcatFrontPromptInput')?.value || '',
-                        post_prompt: document.getElementById('postPromptInput')?.value || ''
+                        prompt: scope.querySelector('#frontPromptInput')?.value || '',
+                        prompt_active: scope.querySelector('#activeFrontPromptInput')?.value || '',
+                        prompt_napcat: scope.querySelector('#napcatFrontPromptInput')?.value || '',
+                        post_prompt: scope.querySelector('#postPromptInput')?.value || ''
                     };
                     await API.saveFrontPrompt(front);
                     this.showToast('提示词已保存');
@@ -244,27 +245,21 @@ Object.assign(App, {
     },
     async openRulesBreakPanel() {
         try {
-            let armorData = {};
-            try {
-                armorData = await API.getArmorPrompt() || {};
-            } catch (e) {
-                console.warn('加载原则词失败:', e);
-            }
+            const armorData = await API.getArmorPrompt() || {};
             const html = Config.catbrain_rulesbreak(armorData);
             Modal.show('原则词配置', html, async () => {
                 try {
-                    // 原则词内容（独立 json）
+                    const scope = (window.Modal && Modal.activeBody) ? Modal.activeBody() : document;
                     const armor = {
-                        prompt: document.getElementById('armorPromptInput')?.value || '',
-                        prompt_napcat: document.getElementById('armorNapcatPromptInput')?.value || '',
-                        nsfw_personality: document.getElementById('armorNsfwInput')?.value || '',
-                        nsfw_hobby: document.getElementById('armorNsfwHobbyInput')?.value || '',
-                        nsfw_favorite: document.getElementById('armorNsfwFavoriteInput')?.value || '',
-                        nsfw_word_norm: document.getElementById('armorNsfwWordNormInput')?.value || ''
+                        prompt: scope.querySelector('#armorPromptInput')?.value || '',
+                        prompt_napcat: scope.querySelector('#armorNapcatPromptInput')?.value || '',
+                        nsfw_personality: scope.querySelector('#armorNsfwInput')?.value || '',
+                        nsfw_hobby: scope.querySelector('#armorNsfwHobbyInput')?.value || '',
+                        nsfw_favorite: scope.querySelector('#armorNsfwFavoriteInput')?.value || '',
+                        nsfw_word_norm: scope.querySelector('#armorNsfwWordNormInput')?.value || ''
                     };
                     await API.saveArmorPrompt(armor);
-                    // config.yml 的 rulebreak 节点（开关 + 好感度下限 + API）
-                    const updates = Config.collectValues();
+                    const updates = Config.collectValues(scope);
                     Config.applyUpdates(updates, this.config);
                     await API.saveConfig(this.config);
                     this.showToast('原则词配置已保存');
@@ -296,63 +291,72 @@ Object.assign(App, {
         }
     },
 
-    // ============ 角色卡面板 ============,
-    async openCharacterPanel() {
+    // ============ 角色卡面板 ============
+    async openCharacterPanel(overrideFile) {
         try {
-            const files = await API.getCharacterCards();
-            const cardFile = Config._val('character_card.card_file', 'prompt');
-            const data = await API.getCharacterCard(cardFile);
+            const cardFile = overrideFile || Config._val('character_card.card_file', 'prompt');
+            const [files, data] = await Promise.all([
+                API.getCharacterCards(),
+                API.getCharacterCard(cardFile)
+            ]);
 
             const html = Config.characterCardConfig(files) + Config.characterCardData(data);
             Modal.show('角色卡配置', html, async () => {
                 try {
-                    // 1. 收集角色卡 JSON 字段
-                    const charData = Config.collectCharacterCard();
-                    const newCardFile = Config._val('character_card.card_file', 'prompt');
+                    const scope = (window.Modal && Modal.activeBody) ? Modal.activeBody() : document;
+                    const charData = Config.collectCharacterCard(scope);
+                    const selEl = scope.querySelector('#cardFileSelect');
+                    const newCardFile = (selEl && selEl.value) || cardFile;
                     await API.saveCharacterCard(newCardFile, charData);
 
-                    // 2. 保存 config.yml 的 character_card 节点（select 自动同步为角色名）
-                    const updates = Config.collectValues();
+                    const updates = Config.collectValues(scope);
                     Config.applyUpdates(updates, this.config);
                     if (charData.characters && charData.characters[0] && charData.characters[0].name) {
                         this.config.character_card = this.config.character_card || {};
                         this.config.character_card.select = charData.characters[0].name;
                     }
                     await API.saveConfig(this.config);
-
+                    this._charDirty = false;
                     this.showToast('角色卡已保存');
                 } catch (e) {
                     this.showToast('角色卡保存失败: ' + e.message, true);
                 }
             });
 
-            this.bindCharacterEvents(files);
+            const scope = (window.Modal && Modal.activeBody) ? Modal.activeBody() : document;
+            const selEl = scope.querySelector('#cardFileSelect');
+            if (selEl && overrideFile) selEl.value = overrideFile;
+            this._charDirty = false;
+            this.bindCharacterEvents(scope, cardFile);
         } catch (e) {
             console.error('Error loading character card:', e);
             this.showToast('加载角色卡失败: ' + e.message, true);
         }
     },
-    bindCharacterEvents() {
-        // 添加设定
-        const addSetting = document.getElementById('addSettingBtn');
+    bindCharacterEvents(scope, curFile) {
+        const root = this._scope(scope);
+        root.addEventListener('input', (e) => {
+            if (e.target && e.target.id !== 'cardFileSelect') this._charDirty = true;
+        });
+        const addSetting = root.querySelector('#addSettingBtn');
         if (addSetting) {
             addSetting.addEventListener('click', () => {
-                const list = document.getElementById('settingList');
+                const list = root.querySelector('#settingList');
                 const idx = list.querySelectorAll('.dict-row').length;
                 list.insertAdjacentHTML('beforeend', Config._settingRow(idx, 'setting' + (idx + 1), ''));
+                this._charDirty = true;
             });
         }
-        // 新建性格
-        const addPersonality = document.getElementById('addPersonalityBtn');
+        const addPersonality = root.querySelector('#addPersonalityBtn');
         if (addPersonality) {
             addPersonality.addEventListener('click', () => {
-                const list = document.getElementById('personalityList');
+                const list = root.querySelector('#personalityList');
                 const idx = list.querySelectorAll('.dict-row').length;
                 list.insertAdjacentHTML('beforeend', Config._personalityRow(idx, '', ''));
+                this._charDirty = true;
             });
         }
-        // 新建角色卡文件
-        const newCard = document.getElementById('newCardBtn');
+        const newCard = root.querySelector('#newCardBtn');
         if (newCard) {
             newCard.addEventListener('click', async () => {
                 const name = prompt('请输入新角色卡文件名（不含 .json）：');
@@ -361,19 +365,20 @@ Object.assign(App, {
                     const empty = { characters: [{ name: '', nickname: '', personality: {}, setting: {}, appearance: '', birthday: '', id_card: '', qq: '', phone: '', mbti: '', favorite: '', hobbies: '', dislikes: '', relationships: '' }] };
                     await API.saveCharacterCard(name, empty);
                     this.showToast('角色卡已创建');
-                    await this.openCharacterPanel();
+                    await this.openCharacterPanel(name);
                 } catch (e) {
                     this.showToast('创建失败: ' + e.message, true);
                 }
             });
         }
-        // 切换角色卡文件
-        const cardSelect = document.getElementById('cardFileSelect');
+        const cardSelect = root.querySelector('#cardFileSelect');
         if (cardSelect) {
             cardSelect.addEventListener('change', async () => {
-                this.config.character_card = this.config.character_card || {};
-                this.config.character_card.card_file = cardSelect.value;
-                await this.openCharacterPanel();
+                if (this._charDirty && !confirm(this._t('当前角色卡有未保存修改，切换会丢弃这些修改，继续吗？'))) {
+                    cardSelect.value = curFile;
+                    return;
+                }
+                await this.openCharacterPanel(cardSelect.value);
             });
         }
     },

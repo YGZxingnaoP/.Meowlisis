@@ -918,3 +918,271 @@ body.modal-open .launcher-glow {
     text-align: center;
     font-family: 'Consolas', 'Monaco', monospace;
 }
+
+/* ===== 绘画状态条 / 预设按钮 / 统一 LoRA 编辑器 ===== */
+.flux-status-bar {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-wrap: wrap;
+    padding: 8px 12px;
+    margin-bottom: 12px;
+    border-radius: 12px;
+    background: rgba(255, 255, 255, 0.72);
+    border: 1px solid var(--pink-soft, #ffd1dc);
+    font-size: 13px;
+}
+.flux-status-meta {
+    margin-left: auto;
+    font-size: 12px;
+    color: var(--text-light, #888);
+}
+.flux-preset-pills {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 6px;
+    margin: 6px 0 12px;
+}
+
+.lora-editor-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    margin-bottom: 6px;
+}
+.lora-count-pill {
+    font-size: 12px;
+    padding: 2px 8px;
+    border-radius: 999px;
+    background: rgba(255, 182, 193, 0.25);
+    color: var(--pink-dark, #b03a63);
+    font-weight: 600;
+}
+.lora-toolbar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    flex-wrap: wrap;
+    margin-bottom: 8px;
+}
+.lora-filters {
+    display: inline-flex;
+    gap: 4px;
+    background: rgba(255, 255, 255, 0.65);
+    padding: 3px;
+    border-radius: 10px;
+    border: 1px solid var(--pink-soft, #ffd1dc);
+}
+.lora-filter-btn {
+    border: none;
+    background: transparent;
+    color: var(--text-main, #4a4a4a);
+    font-size: 12px;
+    padding: 4px 10px;
+    border-radius: 7px;
+    cursor: pointer;
+    transition: background 0.15s, color 0.15s;
+}
+.lora-filter-btn.active {
+    background: var(--pink-deep, #ff69b4);
+    color: #fff;
+    font-weight: 600;
+}
+.lora-toolbar-actions {
+    display: flex;
+    gap: 6px;
+}
+.lora-rows {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+}
+.lora-row-card {
+    border: 1px solid var(--pink-soft, #ffd1dc);
+    border-left: 3px solid transparent;
+    border-radius: 12px;
+    padding: 7px 9px;
+    background: rgba(255, 255, 255, 0.78);
+    transition: opacity 0.15s, border-color 0.15s;
+}
+.lora-row-card.is-on {
+    border-left-color: var(--pink-deep, #ff69b4);
+}
+.lora-row-card.has-preset {
+    box-shadow: 0 0 0 1px rgba(255, 105, 180, 0.25);
+}
+.lora-trigger-preview {
+    font-size: 12px;
+    color: var(--text-light, #666);
+    background: rgba(255, 240, 245, 0.65);
+    border: 1px dashed var(--pink-soft, #ffd1dc);
+    border-radius: 8px;
+    padding: 4px 9px;
+    margin-bottom: 8px;
+    word-break: break-word;
+}
+.lora-row-card.is-off {
+    opacity: 0.72;
+    background: rgba(255, 255, 255, 0.5);
+}
+.lora-row-card.is-missing {
+    border-style: dashed;
+    border-color: #e67e7e;
+}
+.lora-row-main {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    flex-wrap: nowrap;
+}
+.lora-row-main input[type="checkbox"] {
+    flex: none;
+    width: auto;
+}
+.lora-badges {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    flex: none;
+}
+.lora-badge {
+    display: inline-block;
+    font-size: 11px;
+    font-weight: 700;
+    line-height: 1.4;
+    padding: 1px 6px;
+    border-radius: 6px;
+    white-space: nowrap;
+    font-family: 'Consolas', 'Monaco', monospace;
+}
+.lora-badge.is-moss {
+    background: #e3f5ee;
+    color: #127350;
+    border: 1px solid #9bdcc2;
+}
+.lora-badge.is-anima {
+    background: #ffe6f1;
+    color: #c2256d;
+    border: 1px solid #f7b0d0;
+}
+.lora-badge.is-unknown {
+    background: #f0f0f0;
+    color: #666;
+    border: 1px solid #d4d4d4;
+}
+.lora-badge.is-dmd {
+    background: #fff3d6;
+    color: #a66300;
+    border: 1px solid #f2cc7a;
+}
+.lora-badge.is-arch {
+    background: #eceeff;
+    color: #3f4bb8;
+    border: 1px solid #c3c8f8;
+}
+.lora-badge.is-missing {
+    background: #ffecec;
+    color: #c92a2a;
+    border: 1px solid #f5b5b5;
+}
+.lora-name-input {
+    flex: 1 1 160px;
+    min-width: 90px;
+}
+.lora-weight-input {
+    flex: none;
+    width: 74px !important;
+}
+.lora-trigger-input {
+    flex: 0 1 110px;
+    min-width: 72px;
+}
+.lora-icon-btn {
+    flex: none;
+    width: 28px;
+    height: 28px;
+    border-radius: 8px;
+    border: 1px solid var(--pink-soft, #ffd1dc);
+    background: rgba(255, 255, 255, 0.85);
+    color: var(--text-main, #555);
+    cursor: pointer;
+    font-size: 14px;
+    line-height: 1;
+}
+.lora-icon-btn.has-preset {
+    background: var(--pink-deep, #ff69b4);
+    border-color: var(--pink-deep, #ff69b4);
+    color: #fff;
+}
+.lora-sugg-row {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 4px;
+    margin-top: 5px;
+    padding-left: 22px;
+}
+.lora-sugg-chip {
+    border: 1px dashed var(--pink-main, #ffb6c1);
+    background: rgba(255, 240, 245, 0.8);
+    color: var(--pink-dark, #b03a63);
+    font-size: 11px;
+    padding: 1px 7px;
+    border-radius: 999px;
+    cursor: pointer;
+}
+.lora-sugg-chip:hover {
+    background: var(--pink-soft, #ffd1dc);
+}
+.lora-preset-drawer {
+    margin-top: 8px;
+    padding: 8px 10px;
+    border-radius: 10px;
+    background: rgba(255, 240, 245, 0.65);
+    border: 1px dashed var(--pink-soft, #ffd1dc);
+}
+.lora-preset-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    flex-wrap: wrap;
+    margin-bottom: 8px;
+}
+.lora-preset-toggle {
+    display: inline-flex !important;
+    align-items: center;
+    gap: 6px;
+    margin: 0 !important;
+    font-size: 12px;
+    cursor: pointer;
+}
+.lora-preset-toggle input {
+    width: auto !important;
+}
+.lora-preset-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fill, minmax(126px, 1fr));
+    gap: 8px;
+}
+.lora-preset-grid label {
+    display: flex;
+    flex-direction: column;
+    gap: 3px;
+    font-size: 11px;
+    margin: 0;
+}
+.lora-preset-grid input,
+.lora-preset-grid select {
+    padding: 4px 7px;
+    font-size: 12px;
+}
+.panel-error-box {
+    display: flex;
+    flex-direction: column;
+    align-items: flex-start;
+    gap: 10px;
+    padding: 12px 4px;
+}

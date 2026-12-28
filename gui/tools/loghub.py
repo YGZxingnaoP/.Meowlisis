@@ -47,13 +47,15 @@ from flask import jsonify, request, send_from_directory, send_file
 # ============================================================================
 try:
     from gui.tools.launcher import SERVICES, ORDER
-    from gui.tools import launcher, log_rules
+    from gui.tools import launcher, log_rules, log_progress
 except ImportError:                     # 兼容"只把 gui/tools 加进 sys.path"的导入方式
     _ROOT = Path(__file__).resolve().parents[2]        # gui/tools/loghub.py -> 项目根
     if str(_ROOT) not in sys.path:
         sys.path.insert(0, str(_ROOT))
     from gui.tools.launcher import SERVICES, ORDER
-    from gui.tools import launcher, log_rules
+    from gui.tools import launcher, log_rules, log_progress
+
+REPEAT_MIN = 3
 
 _BASE = None            # 项目根 Path
 _GUI = None             # gui 目录 Path
@@ -983,167 +985,15 @@ def stop(key):
 
 
 # ============================================================================
-# 路由注册
+# 进度与遥测 —— 委托给独立模块 gui/tools/log_progress.py
 # ============================================================================
-# ============================================================================
-# 进度：画图 / 语音 —— 数据全部从真实日志解析
-#   绘画：logs/comfy_engine.log 的 tqdm 行（百分比/步进/已用/预计/速率）
-#         + 当日主日志的 [flux_painter] 阶段行（档位/提示词/已提交/异常）
-#   语音：当日主日志的「播放片段 N」、字幕 JSON（chatStatus + text）、打断行
-#   不连接原项目的任何 WebSocket，不修改原项目任何文件。
-# ============================================================================
-_TQDM = re.compile(
-    r'^\s*(?P<pct>\d{1,3})%\|[^|]*\|\s*(?P<cur>\d+)/(?P<tot>\d+)\s*\['
-    r'(?P<el>\d+:\d+(?::\d+)?)<(?P<eta>\?|\d+:\d+(?::\d+)?)\s*,\s*(?P<rate>[\d.?]+)(?P<unit>it/s|s/it)\]')
-_STAMP = re.compile(r'^(\d{4}-\d{2}-\d{2}[ T]\d{2}:\d{2}:\d{2})')
-_FLUX_STAGES = [
-    (re.compile(r'绘图引擎就绪'), ('引擎就绪', 'running')),
-    (re.compile(r'画质档位=(\S+?)[（(]'), ('准备画布', 'running')),
-    (re.compile(r'法典自检'), ('检索画作法典', 'running')),
-    (re.compile(r'提示词产出 title=(\S+?)\s'), ('提示词就绪', 'running')),
-    (re.compile(r'任务已提交 clip=(\S+)'), ('已提交给引擎', 'running')),
-    (re.compile(r'未解析到正向提示词'), ('提示词为空', 'error')),
-    (re.compile(r'本次绘画提前结束'), ('提前结束', 'error')),
-    (re.compile(r'图像已生成|出图完成|绘制完成'), ('出图完成', 'done')),
-]
-_TTS_SEG = re.compile(r'\[(?P<tid>[0-9a-fA-F-]{8,})\]\s*播放片段\s*(?P<n>\d+)')
-_TTS_SUB = re.compile(
-    r"'traceid':\s*'(?P<tid>[^']*)'\s*,\s*'chatStatus':\s*'(?P<st>[^']*)'"
-    r"(?:\s*,\s*'text':\s*'(?P<tx>.*?)'\s*\})?")
-_TTS_INT = re.compile(r'检测到用户开始说话')
-PROG_FRESH = 120
-REPEAT_MIN = 3
-
-
-def _tail_lines(path, nbytes, limit=800):
-    """读文件尾部若干行（已去 ANSI / 控制符 / 行内 \\r 原地刷新）"""
-    try:
-        if not path.is_file():
-            return [], 0.0
-        size = path.stat().st_size
-        with open(path, 'rb') as f:
-            f.seek(max(0, size - nbytes))
-            blob = f.read()
-    except Exception:
-        return [], 0.0
-    text = _decode(blob)
-    out = []
-    for ln in text.split('\n'):
-        ln = _ANSI.sub('', ln).rstrip('\r')
-        if '\r' in ln:
-            ln = ln.split('\r')[-1]
-        ln = _CTRL.sub('', ln).strip()
-        if ln:
-            out.append(ln)
-    return out[-limit:], path.stat().st_mtime
-
-
-def _epoch_of(ln):
-    m = _STAMP.match(ln)
-    if not m:
-        return 0.0
-    try:
-        return time.mktime(time.strptime(m.group(1).replace('T', ' '), '%Y-%m-%d %H:%M:%S'))
-    except Exception:
-        return 0.0
-
-
-def _hms(sec):
-    if sec is None:
-        return None
-    parts = [int(x) for x in str(sec).split(':')]
-    while len(parts) < 3:
-        parts.insert(0, 0)
-    return parts[0] * 3600 + parts[1] * 60 + parts[2]
-
-
-def _day_log():
-    return _base() / 'logs' / ('log_%s.txt' % date.today().strftime('%Y-%m-%d'))
+def _all_svc_states():
+    return {k: _svc_state(k) for k in ORDER}
 
 
 def read_progress():
-    """画图 / 语音的当前进度（全部来自日志，取不到就是 idle）"""
-    now = time.time()
-    lines, mtime = _tail_lines(_day_log(), 256 * 1024)
-    engine = SERVICES.get('painting', {}).get('log') or 'logs/comfy_engine.log'
-    eng_lines, eng_mtime = _tail_lines(_base() / engine, 128 * 1024)
-
-    paint = {'state': 'idle', 'age': None}
-    tq = None
-    for ln in reversed(eng_lines):
-        m = _TQDM.match(ln)
-        if m:
-            tq = m
-            break
-    stage, detail, s_state, s_age = '', '', '', None
-    for ln in reversed(lines):
-        if 'flux_painter' not in ln:
-            continue
-        for rx, (txt, st) in _FLUX_STAGES:
-            m = rx.search(ln)
-            if m:
-                stage, s_state = txt, st
-                detail = (m.group(1) or '').strip() if m.groups() else ''
-                ts = _epoch_of(ln)
-                s_age = int(now - ts) if ts else None
-                break
-        if stage:
-            break
-    if tq and (now - eng_mtime) <= PROG_FRESH:
-        pct = int(tq.group('pct'))
-        paint = {
-            'state': 'done' if pct >= 100 else 'running',
-            'percent': pct,
-            'step': '%s/%s' % (tq.group('cur'), tq.group('tot')),
-            'elapsed': _hms(tq.group('el')),
-            'eta': _hms(tq.group('eta')) if tq.group('eta').isdigit() or ':' in tq.group('eta') else None,
-            'rate': tq.group('rate') + tq.group('unit'),
-            'stage': stage or '引擎绘制中',
-            'detail': detail,
-            'age': int(now - eng_mtime),
-        }
-    elif s_state and s_age is not None and s_age <= PROG_FRESH:
-        paint = {'state': s_state, 'stage': stage, 'detail': detail, 'age': s_age,
-                 'percent': 100 if s_state == 'done' else None}
-    elif s_state == 'error' and s_age is not None and s_age <= 1800:
-        paint = {'state': 'error', 'stage': stage, 'detail': detail, 'age': s_age}
-
-    tts = {'state': 'idle', 'age': None, 'seg': 0, 'total': 0, 'text': ''}
-    seg = sub = intr = None
-    seg_n = 0
-    for ln in reversed(lines):
-        if sub is None:
-            m = _TTS_SUB.search(ln)
-            if m:
-                sub = (m.group('tid'), m.group('st'), (m.group('tx') or ''), _epoch_of(ln))
-                continue
-        if seg is None:
-            m = _TTS_SEG.search(ln)
-            if m:
-                seg = (m.group('tid'), int(m.group('n')), _epoch_of(ln))
-                continue
-        if intr is None and _TTS_INT.search(ln):
-            intr = _epoch_of(ln)
-            continue
-        if sub and seg and intr:
-            break
-    if seg is not None or sub is not None:
-        tid = (seg[0] if seg else (sub[0] if sub else ''))
-        seg_n = sum(1 for ln in lines if _TTS_SEG.search(ln) and _TTS_SEG.search(ln).group('tid') == tid)
-    cands = [x for x in (
-        ('intr', intr), ('sub', sub[3] if sub else None), ('seg', seg[2] if seg else None)) if x[1]]
-    if cands:
-        newest = max(cands, key=lambda x: x[1])
-        age = int(now - newest[1])
-        if newest[0] == 'intr' and age <= 600:
-            tts = {'state': 'interrupted', 'age': age, 'seg': seg[1] if seg else 0,
-                   'total': seg_n, 'text': sub[2] if sub else ''}
-        elif age <= 600 and sub and sub[1] == 'end':
-            tts = {'state': 'idle', 'age': age, 'seg': 0, 'total': 0, 'text': ''}
-        elif age <= 600:
-            tts = {'state': 'playing', 'age': age, 'seg': seg[1] if seg else 0,
-                   'total': seg_n, 'text': (sub[2] if sub else '')}
-    return {'paint': paint, 'tts': tts, 'ts': int(now)}
+    """画图 / SoVITS / SenseVoice 进度 + 系统性能与内存占用"""
+    return log_progress.read_progress(_base(), svc_states=_all_svc_states())
 
 
 def register(app, base_dir=None, gui_dir=None):
@@ -1192,10 +1042,13 @@ def register(app, base_dir=None, gui_dir=None):
             _ensure_scan(0)
         else:
             _ensure_scan(600)      # 平时 10 分钟才扫一次；点 ⟳ (deep=1) 立刻重扫
+        states = _all_svc_states()
+        telem = log_progress.read_telemetry(svc_states=states)
+        svc_mem = (telem or {}).get('services') or {}
         items = []
         for key in ORDER:
             s = SERVICES[key]
-            st = _svc_state(key)
+            st = states[key]
             run, pid, ports = st['running'], st['pid'], st['ports']
             lp = _log_path(key)
             try:
@@ -1203,11 +1056,13 @@ def register(app, base_dir=None, gui_dir=None):
                 mtime = int(lp.stat().st_mtime) if lp.is_file() else 0
             except Exception:
                 size, mtime = 0, 0
+            mem_info = svc_mem.get(key) or {}
             items.append({
                 'key': key, 'name': s['name'], 'desc': s.get('desc', ''),
                 'running': run, 'pid': pid, 'ports': ports,
                 'state': st['state'], 'port': st['port'], 'listening': st['listening'],
                 'proc_pid': st['proc_pid'],
+                'rss_mb': mem_info.get('rss_mb'),
                 'log': str(lp.relative_to(_base())).replace('\\', '/'),
                 'log_exists': lp.is_file(), 'size': size, 'mtime': mtime,
             })
